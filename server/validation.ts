@@ -1,0 +1,233 @@
+import {dbAll} from './db.ts';
+
+export interface FormFieldRow {
+  id: number;
+  event_id: number;
+  field_key: string;
+  type:
+    | 'text'
+    | 'number'
+    | 'select'
+    | 'multiselect'
+    | 'date'
+    | 'phone'
+    | 'license_plate'
+    | 'checkbox'
+    | 'radio';
+  label: string;
+  required: number;
+  validation_rule: string | null;
+  options_json: string | null;
+  field_order: number;
+  depends_on_key: string | null;
+  depends_on_value: string | null;
+}
+
+export interface ValidationRule {
+  min?: number;
+  max?: number;
+  regex?: string;
+  dateMin?: string;
+  dateMax?: string;
+  countryIso?: string;
+}
+
+export interface FieldValidationError {
+  fieldId: number;
+  fieldKey: string;
+  label: string;
+  message: string;
+}
+
+export async function validateApplicationValues(
+  eventId: number,
+  valuesByFieldId: Record<string, string>,
+  isDraft: boolean,
+): Promise<FieldValidationError[]> {
+  const fields = await dbAll<FormFieldRow>(
+    `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+    eventId,
+  );
+
+  const valueByKey: Record<string, string> = {};
+  for (const field of fields) {
+    valueByKey[field.field_key] = (valuesByFieldId[String(field.id)] ?? '').trim();
+  }
+
+  let cachedPhoneCodes: Array<{code: string; min_digits: number; max_digits: number}> | null = null;
+  let cachedFormats: Array<{regex: string; example: string; iso: string}> | null = null;
+
+  const errors: FieldValidationError[] = [];
+
+  for (const field of fields) {
+    if (field.depends_on_key) {
+      const parentVal = valueByKey[field.depends_on_key] ?? '';
+      if (
+        field.depends_on_value !== null &&
+        parentVal !== field.depends_on_value
+      ) {
+        continue;
+      }
+    }
+
+    const raw = (valuesByFieldId[String(field.id)] ?? '').trim();
+    let rule: ValidationRule = {};
+    if (field.validation_rule) {
+      try {
+        rule = JSON.parse(field.validation_rule) as ValidationRule;
+      } catch {
+        rule = {};
+      }
+    }
+
+    if (!isDraft && field.required && (!raw || (field.type === 'checkbox' && raw !== 'true'))) {
+      errors.push({
+        fieldId: field.id,
+        fieldKey: field.field_key,
+        label: field.label,
+        message: `Поле «${field.label}» обязательно для заполнения`,
+      });
+      continue;
+    }
+
+    if (!raw) continue;
+
+    if (field.type === 'number') {
+      const num = Number(raw);
+      if (Number.isNaN(num)) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Поле «${field.label}» должно быть числом`,
+        });
+        continue;
+      }
+      if (rule.min !== undefined && num < rule.min) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Значение «${field.label}» должно быть не меньше ${rule.min}`,
+        });
+      }
+      if (rule.max !== undefined && num > rule.max) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Значение «${field.label}» должно быть не больше ${rule.max}`,
+        });
+      }
+    }
+
+    if (field.type === 'date') {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Некорректная дата в поле «${field.label}»`,
+        });
+        continue;
+      }
+      if (rule.dateMin && raw < rule.dateMin) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Дата в поле «${field.label}» не может быть раньше ${rule.dateMin}`,
+        });
+      }
+      if (rule.dateMax && raw > rule.dateMax) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Дата в поле «${field.label}» не может быть позже ${rule.dateMax}`,
+        });
+      }
+    }
+
+    if (field.type === 'phone') {
+      const digits = raw.replace(/\D/g, '');
+      if (!cachedPhoneCodes) {
+        cachedPhoneCodes = await dbAll<{code: string; min_digits: number; max_digits: number}>(
+          `SELECT code, min_digits, max_digits FROM phone_codes`,
+        );
+      }
+      const matched = cachedPhoneCodes.find((pc) => raw.startsWith(pc.code));
+      if (!matched) {
+        if (digits.length < 10 || digits.length > 15) {
+          errors.push({
+            fieldId: field.id,
+            fieldKey: field.field_key,
+            label: field.label,
+            message: `Укажите телефон с кодом страны (10–15 цифр), например +79991234567`,
+          });
+        }
+      } else if (
+        digits.length < matched.min_digits ||
+        digits.length > matched.max_digits
+      ) {
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Для кода ${matched.code} требуется от ${matched.min_digits} до ${matched.max_digits} цифр`,
+        });
+      }
+    }
+
+    if (field.type === 'license_plate') {
+      const normalized = raw.toUpperCase().replace(/\s+/g, '');
+      if (!cachedFormats) {
+        cachedFormats = await dbAll<{regex: string; example: string; iso: string}>(
+          `SELECT lpf.regex, lpf.example, c.iso
+           FROM license_plate_formats lpf
+           JOIN countries c ON c.id = lpf.country_id`,
+        );
+      }
+
+      const targetFormats = rule.countryIso
+        ? cachedFormats.filter((f) => f.iso === rule.countryIso)
+        : cachedFormats;
+
+      const isValidPlate = targetFormats.some((f) => {
+        try {
+          return new RegExp(f.regex, 'i').test(normalized);
+        } catch {
+          return false;
+        }
+      });
+
+      if (!isValidPlate) {
+        const examples = targetFormats.map((f) => f.example).join(', ');
+        errors.push({
+          fieldId: field.id,
+          fieldKey: field.field_key,
+          label: field.label,
+          message: `Неверный формат госномера (пример: ${examples || 'А123ВС777'})`,
+        });
+      }
+    }
+
+    if (field.type === 'text' && rule.regex) {
+      try {
+        const re = new RegExp(rule.regex);
+        if (!re.test(raw)) {
+          errors.push({
+            fieldId: field.id,
+            fieldKey: field.field_key,
+            label: field.label,
+            message: `Поле «${field.label}» не соответствует формату`,
+          });
+        }
+      } catch {
+        // Ignore malformed custom regex
+      }
+    }
+  }
+
+  return errors;
+}

@@ -1,0 +1,644 @@
+import {
+  CheckCircle2,
+  Copy,
+  Link2,
+  LogOut,
+  Mail,
+  Send,
+  Shield,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import React, {useEffect, useState} from 'react';
+import {
+  APP_STATUS_LABELS,
+  FORMAT_LABELS,
+  formatDateRu,
+  ROLE_LABELS,
+} from '../i18n/ru';
+import {ApiError, apiRequest} from '../lib/api';
+import type {ApplicationRow, AuthUser, UserRolesPayload} from '../types';
+import {Alert, AlertDescription} from './ui/alert';
+import {Button} from './ui/button';
+import {Card} from './ui/card';
+import {Input} from './ui/input';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from './ui/table';
+
+interface CabinetViewProps {
+  user: AuthUser | null;
+  onOpenAuth: () => void;
+  onLogout: () => void;
+  onSelectEvent: (eventId: number) => void;
+  onOpenOrganizer: (eventId: number) => void;
+  onOpenJudging: (eventId: number) => void;
+  onUserUpdated: () => void;
+}
+
+interface NotificationItem {
+  id: number;
+  type: string;
+  subject: string;
+  body: string;
+  sent_at: string;
+}
+
+interface TeamDetail {
+  team: {id: number; event_id: number; name: string; captain_user_id: number};
+  members: Array<{
+    id: number;
+    user_id: number;
+    full_name: string;
+    email: string;
+    source: string;
+  }>;
+  invites: Array<{
+    id: number;
+    token: string;
+    expires_at: string;
+    usage_limit: number;
+    used_count: number;
+  }>;
+}
+
+export const CabinetView: React.FC<CabinetViewProps> = ({
+  user,
+  onOpenAuth,
+  onLogout,
+  onSelectEvent,
+  onOpenOrganizer,
+  onOpenJudging,
+  onUserUpdated,
+}) => {
+  const [roles, setRoles] = useState<UserRolesPayload | null>(null);
+  const [applications, setApplications] = useState<ApplicationRow[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [teamDetails, setTeamDetails] = useState<Record<number, TeamDetail>>({});
+  const [verifyCode, setVerifyCode] = useState('');
+  const [newTeamInput, setNewTeamInput] = useState<Record<number, string>>({});
+  const [inviteLimit, setInviteLimit] = useState(5);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadCabinet = async () => {
+    if (!user) return;
+    try {
+      const [meRes, appsRes] = await Promise.all([
+        apiRequest<UserRolesPayload & {notifications: NotificationItem[]}>('/users/me'),
+        apiRequest<{items: ApplicationRow[]}>('/users/me/applications'),
+      ]);
+      setRoles({
+        globalRoles: meRes.globalRoles,
+        eventRoles: meRes.eventRoles,
+        participationRoles: meRes.participationRoles,
+      });
+      setNotifications(meRes.notifications || []);
+      setApplications(appsRes.items);
+
+      const teamsByEvent: Record<number, TeamDetail> = {};
+      for (const app of appsRes.items) {
+        if (app.team_name) {
+          const evTeams = await apiRequest<{
+            items: Array<{id: number; name: string}>;
+          }>(`/events/${app.event_id}/teams`);
+          const matched = evTeams.items.find(
+            (t) => t.name.toLowerCase() === app.team_name!.toLowerCase(),
+          );
+          if (matched) {
+            try {
+              const td = await apiRequest<TeamDetail>(`/teams/${matched.id}/members`);
+              teamsByEvent[matched.id] = td;
+            } catch {
+              // ignore if not yet accepted into team_members
+            }
+          }
+        }
+      }
+      setTeamDetails(teamsByEvent);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Ошибка загрузки профиля');
+    }
+  };
+
+  useEffect(() => {
+    loadCabinet();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
+  if (!user) {
+    return (
+      <Card className="mx-auto max-w-lg p-8 text-center">
+        <h1 className="text-xl font-bold text-foreground">Личный кабинет</h1>
+        <p className="mt-2 text-sm text-muted-foreground">
+          Войдите или зарегистрируйтесь, чтобы видеть свои заявки, роли по мероприятиям, состав команды и приглашения.
+        </p>
+        <Button type="button" size="lg" onClick={onOpenAuth} className="mt-5">
+          Войти или зарегистрироваться
+        </Button>
+      </Card>
+    );
+  }
+
+  const handleSubmitDraft = async (appId: number) => {
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/applications/${appId}/submit`, {method: 'POST'});
+      setFeedback('Заявка успешно подана');
+      loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Ошибка подачи заявки');
+    }
+  };
+
+  const handleCreateInvite = async (eventId: number) => {
+    setError(null);
+    try {
+      const res = await apiRequest<{token: string; expiresAt: string}>(
+        `/events/${eventId}/invites`,
+        {
+          method: 'POST',
+          body: JSON.stringify({usageLimit: inviteLimit}),
+        },
+      );
+      setFeedback(`Инвайт создан: ${res.token} (действует до ${formatDateRu(res.expiresAt)})`);
+      loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось создать инвайт');
+    }
+  };
+
+  const handleKickMember = async (teamId: number, memberUserId: number) => {
+    setError(null);
+    try {
+      await apiRequest(`/teams/${teamId}/members/${memberUserId}`, {
+        method: 'DELETE',
+      });
+      setFeedback('Участник исключён из команды');
+      loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Ошибка исключения участника');
+    }
+  };
+
+  const handleLeaveOrSwitchTeam = async (teamId: number, newName?: string) => {
+    setError(null);
+    try {
+      await apiRequest(`/teams/${teamId}/leave`, {
+        method: 'POST',
+        body: JSON.stringify({newTeamName: newName || undefined}),
+      });
+      setFeedback(newName ? `Вы перешли в команду «${newName}»` : 'Вы вышли из команды');
+      loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Не удалось сменить команду');
+    }
+  };
+
+  const handleVerifyEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiRequest('/auth/verify-email', {
+        method: 'POST',
+        body: JSON.stringify({code: verifyCode}),
+      });
+      setFeedback('Email успешно подтверждён');
+      setVerifyCode('');
+      onUserUpdated();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Неверный код подтверждения');
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      <Card
+        variant="matte"
+        interactive
+        className="p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5"
+      >
+        <div>
+          <div className="font-mono text-xs font-semibold text-brand">
+            PlaceFest · Личный кабинет
+          </div>
+          <h1 className="mt-1.5 font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground">
+            {user.full_name}
+          </h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-muted-foreground">
+            <span>{user.email}</span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={
+                user.email_verified
+                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                  : 'text-brand font-semibold'
+              }
+            >
+              {user.email_verified ? 'Email подтверждён' : 'Email не подтверждён'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center gap-4 border-r border-slate-900/12 dark:border-white/20 pr-4 text-right">
+            <div>
+              <div className="font-mono text-[11px] text-muted-foreground">Заявок</div>
+              <div className="font-display text-xl font-extrabold text-foreground tabular-nums">
+                {applications.length}
+              </div>
+            </div>
+            <div>
+              <div className="font-mono text-[11px] text-muted-foreground">Команд</div>
+              <div className="font-display text-xl font-extrabold text-brand tabular-nums">
+                {Object.keys(teamDetails).length}
+              </div>
+            </div>
+          </div>
+          <Button type="button" variant="outline" onClick={onLogout}>
+            <LogOut className="h-4 w-4" />
+            Выйти
+          </Button>
+        </div>
+      </Card>
+
+      {feedback && (
+        <Alert variant="success">
+          <AlertDescription>{feedback}</AlertDescription>
+        </Alert>
+      )}
+      {error && (
+        <Alert variant="destructive">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {!user.email_verified && (
+        <form
+          onSubmit={handleVerifyEmail}
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-primary/45 bg-primary/10 p-4"
+        >
+          <div className="text-xs text-foreground">
+            <strong>Подтвердите email:</strong> введите код из уведомления ниже.
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              type="text"
+              value={verifyCode}
+              onChange={(e) => setVerifyCode(e.target.value)}
+              placeholder="Код подтверждения"
+              className="min-h-[34px] w-44 py-1 text-xs font-mono"
+            />
+            <Button type="submit" size="sm">
+              Подтвердить
+            </Button>
+          </div>
+        </form>
+      )}
+
+      <Card variant="framed" className="p-6">
+        <div className="flex items-center gap-2">
+          <Shield className="h-4 w-4 text-brand" />
+          <h2 className="font-display text-base font-bold text-foreground">
+            Мои роли с привязкой к мероприятиям
+          </h2>
+        </div>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Права действуют изолированно по каждому мероприятию: роль персонала в одном событии не мешает участвовать или быть капитаном в другом.
+        </p>
+
+        <div className="mt-4">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="px-0 pr-4">Область</TableHead>
+                <TableHead className="px-0 pr-4">Роль</TableHead>
+                <TableHead className="px-0 pr-4">Мероприятие</TableHead>
+                <TableHead className="px-0 text-right">Действие</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {roles?.globalRoles.map((gr, idx) => (
+                <TableRow key={`g-${idx}`}>
+                  <TableCell className="px-0 pr-4 text-xs font-mono text-muted-foreground">
+                    Портал
+                  </TableCell>
+                  <TableCell className="px-0 pr-4 font-semibold text-foreground">
+                    {gr.name_ru}
+                  </TableCell>
+                  <TableCell className="px-0 pr-4 text-muted-foreground">
+                    Все мероприятия
+                  </TableCell>
+                  <TableCell className="px-0 text-right text-xs text-muted-foreground">
+                    Глобально
+                  </TableCell>
+                </TableRow>
+              ))}
+              {roles?.eventRoles.map((er, idx) => (
+                <TableRow key={`e-${idx}`}>
+                  <TableCell className="px-0 pr-4 text-xs font-mono text-muted-foreground">
+                    Персонал
+                  </TableCell>
+                  <TableCell className="px-0 pr-4 font-semibold text-brand">
+                    {er.name_ru}
+                  </TableCell>
+                  <TableCell className="px-0 pr-4 text-foreground">
+                    {er.event_title}
+                  </TableCell>
+                  <TableCell className="px-0 text-right">
+                    {er.role_code === 'event_admin' ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenOrganizer(er.event_id)}
+                        className="text-xs font-semibold text-brand hover:underline cursor-pointer"
+                      >
+                        Кабинет организатора
+                      </button>
+                    ) : er.role_code === 'judge' ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenJudging(er.event_id)}
+                        className="text-xs font-semibold text-brand hover:underline cursor-pointer"
+                      >
+                        Внесение результатов
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onSelectEvent(er.event_id)}
+                        className="text-xs font-semibold text-muted-foreground hover:underline cursor-pointer"
+                      >
+                        Просмотр
+                      </button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+              {roles?.participationRoles.map((pr, idx) => (
+                <TableRow key={`p-${idx}`}>
+                  <TableCell className="px-0 pr-4 text-xs font-mono text-muted-foreground">
+                    Участие
+                  </TableCell>
+                  <TableCell className="px-0 pr-4 font-semibold text-emerald-700 dark:text-emerald-400">
+                    {ROLE_LABELS[pr.role_code] || pr.name_ru}
+                  </TableCell>
+                  <TableCell className="px-0 pr-4 text-foreground">
+                    {pr.event_title}
+                    {pr.team_name ? ` · команда «${pr.team_name}»` : ''}
+                  </TableCell>
+                  <TableCell className="px-0 text-right">
+                    <button
+                      type="button"
+                      onClick={() => onSelectEvent(pr.event_id)}
+                      className="text-xs font-semibold text-brand hover:underline cursor-pointer"
+                    >
+                      Карточка
+                    </button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      </Card>
+
+      <Card className="p-6">
+        <h2 className="font-display text-base font-bold text-foreground">
+          Мои заявки ({applications.length})
+        </h2>
+        {applications.length === 0 ? (
+          <p className="mt-3 text-sm text-muted-foreground">
+            У вас пока нет заявок. Выберите мероприятие в каталоге для участия.
+          </p>
+        ) : (
+          <div className="mt-4 divide-y divide-border">
+            {applications.map((app) => (
+              <div
+                key={app.id}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-4"
+              >
+                <div>
+                  <div className="text-xs text-muted-foreground">
+                    {FORMAT_LABELS[app.event_format || ''] || app.event_format} ·{' '}
+                    {app.city_name} · {formatDateRu(app.start_date)}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onSelectEvent(app.event_id)}
+                    className="mt-0.5 text-left text-sm font-bold text-foreground hover:text-brand cursor-pointer"
+                  >
+                    {app.event_title}
+                  </button>
+                  <div className="mt-1 text-xs text-muted-foreground">
+                    Заявка #{app.id}
+                    {app.team_name ? ` · Команда «${app.team_name}»` : ''}
+                    {app.is_captain ? ' · Капитан' : ''}
+                  </div>
+                  {app.rejection_reason && (
+                    <div className="mt-1 text-xs text-red-700 dark:text-red-400">
+                      Причина отклонения: {app.rejection_reason}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  <span
+                    className={`text-xs font-bold ${
+                      app.status === 'accepted'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : app.status === 'rejected'
+                          ? 'text-red-700 dark:text-red-400'
+                          : app.status === 'submitted'
+                            ? 'text-brand'
+                            : 'text-muted-foreground'
+                    }`}
+                  >
+                    {APP_STATUS_LABELS[app.status]}
+                  </span>
+                  {app.status === 'draft' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => handleSubmitDraft(app.id)}
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Подать
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {Object.values(teamDetails).length > 0 && (
+        <section className="space-y-4">
+          <h2 className="font-display text-base font-bold text-foreground flex items-center gap-2">
+            <Users className="h-4 w-4 text-brand" />
+            Мои команды и инвайты капитана
+          </h2>
+          {Object.values(teamDetails).map((td) => {
+            const isCaptain = td.team.captain_user_id === user.id;
+            return (
+              <Card key={td.team.id} variant="framed" className="p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border pb-4">
+                  <div>
+                    <div className="font-mono text-xs text-brand">
+                      {isCaptain ? 'Вы капитан команды' : 'Участник команды'}
+                    </div>
+                    <h3 className="mt-0.5 font-display text-lg font-bold text-foreground">
+                      {td.team.name}
+                    </h3>
+                  </div>
+
+                  {isCaptain ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="text-xs text-muted-foreground">Лимит инвайта:</label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={inviteLimit}
+                        onChange={(e) => setInviteLimit(Number(e.target.value))}
+                        className="w-16 min-h-[36px] px-2 py-1 text-xs font-mono"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => handleCreateInvite(td.team.event_id)}
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        Создать инвайт-ссылку
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        type="text"
+                        value={newTeamInput[td.team.id] || ''}
+                        onChange={(e) =>
+                          setNewTeamInput({...newTeamInput, [td.team.id]: e.target.value})
+                        }
+                        placeholder="Новая команда..."
+                        className="w-44 min-h-[36px] px-3 py-1 text-xs"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          handleLeaveOrSwitchTeam(td.team.id, newTeamInput[td.team.id])
+                        }
+                      >
+                        {newTeamInput[td.team.id] ? 'Сменить команду' : 'Выйти из команды'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="divide-y divide-border">
+                  {td.members.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-center justify-between py-2.5 text-sm"
+                    >
+                      <div>
+                        <span className="font-semibold text-foreground">{m.full_name}</span>
+                        <span className="ml-2 text-xs text-muted-foreground">
+                          {m.user_id === td.team.captain_user_id
+                            ? 'Капитан'
+                            : m.source === 'invite'
+                              ? 'По инвайту'
+                              : 'Прямая заявка'}
+                        </span>
+                      </div>
+                      {isCaptain && m.user_id !== user.id && (
+                        <button
+                          type="button"
+                          onClick={() => handleKickMember(td.team.id, m.user_id)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Исключить
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {isCaptain && td.invites.length > 0 && (
+                  <div className="border-t border-border pt-4 space-y-2">
+                    <div className="text-xs font-semibold text-foreground/85">
+                      Инвайт-ссылки команды
+                    </div>
+                    {td.invites.map((inv) => {
+                      const url = `${window.location.origin}/?invite=${inv.token}`;
+                      return (
+                        <div
+                          key={inv.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs"
+                        >
+                          <div className="font-mono text-foreground">
+                            {inv.token} · Использовано: {inv.used_count}/{inv.usage_limit} · до{' '}
+                            {formatDateRu(inv.expires_at)}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(url);
+                              setFeedback(`Ссылка скопирована: ${url}`);
+                            }}
+                            className="inline-flex items-center gap-1 font-semibold text-brand hover:underline cursor-pointer"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                            Копировать ссылку
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </Card>
+            );
+          })}
+        </section>
+      )}
+
+      <Card className="p-6">
+        <div className="flex items-center gap-2">
+          <Mail className="h-4 w-4 text-brand" />
+          <h2 className="font-display text-base font-bold text-foreground">
+            Журнал email-уведомлений
+          </h2>
+        </div>
+        {notifications.length === 0 ? (
+          <p className="mt-3 text-sm text-muted-foreground">Уведомлений пока нет.</p>
+        ) : (
+          <div className="mt-4 divide-y divide-border">
+            {notifications.map((n) => (
+              <div key={n.id} className="py-3 text-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground flex items-center gap-1.5">
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    {n.subject}
+                  </span>
+                  <span className="text-xs font-mono text-muted-foreground tabular-nums">
+                    {n.sent_at.slice(0, 16).replace('T', ' ')}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">{n.body}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+};

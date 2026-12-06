@@ -1,0 +1,2937 @@
+import crypto from 'node:crypto';
+import type {Express, NextFunction, Request, Response} from 'express';
+import {
+  hashPassword,
+  issueToken,
+  optionalAuth,
+  requireAuth,
+  verifyPassword,
+} from './auth.ts';
+import {assignUserRole, dbAll, dbGet, dbRun} from './db.ts';
+import {
+  getAllUserRolesWithScope,
+  getEffectiveEventAccess,
+  isPortalOwner,
+  type StaffRoleCode,
+} from './rbac.ts';
+import {
+  calculateSeasonStandings,
+  calculateStageStandings,
+  type SeasonRuleDefinition,
+} from './scoring.ts';
+import {registerSetupRoutes} from './setup.ts';
+import {validateApplicationValues} from './validation.ts';
+
+const ah =
+  (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
+  (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
+// Lightweight in-memory TTL cache for public standings & catalog
+const responseCache = new Map<string, {expiresAt: number; data: unknown}>();
+
+function getCached<T>(key: string): T | null {
+  const hit = responseCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    responseCache.delete(key);
+    return null;
+  }
+  return hit.data as T;
+}
+
+function setCached(key: string, data: unknown, ttlMs = 30_000): void {
+  responseCache.set(key, {expiresAt: Date.now() + ttlMs, data});
+}
+
+function invalidateEventCache(eventId: number): void {
+  for (const key of responseCache.keys()) {
+    if (key.includes(`event:${eventId}`) || key.startsWith('catalog:')) {
+      responseCache.delete(key);
+    }
+  }
+}
+
+async function queueEmailNotification(params: {
+  userId?: number | null;
+  recipientEmail: string;
+  type: string;
+  subject: string;
+  body: string;
+  eventId?: number | null;
+}): Promise<void> {
+  await dbRun(
+    `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id)
+     VALUES (?, ?, ?, 'email', ?, ?, ?)`,
+    params.userId ?? null,
+    params.recipientEmail,
+    params.type,
+    params.subject,
+    params.body,
+    params.eventId ?? null,
+  );
+}
+
+async function logResultAudit(params: {
+  eventId: number;
+  entity: string;
+  entityId: number;
+  userId: number;
+  action: string;
+  oldValue: unknown;
+  newValue: unknown;
+}): Promise<void> {
+  await dbRun(
+    `INSERT INTO audit_logs (event_id, entity, entity_id, user_id, action, old_value, new_value)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    params.eventId,
+    params.entity,
+    params.entityId,
+    params.userId,
+    params.action,
+    params.oldValue !== null ? JSON.stringify(params.oldValue) : null,
+    params.newValue !== null ? JSON.stringify(params.newValue) : null,
+  );
+}
+
+async function syncTeamMembershipOnAccept(
+  eventId: number,
+  userId: number,
+  teamName: string | null,
+  isCaptain: boolean,
+  source: 'direct' | 'invite' = 'direct',
+): Promise<{ok: boolean; error?: {code: string; message: string}}> {
+  if (!teamName || !teamName.trim()) return {ok: true};
+  const cleanName = teamName.trim();
+
+  const event = await dbGet<{team_limit: number}>(
+    `SELECT team_limit FROM events WHERE id = ?`,
+    eventId,
+  );
+  const limit = Number(event?.team_limit ?? 4);
+
+  let team = await dbGet<{id: number; captain_user_id: number}>(
+    `SELECT id, captain_user_id FROM teams WHERE event_id = ? AND LOWER(name) = LOWER(?)`,
+    eventId,
+    cleanName,
+  );
+
+  if (!team) {
+    const res = await dbRun(
+      `INSERT INTO teams (event_id, name, captain_user_id) VALUES (?, ?, ?)`,
+      eventId,
+      cleanName,
+      userId,
+    );
+    team = {id: Number(res.lastInsertRowid), captain_user_id: userId};
+  } else if (isCaptain && team.captain_user_id !== userId) {
+    // Do not hijack existing captain unless user already owns it
+  }
+
+  const alreadyMember = await dbGet(
+    `SELECT 1 AS ok FROM team_members WHERE team_id = ? AND user_id = ?`,
+    team.id,
+    userId,
+  );
+
+  if (!alreadyMember) {
+    const countRow = await dbGet<{cnt: number | string}>(
+      `SELECT COUNT(*) AS cnt FROM team_members WHERE team_id = ?`,
+      team.id,
+    );
+    if (Number(countRow?.cnt ?? 0) >= limit) {
+      return {
+        ok: false,
+        error: {
+          code: 'TEAM_LIMIT_EXCEEDED',
+          message: `Команда «${cleanName}» уже заполнена (лимит: ${limit} чел.)`,
+        },
+      };
+    }
+    await dbRun(
+      `INSERT INTO team_members (team_id, user_id, source) VALUES (?, ?, ?)`,
+      team.id,
+      userId,
+      source,
+    );
+  }
+  return {ok: true};
+}
+
+export function registerApiRoutes(app: Express): void {
+  const apiPrefix = '/api/v1';
+
+  registerSetupRoutes(app);
+
+  // ---------------- DICTIONARIES ----------------
+  app.get(
+    `${apiPrefix}/dictionaries/countries`,
+    ah(async (_req, res) => {
+      const rows = await dbAll(`SELECT * FROM countries ORDER BY name_ru ASC`);
+      res.json({items: rows});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/dictionaries/cities`,
+    ah(async (req, res) => {
+      const countryId = req.query.country_id ? Number(req.query.country_id) : null;
+      const rows = countryId
+        ? await dbAll(
+            `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name
+             FROM cities c JOIN countries co ON co.id = c.country_id
+             WHERE c.country_id = ? ORDER BY c.name_ru ASC`,
+            countryId,
+          )
+        : await dbAll(
+            `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name
+             FROM cities c JOIN countries co ON co.id = c.country_id
+             ORDER BY c.name_ru ASC`,
+          );
+      res.json({items: rows});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/dictionaries/phone-codes`,
+    ah(async (_req, res) => {
+      const rows = await dbAll(
+        `SELECT pc.*, c.iso AS country_iso, c.name_ru AS country_name
+         FROM phone_codes pc JOIN countries c ON c.id = pc.country_id
+         ORDER BY c.name_ru ASC`,
+      );
+      res.json({items: rows});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/dictionaries/plate-formats`,
+    ah(async (_req, res) => {
+      const rows = await dbAll(
+        `SELECT lpf.*, c.iso AS country_iso, c.name_ru AS country_name
+         FROM license_plate_formats lpf JOIN countries c ON c.id = lpf.country_id
+         ORDER BY c.name_ru ASC`,
+      );
+      res.json({items: rows});
+    }),
+  );
+
+  // ---------------- AUTH ----------------
+  app.get(
+    `${apiPrefix}/auth/owner-status`,
+    ah(async (_req, res) => {
+      const ownerExists = await dbGet(
+        `SELECT 1 AS ok FROM user_roles WHERE role_code = 'owner' AND scope = 'global' LIMIT 1`,
+      );
+      res.json({
+        ownerClaimed: Boolean(ownerExists),
+        envPasscodeConfigured: Boolean(
+          process.env.PORTAL_OWNER_PASSCODE &&
+            process.env.PORTAL_OWNER_PASSCODE.trim().length > 0,
+        ),
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/claim-owner`,
+    ah(async (req, res) => {
+      const {email, fullName, password, passcode} = req.body as {
+        email?: string;
+        fullName?: string;
+        password?: string;
+        passcode?: string;
+      };
+
+      const envPasscode = (process.env.PORTAL_OWNER_PASSCODE || '').trim();
+      const ownerExists = await dbGet(
+        `SELECT 1 AS ok FROM user_roles WHERE role_code = 'owner' AND scope = 'global' LIMIT 1`,
+      );
+
+      if (envPasscode.length > 0) {
+        const provided = (passcode || '').trim();
+        const a = Buffer.from(provided);
+        const b = Buffer.from(envPasscode);
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          res.status(403).json({
+            code: 'INVALID_OWNER_PASSCODE',
+            message: 'Неверный код владельца портала',
+          });
+          return;
+        }
+      } else if (ownerExists) {
+        res.status(403).json({
+          code: 'OWNER_ALREADY_CLAIMED',
+          message: 'Роль владельца портала уже назначена',
+        });
+        return;
+      }
+
+      const cleanEmail = (email || '').trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes('@') || !password || password.length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Укажите корректный email и пароль (минимум 6 символов)',
+        });
+        return;
+      }
+
+      let user = await dbGet<{id: number; email: string; full_name: string; banned: number}>(
+        `SELECT id, email, full_name, banned FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+
+      if (!user) {
+        const pwHash = hashPassword(password);
+        const r = await dbRun(
+          `INSERT INTO users (email, full_name, password_hash, email_verified, pdn_consent)
+           VALUES (?, ?, ?, 1, 1)`,
+          cleanEmail,
+          (fullName || 'Владелец портала').trim(),
+          pwHash,
+        );
+        const uid = Number(r.lastInsertRowid);
+        user = {
+          id: uid,
+          email: cleanEmail,
+          full_name: (fullName || 'Владелец портала').trim(),
+          banned: 0,
+        };
+        await assignUserRole(uid, 'participant', 'global', null);
+      }
+
+      await assignUserRole(user.id, 'owner', 'global', null);
+
+      const token = issueToken({id: user.id, email: user.email});
+      res.json({
+        token,
+        user: {
+          id: user.id,
+          email: user.email,
+          full_name: user.full_name,
+          email_verified: 1,
+          banned: user.banned,
+        },
+      });
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/auth/demo-accounts`,
+    ah(async (_req, res) => {
+      const users = await dbAll<{id: number; email: string; full_name: string}>(
+        `SELECT id, email, full_name FROM users WHERE is_demo = 1 AND banned = 0 ORDER BY id ASC`,
+      );
+      const enriched = await Promise.all(
+        users.map(async (u) => {
+          const roles = await getAllUserRolesWithScope(u.id);
+          return {...u, ...roles};
+        }),
+      );
+      res.json({items: enriched});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/demo-login`,
+    ah(async (req, res) => {
+      const {userId} = req.body as {userId?: number};
+      const user = await dbGet<{
+        id: number;
+        email: string;
+        full_name: string;
+        email_verified: number;
+        banned: number;
+        is_demo: number;
+      }>(
+        `SELECT id, email, full_name, email_verified, banned, is_demo
+         FROM users WHERE id = ? AND is_demo = 1`,
+        Number(userId),
+      );
+
+      if (!user) {
+        res.status(404).json({
+          code: 'DEMO_USER_NOT_FOUND',
+          message: 'Демо-профиль не найден',
+        });
+        return;
+      }
+      if (user.banned) {
+        res.status(403).json({
+          code: 'USER_BANNED',
+          message: 'Этот аккаунт заблокирован владельцем портала',
+        });
+        return;
+      }
+      const token = issueToken({id: user.id, email: user.email});
+      res.json({token, user});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/register`,
+    ah(async (req, res) => {
+      const {email, fullName, password, pdnConsent} = req.body as {
+        email?: string;
+        fullName?: string;
+        password?: string;
+        pdnConsent?: boolean;
+      };
+
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const cleanName = (fullName || '').trim();
+      if (!cleanEmail || !cleanEmail.includes('@') || !cleanName) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Укажите корректный email и имя',
+        });
+        return;
+      }
+      if (!password || password.length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Пароль должен содержать минимум 6 символов',
+        });
+        return;
+      }
+      if (!pdnConsent) {
+        res.status(400).json({
+          code: 'PDN_CONSENT_REQUIRED',
+          message: 'Необходимо согласие на обработку персональных данных',
+        });
+        return;
+      }
+
+      const exists = await dbGet(`SELECT id FROM users WHERE email = ?`, cleanEmail);
+      if (exists) {
+        res.status(409).json({
+          code: 'EMAIL_EXISTS',
+          message: 'Пользователь с таким email уже зарегистрирован',
+        });
+        return;
+      }
+
+      const verifyToken = crypto.randomBytes(16).toString('hex');
+      const pwHash = hashPassword(password);
+      const result = await dbRun(
+        `INSERT INTO users (email, full_name, password_hash, email_verified, verification_token, pdn_consent)
+         VALUES (?, ?, ?, 0, ?, 1)`,
+        cleanEmail,
+        cleanName,
+        pwHash,
+        verifyToken,
+      );
+      const userId = Number(result.lastInsertRowid);
+
+      await assignUserRole(userId, 'participant', 'global', null);
+
+      await queueEmailNotification({
+        userId,
+        recipientEmail: cleanEmail,
+        type: 'email_verification',
+        subject: 'Подтверждение email в PlaceFest',
+        body: `Код подтверждения email: ${verifyToken}`,
+      });
+
+      const token = issueToken({id: userId, email: cleanEmail});
+      res.status(201).json({
+        token,
+        verificationCodePreview: verifyToken,
+        user: {
+          id: userId,
+          email: cleanEmail,
+          full_name: cleanName,
+          email_verified: 0,
+          banned: 0,
+        },
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/login`,
+    ah(async (req, res) => {
+      const {email, password} = req.body as {email?: string; password?: string};
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const user = await dbGet<{
+        id: number;
+        email: string;
+        full_name: string;
+        password_hash: string;
+        email_verified: number;
+        banned: number;
+        is_demo: number;
+      }>(
+        `SELECT id, email, full_name, password_hash, email_verified, banned, is_demo
+         FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+
+      if (!user || !password || !verifyPassword(password, user.password_hash)) {
+        res.status(401).json({
+          code: 'INVALID_CREDENTIALS',
+          message: 'Неверный email или пароль',
+        });
+        return;
+      }
+      if (user.banned) {
+        res.status(403).json({
+          code: 'USER_BANNED',
+          message: 'Учётная запись заблокирована владельцем портала',
+        });
+        return;
+      }
+
+      const token = issueToken({id: user.id, email: user.email});
+      res.json({
+        token,
+        user: {
+          id: user.id,
+          email: user.email,
+          full_name: user.full_name,
+          email_verified: user.email_verified,
+          banned: user.banned,
+        },
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/verify-email`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {code} = req.body as {code?: string};
+      const row = await dbGet<{verification_token: string | null}>(
+        `SELECT verification_token FROM users WHERE id = ?`,
+        req.authUser!.id,
+      );
+
+      if (!row || !row.verification_token || row.verification_token !== (code || '').trim()) {
+        res.status(400).json({
+          code: 'INVALID_VERIFICATION_CODE',
+          message: 'Неверный код подтверждения email',
+        });
+        return;
+      }
+      await dbRun(
+        `UPDATE users SET email_verified = 1, verification_token = NULL WHERE id = ?`,
+        req.authUser!.id,
+      );
+      res.json({ok: true, email_verified: 1});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/password-reset`,
+    ah(async (req, res) => {
+      const {email} = req.body as {email?: string};
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const user = await dbGet<{id: number; email: string}>(
+        `SELECT id, email FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+
+      if (!user) {
+        res.json({
+          ok: true,
+          message: 'Если аккаунт существует, инструкция отправлена на email',
+        });
+        return;
+      }
+      const resetToken = crypto.randomBytes(6).toString('hex').toUpperCase();
+      const expires = new Date(Date.now() + 30 * 60_000).toISOString();
+      await dbRun(
+        `UPDATE users SET reset_token = ?, reset_expires_at = ? WHERE id = ?`,
+        resetToken,
+        expires,
+        user.id,
+      );
+
+      await queueEmailNotification({
+        userId: user.id,
+        recipientEmail: user.email,
+        type: 'password_reset',
+        subject: 'Восстановление пароля — PlaceFest',
+        body: `Код для сброса пароля: ${resetToken} (действует 30 минут).`,
+      });
+
+      res.json({
+        ok: true,
+        resetCodePreview: resetToken,
+        message: 'Код восстановления отправлен на email',
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/password-reset/confirm`,
+    ah(async (req, res) => {
+      const {email, code, newPassword} = req.body as {
+        email?: string;
+        code?: string;
+        newPassword?: string;
+      };
+      const cleanEmail = (email || '').trim().toLowerCase();
+      if (!newPassword || newPassword.length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Новый пароль должен содержать минимум 6 символов',
+        });
+        return;
+      }
+      const user = await dbGet<{
+        id: number;
+        reset_token: string | null;
+        reset_expires_at: string | null;
+      }>(
+        `SELECT id, reset_token, reset_expires_at FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+
+      if (
+        !user ||
+        !user.reset_token ||
+        user.reset_token !== (code || '').trim().toUpperCase() ||
+        (user.reset_expires_at && user.reset_expires_at < new Date().toISOString())
+      ) {
+        res.status(400).json({
+          code: 'INVALID_RESET_CODE',
+          message: 'Код восстановления недействителен или истёк',
+        });
+        return;
+      }
+
+      await dbRun(
+        `UPDATE users SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL WHERE id = ?`,
+        hashPassword(newPassword),
+        user.id,
+      );
+      res.json({ok: true, message: 'Пароль обновлён'});
+    }),
+  );
+
+  // ---------------- USERS ----------------
+  app.get(
+    `${apiPrefix}/users/me`,
+    requireAuth,
+    ah(async (req, res) => {
+      const [roles, notifications] = await Promise.all([
+        getAllUserRolesWithScope(req.authUser!.id),
+        dbAll(
+          `SELECT * FROM notifications WHERE user_id = ? OR recipient_email = ? ORDER BY sent_at DESC LIMIT 30`,
+          req.authUser!.id,
+          req.authUser!.email,
+        ),
+      ]);
+      res.json({
+        user: req.authUser,
+        ...roles,
+        notifications,
+      });
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/users/me`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {fullName} = req.body as {fullName?: string};
+      if (!fullName || !fullName.trim()) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Имя не может быть пустым'});
+        return;
+      }
+      await dbRun(
+        `UPDATE users SET full_name = ? WHERE id = ?`,
+        fullName.trim(),
+        req.authUser!.id,
+      );
+      res.json({ok: true, full_name: fullName.trim()});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/users/me/roles`,
+    requireAuth,
+    ah(async (req, res) => {
+      res.json(await getAllUserRolesWithScope(req.authUser!.id));
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/users/me/applications`,
+    requireAuth,
+    ah(async (req, res) => {
+      const apps = await dbAll(
+        `SELECT a.*, e.title AS event_title, e.format AS event_format,
+                e.start_date, e.application_deadline, e.team_limit,
+                c.name_ru AS city_name, co.name_ru AS country_name
+         FROM applications a
+         JOIN events e ON e.id = a.event_id
+         JOIN cities c ON c.id = e.city_id
+         JOIN countries co ON co.id = e.country_id
+         WHERE a.user_id = ?
+         ORDER BY a.created_at DESC`,
+        req.authUser!.id,
+      );
+      res.json({items: apps});
+    }),
+  );
+
+  // ---------------- EVENTS & CATALOG ----------------
+  app.get(
+    `${apiPrefix}/events`,
+    optionalAuth,
+    ah(async (req, res) => {
+      const countryId = req.query.country_id ? Number(req.query.country_id) : null;
+      const cityId = req.query.city_id ? Number(req.query.city_id) : null;
+      const format = req.query.format ? String(req.query.format) : null;
+      const search = req.query.q ? String(req.query.q).trim().toLowerCase() : null;
+      const owner = req.authUser ? await isPortalOwner(req.authUser.id) : false;
+      const includeAll = req.query.include_all === '1' && owner;
+
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT e.*, co.name_ru AS country_name, co.iso AS country_iso,
+                ci.name_ru AS city_name, ci.lat, ci.lng,
+                u.full_name AS organizer_name,
+                (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
+                (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
+         FROM events e
+         JOIN countries co ON co.id = e.country_id
+         JOIN cities ci ON ci.id = e.city_id
+         JOIN users u ON u.id = e.owner_id
+         ORDER BY e.start_date ASC`,
+      );
+
+      const filtered: Array<Record<string, unknown>> = [];
+      for (const rawEv of rows) {
+        const ev: Record<string, unknown> = {
+          ...rawEv,
+          applications_count: Number(rawEv.applications_count ?? 0),
+          stages_count: Number(rawEv.stages_count ?? 0),
+        };
+        const status = String(ev.status);
+        let cachedAccess: Awaited<ReturnType<typeof getEffectiveEventAccess>> | null = null;
+        if (!includeAll && status !== 'published') {
+          if (req.query.mine === '1' && req.authUser) {
+            cachedAccess = await getEffectiveEventAccess(req.authUser.id, Number(ev.id));
+            if (!cachedAccess.canObserve) continue;
+          } else {
+            continue;
+          }
+        }
+        if (countryId && Number(ev.country_id) !== countryId) continue;
+        if (cityId && Number(ev.city_id) !== cityId) continue;
+        if (format && format !== 'all' && String(ev.format) !== format) continue;
+        if (search) {
+          const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.country_name}`.toLowerCase();
+          if (!hay.includes(search)) continue;
+        }
+        if (req.query.mine === '1' && req.authUser) {
+          const access =
+            cachedAccess ?? (await getEffectiveEventAccess(req.authUser.id, Number(ev.id)));
+          if (!access.canObserve && !owner) continue;
+        }
+        filtered.push(ev);
+      }
+
+      res.json({items: filtered});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/events/:id`,
+    optionalAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const event = await dbGet<Record<string, unknown>>(
+        `SELECT e.*, co.name_ru AS country_name, co.iso AS country_iso,
+                ci.name_ru AS city_name, ci.lat, ci.lng,
+                u.full_name AS organizer_name
+         FROM events e
+         JOIN countries co ON co.id = e.country_id
+         JOIN cities ci ON ci.id = e.city_id
+         JOIN users u ON u.id = e.owner_id
+         WHERE e.id = ?`,
+        eventId,
+      );
+
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+
+      const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+      if (event.status !== 'published' && !access.canObserve) {
+        res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+        return;
+      }
+
+      const [stages, fields, rawTeams] = await Promise.all([
+        dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`, eventId),
+        dbAll(
+          `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+          eventId,
+        ),
+        dbAll<Record<string, unknown>>(
+          `SELECT t.*, u.full_name AS captain_name,
+                  (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count
+           FROM teams t
+           JOIN users u ON u.id = t.captain_user_id
+           WHERE t.event_id = ?
+           ORDER BY t.created_at ASC`,
+          eventId,
+        ),
+      ]);
+
+      const teams = rawTeams.map((t) => ({
+        ...t,
+        members_count: Number(t.members_count ?? 0),
+      }));
+
+      res.json({
+        event,
+        stages,
+        fields,
+        teams,
+        myAccess: access,
+      });
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/events/:id/my-access`,
+    optionalAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+      let myApplication = null;
+      if (req.authUser) {
+        myApplication =
+          (await dbGet(
+            `SELECT * FROM applications WHERE event_id = ? AND user_id = ?`,
+            eventId,
+            req.authUser.id,
+          )) ?? null;
+      }
+      res.json({...access, myApplication});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {
+        title,
+        description,
+        format,
+        countryId,
+        cityId,
+        startDate,
+        endDate,
+        applicationDeadline,
+        autoAccept,
+        teamLimit,
+        allowStaffParticipation,
+        inviteOnly,
+      } = req.body as Record<string, unknown>;
+
+      if (!title || !format || !countryId || !cityId || !startDate || !endDate || !applicationDeadline) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Заполните обязательные параметры мероприятия',
+        });
+        return;
+      }
+
+      const defaultImages: Record<string, string> = {
+        car_audio: '/src/assets/images/event_car_audio_1796582853863.jpg',
+        tuning_expo: '/src/assets/images/event_auto_exhibition_1796582855289.jpg',
+        city_quest: '/src/assets/images/event_city_quest_1796582855138.jpg',
+        quiz: '/src/assets/images/event_quiz_arena_1796582855751.jpg',
+        sport: '/src/assets/images/event_motorsport_sprint_1796582854963.jpg',
+      };
+
+      const result = await dbRun(
+        `INSERT INTO events (
+          owner_id, title, description, format, country_id, city_id,
+          start_date, end_date, application_deadline, auto_accept, team_limit,
+          allow_staff_participation, status, invite_only, image_url
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?)`,
+        req.authUser!.id,
+        String(title).trim(),
+        String(description || '').trim(),
+        String(format),
+        Number(countryId),
+        Number(cityId),
+        String(startDate),
+        String(endDate),
+        String(applicationDeadline),
+        autoAccept ? 1 : 0,
+        Math.max(1, Number(teamLimit || 4)),
+        allowStaffParticipation ? 1 : 0,
+        inviteOnly ? 1 : 0,
+        defaultImages[String(format)] ?? defaultImages.sport,
+      );
+
+      const eventId = Number(result.lastInsertRowid);
+
+      await assignUserRole(req.authUser!.id, 'event_admin', 'event', eventId);
+
+      await dbRun(
+        `INSERT INTO form_fields (event_id, field_key, type, label, required, field_order)
+         VALUES (?, 'phone', 'phone', 'Контактный телефон', 1, 1)`,
+        eventId,
+      );
+
+      await dbRun(
+        `INSERT INTO stages (event_id, stage_order, title, metric_type, judges_count, status)
+         VALUES (?, 1, 'Этап 1: Основной зачёт', 'points', 1, 'active')`,
+        eventId,
+      );
+
+      await dbRun(
+        `INSERT INTO season_rules (event_id, name, rule_definition, version, active)
+         VALUES (?, 'Базовый подсчёт (сумма этапов)', ?, 1, 1)`,
+        eventId,
+        JSON.stringify({mode: 'sum', participationBonus: 0, allStagesBonus: 0}),
+      );
+
+      invalidateEventCache(eventId);
+      res.status(201).json({id: eventId});
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/events/:id`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав для редактирования мероприятия'});
+        return;
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const existing = await dbGet<Record<string, string | number | null>>(
+        `SELECT * FROM events WHERE id = ?`,
+        eventId,
+      );
+      if (!existing) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+
+      await dbRun(
+        `UPDATE events SET
+          title = ?, description = ?, format = ?, country_id = ?, city_id = ?,
+          start_date = ?, end_date = ?, application_deadline = ?,
+          auto_accept = ?, team_limit = ?, allow_staff_participation = ?, invite_only = ?
+         WHERE id = ?`,
+        body.title !== undefined ? String(body.title).trim() : existing.title,
+        body.description !== undefined ? String(body.description).trim() : existing.description,
+        body.format !== undefined ? String(body.format) : existing.format,
+        body.countryId !== undefined ? Number(body.countryId) : existing.country_id,
+        body.cityId !== undefined ? Number(body.cityId) : existing.city_id,
+        body.startDate !== undefined ? String(body.startDate) : existing.start_date,
+        body.endDate !== undefined ? String(body.endDate) : existing.end_date,
+        body.applicationDeadline !== undefined ? String(body.applicationDeadline) : existing.application_deadline,
+        body.autoAccept !== undefined ? (body.autoAccept ? 1 : 0) : existing.auto_accept,
+        body.teamLimit !== undefined ? Math.max(1, Number(body.teamLimit)) : existing.team_limit,
+        body.allowStaffParticipation !== undefined
+          ? body.allowStaffParticipation
+            ? 1
+            : 0
+          : existing.allow_staff_participation,
+        body.inviteOnly !== undefined ? (body.inviteOnly ? 1 : 0) : existing.invite_only,
+        eventId,
+      );
+
+      invalidateEventCache(eventId);
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/publish`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      await dbRun(`UPDATE events SET status = 'published' WHERE id = ?`, eventId);
+      invalidateEventCache(eventId);
+      res.json({ok: true, status: 'published'});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/hide`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Только владелец или организатор может скрыть мероприятие'});
+        return;
+      }
+      await dbRun(`UPDATE events SET status = 'hidden' WHERE id = ?`, eventId);
+      invalidateEventCache(eventId);
+      res.json({ok: true, status: 'hidden'});
+    }),
+  );
+
+  // ---------------- STAFF SHARING ----------------
+  app.get(
+    `${apiPrefix}/events/:id/staff`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canObserve) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Нет доступа'});
+        return;
+      }
+      const staff = await dbAll(
+        `SELECT ur.id, ur.user_id, ur.role_code, r.name_ru, u.email, u.full_name
+         FROM user_roles ur
+         JOIN users u ON u.id = ur.user_id
+         JOIN roles r ON r.code = ur.role_code
+         WHERE ur.scope = 'event' AND ur.event_id = ?
+         ORDER BY ur.created_at ASC`,
+        eventId,
+      );
+      res.json({items: staff});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/staff`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Только администратор мероприятия может выдавать доступы'});
+        return;
+      }
+
+      const {email, roleCode} = req.body as {email?: string; roleCode?: StaffRoleCode};
+      if (!email || !roleCode || !['event_admin', 'judge', 'observer'].includes(roleCode)) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите email и корректную роль'});
+        return;
+      }
+
+      const cleanEmail = email.trim().toLowerCase();
+      const target = await dbGet<{id: number; email: string; full_name: string}>(
+        `SELECT id, email, full_name FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+      if (!target) {
+        res.status(404).json({
+          code: 'USER_NOT_FOUND',
+          message: 'Пользователь с таким email не найден в системе',
+        });
+        return;
+      }
+
+      await assignUserRole(target.id, roleCode, 'event', eventId);
+
+      const event = await dbGet<{title: string}>(
+        `SELECT title FROM events WHERE id = ?`,
+        eventId,
+      );
+      await queueEmailNotification({
+        userId: target.id,
+        recipientEmail: target.email,
+        type: 'staff_invite',
+        subject: `Вам выдана роль в мероприятии «${event?.title}»`,
+        body: `Организатор назначил вам роль «${roleCode}» в мероприятии «${event?.title}».`,
+        eventId,
+      });
+
+      res.status(201).json({ok: true});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/events/:id/staff/:roleId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      await dbRun(
+        `DELETE FROM user_roles WHERE id = ? AND event_id = ?`,
+        Number(req.params.roleId),
+        eventId,
+      );
+      res.json({ok: true});
+    }),
+  );
+
+  // ---------------- FORM FIELDS BUILDER ----------------
+  app.get(
+    `${apiPrefix}/events/:id/fields`,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const fields = await dbAll(
+        `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+        eventId,
+      );
+      res.json({items: fields});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/fields`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      const {
+        fieldKey,
+        type,
+        label,
+        required,
+        validationRule,
+        options,
+        fieldOrder,
+        dependsOnKey,
+        dependsOnValue,
+      } = req.body as Record<string, unknown>;
+
+      if (!label || !type) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите название и тип поля'});
+        return;
+      }
+
+      const key =
+        String(fieldKey || '')
+          .trim()
+          .replace(/[^a-zA-Z0-9_]/g, '_') || `field_${Date.now()}`;
+
+      const r = await dbRun(
+        `INSERT INTO form_fields (
+          event_id, field_key, type, label, required, validation_rule, options_json,
+          field_order, depends_on_key, depends_on_value
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        eventId,
+        key,
+        String(type),
+        String(label).trim(),
+        required ? 1 : 0,
+        validationRule ? JSON.stringify(validationRule) : null,
+        Array.isArray(options) ? JSON.stringify(options) : null,
+        Number(fieldOrder || 10),
+        dependsOnKey ? String(dependsOnKey) : null,
+        dependsOnValue !== undefined && dependsOnValue !== null ? String(dependsOnValue) : null,
+      );
+
+      res.status(201).json({id: Number(r.lastInsertRowid)});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/events/:id/fields/:fieldId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      await dbRun(
+        `DELETE FROM form_fields WHERE id = ? AND event_id = ?`,
+        Number(req.params.fieldId),
+        eventId,
+      );
+      res.json({ok: true});
+    }),
+  );
+
+  // ---------------- STAGES ----------------
+  app.get(
+    `${apiPrefix}/events/:id/stages`,
+    ah(async (req, res) => {
+      const stages = await dbAll(
+        `SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`,
+        Number(req.params.id),
+      );
+      res.json({items: stages});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/stages`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      const {title, metricType, judgesCount, stageOrder} = req.body as Record<string, unknown>;
+      if (!title || !metricType) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите название и тип метрики этапа'});
+        return;
+      }
+      const maxOrder = await dbGet<{m: number | string}>(
+        `SELECT COALESCE(MAX(stage_order), 0) AS m FROM stages WHERE event_id = ?`,
+        eventId,
+      );
+      const r = await dbRun(
+        `INSERT INTO stages (event_id, stage_order, title, metric_type, judges_count, status)
+         VALUES (?, ?, ?, ?, ?, 'active')`,
+        eventId,
+        Number(stageOrder || Number(maxOrder?.m ?? 0) + 1),
+        String(title).trim(),
+        String(metricType),
+        Math.max(1, Number(judgesCount || 1)),
+      );
+      res.status(201).json({id: Number(r.lastInsertRowid)});
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/events/:id/stages/:stageId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      const {title, metricType, judgesCount, status} = req.body as Record<string, unknown>;
+      const existing = await dbGet<Record<string, string | number | null>>(
+        `SELECT * FROM stages WHERE id = ? AND event_id = ?`,
+        Number(req.params.stageId),
+        eventId,
+      );
+      if (!existing) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      await dbRun(
+        `UPDATE stages SET title = ?, metric_type = ?, judges_count = ?, status = ? WHERE id = ?`,
+        title !== undefined ? String(title).trim() : existing.title,
+        metricType !== undefined ? String(metricType) : existing.metric_type,
+        judgesCount !== undefined ? Math.max(1, Number(judgesCount)) : existing.judges_count,
+        status !== undefined ? String(status) : existing.status,
+        Number(req.params.stageId),
+      );
+      invalidateEventCache(eventId);
+      res.json({ok: true});
+    }),
+  );
+
+  // ---------------- APPLICATIONS & AUTO-ACCOUNT ----------------
+  app.get(
+    `${apiPrefix}/events/:id/applications`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canObserve) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Нет доступа к заявкам мероприятия'});
+        return;
+      }
+      const [apps, values] = await Promise.all([
+        dbAll<Record<string, unknown>>(
+          `SELECT a.*, u.full_name AS participant_name, u.email AS participant_email
+           FROM applications a
+           JOIN users u ON u.id = a.user_id
+           WHERE a.event_id = ?
+           ORDER BY a.created_at DESC`,
+          eventId,
+        ),
+        dbAll<{
+          application_id: number;
+          form_field_id: number;
+          value: string;
+          label: string;
+          field_key: string;
+        }>(
+          `SELECT av.application_id, av.form_field_id, av.value, ff.label, ff.field_key
+           FROM application_values av
+           JOIN form_fields ff ON ff.id = av.form_field_id
+           JOIN applications a ON a.id = av.application_id
+           WHERE a.event_id = ?`,
+          eventId,
+        ),
+      ]);
+
+      const valMap = new Map<number, Array<{fieldId: number; key: string; label: string; value: string}>>();
+      for (const v of values) {
+        const list = valMap.get(v.application_id) ?? [];
+        list.push({fieldId: v.form_field_id, key: v.field_key, label: v.label, value: v.value});
+        valMap.set(v.application_id, list);
+      }
+
+      res.json({
+        items: apps.map((a) => ({
+          ...a,
+          values: valMap.get(Number(a.id)) ?? [],
+        })),
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/applications`,
+    optionalAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const event = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM events WHERE id = ?`,
+        eventId,
+      );
+
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+
+      const {
+        values = {},
+        teamName,
+        isCaptain = false,
+        submitNow = false,
+        pdnConsent = false,
+        guestEmail,
+        guestFullName,
+        guestPassword,
+        inviteToken,
+      } = req.body as {
+        values?: Record<string, string>;
+        teamName?: string;
+        isCaptain?: boolean;
+        submitNow?: boolean;
+        pdnConsent?: boolean;
+        guestEmail?: string;
+        guestFullName?: string;
+        guestPassword?: string;
+        inviteToken?: string;
+      };
+
+      if (!pdnConsent) {
+        res.status(400).json({
+          code: 'PDN_CONSENT_REQUIRED',
+          message: 'Необходимо согласие на обработку персональных данных',
+        });
+        return;
+      }
+
+      if (req.authUser) {
+        const access = await getEffectiveEventAccess(req.authUser.id, eventId);
+        if (access.staffConflictBlocked) {
+          res.status(409).json({
+            code: 'STAFF_PARTICIPATION_FORBIDDEN',
+            message:
+              'Вы являетесь организатором, судьёй или наблюдателем этого мероприятия. Подача заявки запрещена настройкой мероприятия (allow_staff_participation = false).',
+          });
+          return;
+        }
+        const existingApp = await dbGet<{id: number}>(
+          `SELECT id FROM applications WHERE event_id = ? AND user_id = ?`,
+          eventId,
+          req.authUser.id,
+        );
+        if (existingApp) {
+          res.status(409).json({
+            code: 'DUPLICATE_APPLICATION',
+            message: 'Вы уже создали заявку на это мероприятие',
+          });
+          return;
+        }
+      }
+
+      if (event.invite_only && !inviteToken) {
+        res.status(403).json({
+          code: 'INVITE_ONLY_EVENT',
+          message: 'Участие в этом мероприятии возможно только по приглашению',
+        });
+        return;
+      }
+
+      const validationErrors = await validateApplicationValues(eventId, values, !submitNow);
+      if (validationErrors.length > 0) {
+        res.status(400).json({
+          code: 'FORM_VALIDATION_FAILED',
+          message: validationErrors[0].message,
+          details: validationErrors,
+        });
+        return;
+      }
+
+      const cleanTeam = teamName ? teamName.trim() : null;
+      if (cleanTeam) {
+        const existingTeam = await dbGet<{id: number}>(
+          `SELECT id FROM teams WHERE event_id = ? AND LOWER(name) = LOWER(?)`,
+          eventId,
+          cleanTeam,
+        );
+        if (existingTeam) {
+          const cntRow = await dbGet<{cnt: number | string}>(
+            `SELECT COUNT(*) AS cnt FROM team_members WHERE team_id = ?`,
+            existingTeam.id,
+          );
+          if (Number(cntRow?.cnt ?? 0) >= Number(event.team_limit)) {
+            res.status(409).json({
+              code: 'TEAM_LIMIT_EXCEEDED',
+              message: `Лимит участников команды «${cleanTeam}» исчерпан (${event.team_limit} чел.)`,
+            });
+            return;
+          }
+        }
+      }
+
+      let activeUser = req.authUser;
+      let issuedToken: string | null = null;
+      if (!activeUser) {
+        const cleanEmail = (guestEmail || '').trim().toLowerCase();
+        const cleanName = (guestFullName || '').trim();
+        if (!cleanEmail || !cleanEmail.includes('@') || !cleanName) {
+          res.status(400).json({
+            code: 'GUEST_INFO_REQUIRED',
+            message: 'Укажите email и имя для автоматического создания учётной записи',
+          });
+          return;
+        }
+
+        const existingUser = await dbGet<{id: number}>(
+          `SELECT id FROM users WHERE email = ?`,
+          cleanEmail,
+        );
+
+        if (existingUser) {
+          res.status(409).json({
+            code: 'ACCOUNT_EXISTS_LOGIN_REQUIRED',
+            message: 'Аккаунт с таким email уже существует. Войдите в систему, чтобы подать заявку.',
+          });
+          return;
+        }
+
+        const rawPass =
+          guestPassword && guestPassword.length >= 6
+            ? guestPassword
+            : crypto.randomBytes(8).toString('hex');
+        const verifyCode = crypto.randomBytes(12).toString('hex');
+        const r = await dbRun(
+          `INSERT INTO users (email, full_name, password_hash, email_verified, verification_token, pdn_consent)
+           VALUES (?, ?, ?, 0, ?, 1)`,
+          cleanEmail,
+          cleanName,
+          hashPassword(rawPass),
+          verifyCode,
+        );
+        const newUid = Number(r.lastInsertRowid);
+        await assignUserRole(newUid, 'participant', 'global', null);
+
+        await queueEmailNotification({
+          userId: newUid,
+          recipientEmail: cleanEmail,
+          type: 'account_auto_created',
+          subject: 'Добро пожаловать в PlaceFest — учётная запись создана',
+          body: `Учётная запись создана при подаче заявки на «${event.title}». Код подтверждения email: ${verifyCode}`,
+          eventId,
+        });
+
+        activeUser = {
+          id: newUid,
+          email: cleanEmail,
+          full_name: cleanName,
+          email_verified: 0,
+          banned: 0,
+          is_demo: 0,
+        };
+        issuedToken = issueToken({id: newUid, email: cleanEmail});
+      }
+
+      let finalStatus: 'draft' | 'submitted' | 'accepted' = 'draft';
+      if (submitNow) {
+        finalStatus = event.auto_accept ? 'accepted' : 'submitted';
+      }
+
+      const appRes = await dbRun(
+        `INSERT INTO applications (event_id, user_id, status, team_name, is_captain, pdn_consent, submitted_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?)`,
+        eventId,
+        activeUser.id,
+        finalStatus,
+        cleanTeam,
+        isCaptain ? 1 : 0,
+        submitNow ? new Date().toISOString() : null,
+      );
+      const appId = Number(appRes.lastInsertRowid);
+
+      for (const [fid, val] of Object.entries(values)) {
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+          await dbRun(
+            `INSERT INTO application_values (application_id, form_field_id, value)
+             VALUES (?, ?, ?)
+             ON CONFLICT (application_id, form_field_id) DO UPDATE SET value = EXCLUDED.value`,
+            appId,
+            Number(fid),
+            String(val).trim(),
+          );
+        }
+      }
+
+      if (finalStatus === 'accepted' && cleanTeam) {
+        await syncTeamMembershipOnAccept(
+          eventId,
+          activeUser.id,
+          cleanTeam,
+          Boolean(isCaptain),
+          inviteToken ? 'invite' : 'direct',
+        );
+      }
+
+      if (inviteToken) {
+        await dbRun(
+          `UPDATE invites SET used_count = used_count + 1 WHERE token = ? AND event_id = ?`,
+          inviteToken,
+          eventId,
+        );
+      }
+
+      if (submitNow) {
+        await queueEmailNotification({
+          userId: activeUser.id,
+          recipientEmail: activeUser.email,
+          type: finalStatus === 'accepted' ? 'application_accepted' : 'application_submitted',
+          subject:
+            finalStatus === 'accepted'
+              ? `Заявка принята: ${event.title}`
+              : `Заявка подана: ${event.title}`,
+          body:
+            finalStatus === 'accepted'
+              ? `Ваша заявка #${appId} на мероприятие «${event.title}» автоматически принята.`
+              : `Ваша заявка #${appId} на мероприятие «${event.title}» отправлена организатору на рассмотрение.`,
+          eventId,
+        });
+      }
+
+      invalidateEventCache(eventId);
+      res.status(201).json({
+        id: appId,
+        status: finalStatus,
+        token: issuedToken,
+        user: issuedToken ? activeUser : undefined,
+      });
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/applications/:id`,
+    requireAuth,
+    ah(async (req, res) => {
+      const appId = Number(req.params.id);
+      const appRow = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM applications WHERE id = ?`,
+        appId,
+      );
+      if (!appRow) {
+        res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена'});
+        return;
+      }
+      const access = await getEffectiveEventAccess(req.authUser!.id, Number(appRow.event_id));
+      if (Number(appRow.user_id) !== req.authUser!.id && !access.canObserve) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Нет доступа к заявке'});
+        return;
+      }
+      const vals = await dbAll<{form_field_id: number; value: string}>(
+        `SELECT form_field_id, value FROM application_values WHERE application_id = ?`,
+        appId,
+      );
+      const values: Record<string, string> = {};
+      for (const v of vals) values[String(v.form_field_id)] = v.value;
+      res.json({application: appRow, values});
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/applications/:id`,
+    requireAuth,
+    ah(async (req, res) => {
+      const appId = Number(req.params.id);
+      const appRow = await dbGet<Record<string, string | number | null>>(
+        `SELECT * FROM applications WHERE id = ?`,
+        appId,
+      );
+      if (!appRow) {
+        res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена'});
+        return;
+      }
+      if (Number(appRow.user_id) !== req.authUser!.id) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Можно редактировать только свою заявку'});
+        return;
+      }
+
+      const event = (await dbGet<Record<string, unknown>>(
+        `SELECT * FROM events WHERE id = ?`,
+        Number(appRow.event_id),
+      ))!;
+      const today = new Date().toISOString().slice(0, 10);
+      if (today > String(event.application_deadline)) {
+        res.status(409).json({
+          code: 'DEADLINE_PASSED',
+          message: 'Срок приёма заявок истёк',
+        });
+        return;
+      }
+
+      const {values = {}, teamName, isCaptain} = req.body as {
+        values?: Record<string, string>;
+        teamName?: string;
+        isCaptain?: boolean;
+      };
+
+      const validationErrors = await validateApplicationValues(
+        Number(appRow.event_id),
+        values,
+        appRow.status === 'draft',
+      );
+      if (validationErrors.length > 0) {
+        res.status(400).json({
+          code: 'FORM_VALIDATION_FAILED',
+          message: validationErrors[0].message,
+          details: validationErrors,
+        });
+        return;
+      }
+
+      await dbRun(
+        `UPDATE applications SET team_name = ?, is_captain = ? WHERE id = ?`,
+        teamName !== undefined ? (teamName ? teamName.trim() : null) : appRow.team_name,
+        isCaptain !== undefined ? (isCaptain ? 1 : 0) : appRow.is_captain,
+        appId,
+      );
+
+      for (const [fid, val] of Object.entries(values)) {
+        await dbRun(
+          `INSERT INTO application_values (application_id, form_field_id, value)
+           VALUES (?, ?, ?)
+           ON CONFLICT (application_id, form_field_id) DO UPDATE SET value = EXCLUDED.value`,
+          appId,
+          Number(fid),
+          String(val ?? '').trim(),
+        );
+      }
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/applications/:id/submit`,
+    requireAuth,
+    ah(async (req, res) => {
+      const appId = Number(req.params.id);
+      const appRow = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM applications WHERE id = ?`,
+        appId,
+      );
+      if (!appRow) {
+        res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена'});
+        return;
+      }
+      if (Number(appRow.user_id) !== req.authUser!.id) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Нет доступа'});
+        return;
+      }
+
+      const eventId = Number(appRow.event_id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (access.staffConflictBlocked) {
+        res.status(409).json({
+          code: 'STAFF_PARTICIPATION_FORBIDDEN',
+          message: 'Подача заявки запрещена: у вас есть staff-роль в этом мероприятии',
+        });
+        return;
+      }
+
+      const vals = await dbAll<{form_field_id: number; value: string}>(
+        `SELECT form_field_id, value FROM application_values WHERE application_id = ?`,
+        appId,
+      );
+      const valMap: Record<string, string> = {};
+      for (const v of vals) valMap[String(v.form_field_id)] = v.value;
+
+      const errs = await validateApplicationValues(eventId, valMap, false);
+      if (errs.length > 0) {
+        res.status(400).json({
+          code: 'FORM_VALIDATION_FAILED',
+          message: errs[0].message,
+          details: errs,
+        });
+        return;
+      }
+
+      const event = (await dbGet<{auto_accept: number; title: string}>(
+        `SELECT auto_accept, title FROM events WHERE id = ?`,
+        eventId,
+      ))!;
+      const nextStatus = event.auto_accept ? 'accepted' : 'submitted';
+
+      await dbRun(
+        `UPDATE applications SET status = ?, submitted_at = datetime('now') WHERE id = ?`,
+        nextStatus,
+        appId,
+      );
+
+      if (nextStatus === 'accepted' && appRow.team_name) {
+        await syncTeamMembershipOnAccept(
+          eventId,
+          req.authUser!.id,
+          String(appRow.team_name),
+          Boolean(appRow.is_captain),
+        );
+      }
+
+      await queueEmailNotification({
+        userId: req.authUser!.id,
+        recipientEmail: req.authUser!.email,
+        type: nextStatus === 'accepted' ? 'application_accepted' : 'application_submitted',
+        subject: `Статус заявки обновлён: ${event.title}`,
+        body: `Заявка #${appId} переведена в статус «${nextStatus === 'accepted' ? 'Принята' : 'Подана'}».`,
+        eventId,
+      });
+
+      invalidateEventCache(eventId);
+      res.json({ok: true, status: nextStatus});
+    }),
+  );
+
+  // Organizer review (accept / reject)
+  app.post(
+    `${apiPrefix}/applications/:id/review`,
+    requireAuth,
+    ah(async (req, res) => {
+      const appId = Number(req.params.id);
+      const appRow = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM applications WHERE id = ?`,
+        appId,
+      );
+      if (!appRow) {
+        res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена'});
+        return;
+      }
+      const eventId = Number(appRow.event_id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Только организатор может менять статус заявки'});
+        return;
+      }
+
+      const {status, rejectionReason} = req.body as {
+        status?: 'accepted' | 'rejected';
+        rejectionReason?: string;
+      };
+      if (status !== 'accepted' && status !== 'rejected') {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Недопустимый статус'});
+        return;
+      }
+
+      if (status === 'accepted' && appRow.team_name) {
+        const sync = await syncTeamMembershipOnAccept(
+          eventId,
+          Number(appRow.user_id),
+          String(appRow.team_name),
+          Boolean(appRow.is_captain),
+        );
+        if (!sync.ok) {
+          res.status(409).json(sync.error);
+          return;
+        }
+      }
+
+      await dbRun(
+        `UPDATE applications SET status = ?, rejection_reason = ? WHERE id = ?`,
+        status,
+        rejectionReason ? String(rejectionReason).trim() : null,
+        appId,
+      );
+
+      const [applicant, event] = await Promise.all([
+        dbGet<{email: string}>(`SELECT email FROM users WHERE id = ?`, Number(appRow.user_id)),
+        dbGet<{title: string}>(`SELECT title FROM events WHERE id = ?`, eventId),
+      ]);
+      if (applicant && event) {
+        await queueEmailNotification({
+          userId: Number(appRow.user_id),
+          recipientEmail: applicant.email,
+          type: status === 'accepted' ? 'application_accepted' : 'application_rejected',
+          subject: `Заявка ${status === 'accepted' ? 'принята' : 'отклонена'}: ${event.title}`,
+          body:
+            status === 'accepted'
+              ? `Ваша заявка #${appId} на «${event.title}» принята.`
+              : `Ваша заявка #${appId} на «${event.title}» отклонена. ${rejectionReason || ''}`,
+          eventId,
+        });
+      }
+
+      invalidateEventCache(eventId);
+      res.json({ok: true, status});
+    }),
+  );
+
+  // ---------------- TEAMS & INVITES ----------------
+  app.get(
+    `${apiPrefix}/events/:id/teams`,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const rawTeams = await dbAll<Record<string, unknown>>(
+        `SELECT t.*, u.full_name AS captain_name,
+                (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count
+         FROM teams t
+         JOIN users u ON u.id = t.captain_user_id
+         WHERE t.event_id = ?
+         ORDER BY t.created_at ASC`,
+        eventId,
+      );
+      const teams = rawTeams.map((t) => ({
+        ...t,
+        members_count: Number(t.members_count ?? 0),
+      }));
+      res.json({items: teams});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/events/:id/teams/lookup`,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const name = String(req.query.name || '').trim();
+      if (!name) {
+        res.json({found: false});
+        return;
+      }
+      const team = await dbGet<Record<string, unknown>>(
+        `SELECT t.id, t.name, t.captain_user_id, u.full_name AS captain_name,
+                (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count,
+                e.team_limit
+         FROM teams t
+         JOIN users u ON u.id = t.captain_user_id
+         JOIN events e ON e.id = t.event_id
+         WHERE t.event_id = ? AND LOWER(t.name) = LOWER(?)`,
+        eventId,
+        name,
+      );
+
+      if (!team) {
+        res.json({found: false});
+        return;
+      }
+      res.json({
+        found: true,
+        team: {
+          ...team,
+          members_count: Number(team.members_count ?? 0),
+        },
+      });
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/teams/:id/members`,
+    requireAuth,
+    ah(async (req, res) => {
+      const teamId = Number(req.params.id);
+      const team = await dbGet<{id: number; event_id: number; name: string; captain_user_id: number}>(
+        `SELECT * FROM teams WHERE id = ?`,
+        teamId,
+      );
+      if (!team) {
+        res.status(404).json({code: 'TEAM_NOT_FOUND', message: 'Команда не найдена'});
+        return;
+      }
+      const [isMember, access] = await Promise.all([
+        dbGet(`SELECT 1 AS ok FROM team_members WHERE team_id = ? AND user_id = ?`, teamId, req.authUser!.id),
+        getEffectiveEventAccess(req.authUser!.id, team.event_id),
+      ]);
+      if (!isMember && !access.canObserve) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Доступ только для участников команды'});
+        return;
+      }
+
+      const members = await dbAll(
+        `SELECT tm.*, u.full_name, u.email
+         FROM team_members tm
+         JOIN users u ON u.id = tm.user_id
+         WHERE tm.team_id = ?
+         ORDER BY tm.joined_at ASC`,
+        teamId,
+      );
+
+      const invites =
+        team.captain_user_id === req.authUser!.id || access.canManageEvent
+          ? await dbAll(`SELECT * FROM invites WHERE team_id = ? ORDER BY created_at DESC`, teamId)
+          : [];
+
+      res.json({team, members, invites});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/teams/:id/members/:userId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const teamId = Number(req.params.id);
+      const targetUserId = Number(req.params.userId);
+      const team = await dbGet<{id: number; event_id: number; name: string; captain_user_id: number}>(
+        `SELECT * FROM teams WHERE id = ?`,
+        teamId,
+      );
+      if (!team) {
+        res.status(404).json({code: 'TEAM_NOT_FOUND', message: 'Команда не найдена'});
+        return;
+      }
+      const access = await getEffectiveEventAccess(req.authUser!.id, team.event_id);
+      if (team.captain_user_id !== req.authUser!.id && !access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Только капитан может исключать участников'});
+        return;
+      }
+      if (targetUserId === team.captain_user_id) {
+        res.status(400).json({code: 'CANNOT_KICK_CAPTAIN', message: 'Капитан не может исключить сам себя'});
+        return;
+      }
+      await dbRun(`DELETE FROM team_members WHERE team_id = ? AND user_id = ?`, teamId, targetUserId);
+      await dbRun(
+        `UPDATE applications SET team_name = NULL WHERE event_id = ? AND user_id = ?`,
+        team.event_id,
+        targetUserId,
+      );
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/teams/:id/leave`,
+    requireAuth,
+    ah(async (req, res) => {
+      const teamId = Number(req.params.id);
+      const {newTeamName} = req.body as {newTeamName?: string};
+      const team = await dbGet<{id: number; event_id: number; name: string; captain_user_id: number}>(
+        `SELECT * FROM teams WHERE id = ?`,
+        teamId,
+      );
+      if (!team) {
+        res.status(404).json({code: 'TEAM_NOT_FOUND', message: 'Команда не найдена'});
+        return;
+      }
+
+      const event = (await dbGet<{application_deadline: string; team_limit: number}>(
+        `SELECT application_deadline, team_limit FROM events WHERE id = ?`,
+        team.event_id,
+      ))!;
+      const today = new Date().toISOString().slice(0, 10);
+      if (today > event.application_deadline) {
+        res.status(409).json({
+          code: 'DEADLINE_PASSED',
+          message: 'Выход или смена команды невозможны после окончания приёма заявок',
+        });
+        return;
+      }
+
+      await dbRun(`DELETE FROM team_members WHERE team_id = ? AND user_id = ?`, teamId, req.authUser!.id);
+
+      if (newTeamName && newTeamName.trim()) {
+        const sync = await syncTeamMembershipOnAccept(
+          team.event_id,
+          req.authUser!.id,
+          newTeamName.trim(),
+          false,
+          'direct',
+        );
+        if (!sync.ok) {
+          res.status(409).json(sync.error);
+          return;
+        }
+        await dbRun(
+          `UPDATE applications SET team_name = ?, is_captain = 0 WHERE event_id = ? AND user_id = ?`,
+          newTeamName.trim(),
+          team.event_id,
+          req.authUser!.id,
+        );
+      } else {
+        await dbRun(
+          `UPDATE applications SET team_name = NULL, is_captain = 0 WHERE event_id = ? AND user_id = ?`,
+          team.event_id,
+          req.authUser!.id,
+        );
+      }
+
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/invites`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const {usageLimit = 5} = req.body as {usageLimit?: number};
+
+      const team = await dbGet<{id: number; name: string; captain_user_id: number}>(
+        `SELECT * FROM teams WHERE event_id = ? AND captain_user_id = ?`,
+        eventId,
+        req.authUser!.id,
+      );
+
+      if (!team) {
+        res.status(403).json({
+          code: 'CAPTAIN_REQUIRED',
+          message: 'Только капитан принятой команды может создавать инвайт-ссылки',
+        });
+        return;
+      }
+
+      const event = (await dbGet<{application_deadline: string}>(
+        `SELECT application_deadline FROM events WHERE id = ?`,
+        eventId,
+      ))!;
+
+      const token = crypto.randomBytes(5).toString('hex').toUpperCase();
+      const r = await dbRun(
+        `INSERT INTO invites (event_id, team_id, captain_user_id, token, expires_at, usage_limit)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        eventId,
+        team.id,
+        req.authUser!.id,
+        token,
+        event.application_deadline,
+        Math.max(1, Math.min(50, Number(usageLimit))),
+      );
+
+      res.status(201).json({
+        id: Number(r.lastInsertRowid),
+        token,
+        expiresAt: event.application_deadline,
+        usageLimit: Math.max(1, Math.min(50, Number(usageLimit))),
+      });
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/invites/:token`,
+    ah(async (req, res) => {
+      const token = String(req.params.token).trim();
+      const invite = await dbGet<Record<string, unknown>>(
+        `SELECT i.*, e.title AS event_title, e.application_deadline, e.team_limit,
+                t.name AS team_name, u.full_name AS captain_name,
+                (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count
+         FROM invites i
+         JOIN events e ON e.id = i.event_id
+         JOIN teams t ON t.id = i.team_id
+         JOIN users u ON u.id = i.captain_user_id
+         WHERE i.token = ?`,
+        token,
+      );
+
+      if (!invite) {
+        res.status(404).json({code: 'INVITE_NOT_FOUND', message: 'Приглашение не найдено'});
+        return;
+      }
+
+      const membersCount = Number(invite.members_count ?? 0);
+      const today = new Date().toISOString().slice(0, 10);
+      const expired = today > String(invite.expires_at);
+      const exhausted = Number(invite.used_count) >= Number(invite.usage_limit);
+      const teamFull = membersCount >= Number(invite.team_limit);
+
+      res.json({
+        invite: {...invite, members_count: membersCount},
+        valid: !expired && !exhausted && !teamFull,
+        reason: expired
+          ? 'Срок действия ссылки истёк (дедлайн заявок прошёл)'
+          : exhausted
+            ? 'Превышен лимит использований ссылки'
+            : teamFull
+              ? `Команда уже укомплектована (лимит ${invite.team_limit} чел.)`
+              : null,
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/invites/:token/accept`,
+    requireAuth,
+    ah(async (req, res) => {
+      const token = String(req.params.token).trim();
+      const invite = await dbGet<Record<string, unknown>>(
+        `SELECT i.*, e.application_deadline, e.team_limit, e.auto_accept, t.name AS team_name
+         FROM invites i
+         JOIN events e ON e.id = i.event_id
+         JOIN teams t ON t.id = i.team_id
+         WHERE i.token = ?`,
+        token,
+      );
+
+      if (!invite) {
+        res.status(404).json({code: 'INVITE_NOT_FOUND', message: 'Приглашение не найдено'});
+        return;
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      if (today > String(invite.expires_at)) {
+        res.status(410).json({code: 'INVITE_EXPIRED', message: 'Срок действия инвайта истёк'});
+        return;
+      }
+      if (Number(invite.used_count) >= Number(invite.usage_limit)) {
+        res.status(409).json({code: 'INVITE_LIMIT_REACHED', message: 'Лимит использований инвайта исчерпан'});
+        return;
+      }
+
+      const eventId = Number(invite.event_id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (access.staffConflictBlocked) {
+        res.status(409).json({
+          code: 'STAFF_PARTICIPATION_FORBIDDEN',
+          message: 'Нельзя вступить как участник при наличии staff-роли на этом мероприятии',
+        });
+        return;
+      }
+
+      const sync = await syncTeamMembershipOnAccept(
+        eventId,
+        req.authUser!.id,
+        String(invite.team_name),
+        false,
+        'invite',
+      );
+      if (!sync.ok) {
+        res.status(409).json(sync.error);
+        return;
+      }
+
+      await dbRun(
+        `UPDATE invites SET used_count = used_count + 1 WHERE id = ?`,
+        Number(invite.id),
+      );
+      res.json({ok: true, eventId, teamName: invite.team_name});
+    }),
+  );
+
+  // ---------------- RESULTS & JUDGING ----------------
+  app.get(
+    `${apiPrefix}/stages/:id/results`,
+    requireAuth,
+    ah(async (req, res) => {
+      const stageId = Number(req.params.id);
+      const stage = await dbGet<{id: number; event_id: number}>(
+        `SELECT * FROM stages WHERE id = ?`,
+        stageId,
+      );
+      if (!stage) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      const access = await getEffectiveEventAccess(req.authUser!.id, stage.event_id);
+      if (!access.canObserve) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Нет доступа к результатам этапа'});
+        return;
+      }
+
+      const [rawEntries, calculated] = await Promise.all([
+        dbAll(
+          `SELECT r.*, u.full_name AS judge_name
+           FROM results r
+           JOIN users u ON u.id = r.judge_id
+           WHERE r.stage_id = ?
+           ORDER BY r.updated_at DESC`,
+          stageId,
+        ),
+        calculateStageStandings(stageId),
+      ]);
+
+      res.json({
+        stage: calculated.stage,
+        standings: calculated.standings,
+        judgeEntries: rawEntries,
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/stages/:id/results`,
+    requireAuth,
+    ah(async (req, res) => {
+      const stageId = Number(req.params.id);
+      const stage = await dbGet<{id: number; event_id: number}>(
+        `SELECT * FROM stages WHERE id = ?`,
+        stageId,
+      );
+      if (!stage) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      const access = await getEffectiveEventAccess(req.authUser!.id, stage.event_id);
+      if (!access.canJudge) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Только судья или организатор может вносить результаты'});
+        return;
+      }
+
+      const {applicationId, metricValue, note} = req.body as {
+        applicationId?: number;
+        metricValue?: number;
+        note?: string;
+      };
+      if (!applicationId || metricValue === undefined || Number.isNaN(Number(metricValue))) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите заявку и числовое значение метрики'});
+        return;
+      }
+
+      const existing = await dbGet<{id: number; metric_value: number; note: string | null}>(
+        `SELECT id, metric_value, note FROM results WHERE stage_id = ? AND application_id = ? AND judge_id = ?`,
+        stageId,
+        Number(applicationId),
+        req.authUser!.id,
+      );
+
+      if (existing) {
+        await dbRun(
+          `UPDATE results SET metric_value = ?, note = ?, updated_at = datetime('now') WHERE id = ?`,
+          Number(metricValue),
+          note ? String(note).trim() : null,
+          existing.id,
+        );
+
+        await logResultAudit({
+          eventId: stage.event_id,
+          entity: 'result',
+          entityId: existing.id,
+          userId: req.authUser!.id,
+          action: 'UPDATE',
+          oldValue: {stageId, applicationId, metric_value: existing.metric_value, note: existing.note},
+          newValue: {stageId, applicationId, metric_value: Number(metricValue), note: note ?? null},
+        });
+      } else {
+        const ins = await dbRun(
+          `INSERT INTO results (stage_id, application_id, judge_id, metric_value, note)
+           VALUES (?, ?, ?, ?, ?)`,
+          stageId,
+          Number(applicationId),
+          req.authUser!.id,
+          Number(metricValue),
+          note ? String(note).trim() : null,
+        );
+
+        await logResultAudit({
+          eventId: stage.event_id,
+          entity: 'result',
+          entityId: Number(ins.lastInsertRowid),
+          userId: req.authUser!.id,
+          action: 'CREATE',
+          oldValue: null,
+          newValue: {stageId, applicationId, metric_value: Number(metricValue), note: note ?? null},
+        });
+      }
+
+      invalidateEventCache(stage.event_id);
+      res.json({ok: true});
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/results/:id`,
+    requireAuth,
+    ah(async (req, res) => {
+      const resultId = Number(req.params.id);
+      const existing = await dbGet<{
+        id: number;
+        stage_id: number;
+        application_id: number;
+        metric_value: number;
+        note: string | null;
+        event_id: number;
+      }>(
+        `SELECT r.*, s.event_id FROM results r JOIN stages s ON s.id = r.stage_id WHERE r.id = ?`,
+        resultId,
+      );
+
+      if (!existing) {
+        res.status(404).json({code: 'RESULT_NOT_FOUND', message: 'Результат не найден'});
+        return;
+      }
+      const access = await getEffectiveEventAccess(req.authUser!.id, existing.event_id);
+      if (!access.canJudge) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав для изменения результата'});
+        return;
+      }
+
+      const {metricValue, note} = req.body as {metricValue?: number; note?: string};
+      if (metricValue === undefined || Number.isNaN(Number(metricValue))) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректное значение'});
+        return;
+      }
+
+      await dbRun(
+        `UPDATE results SET metric_value = ?, note = ?, updated_at = datetime('now') WHERE id = ?`,
+        Number(metricValue),
+        note !== undefined ? String(note) : existing.note,
+        resultId,
+      );
+
+      await logResultAudit({
+        eventId: existing.event_id,
+        entity: 'result',
+        entityId: resultId,
+        userId: req.authUser!.id,
+        action: 'UPDATE',
+        oldValue: {metric_value: existing.metric_value, note: existing.note},
+        newValue: {metric_value: Number(metricValue), note: note ?? existing.note},
+      });
+
+      invalidateEventCache(existing.event_id);
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/stages/:id/adjust`,
+    requireAuth,
+    ah(async (req, res) => {
+      const stageId = Number(req.params.id);
+      const stage = await dbGet<{id: number; event_id: number}>(
+        `SELECT * FROM stages WHERE id = ?`,
+        stageId,
+      );
+      if (!stage) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      const access = await getEffectiveEventAccess(req.authUser!.id, stage.event_id);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Корректировка мест доступна только организатору'});
+        return;
+      }
+      const {applicationId, adjustedScore, manualPlace, note} = req.body as {
+        applicationId?: number;
+        adjustedScore?: number | null;
+        manualPlace?: number | null;
+        note?: string;
+      };
+      if (!applicationId) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите заявку'});
+        return;
+      }
+
+      const prev = await dbGet(
+        `SELECT * FROM stage_adjustments WHERE stage_id = ? AND application_id = ?`,
+        stageId,
+        Number(applicationId),
+      );
+
+      await dbRun(
+        `INSERT INTO stage_adjustments (stage_id, application_id, adjusted_score, manual_place, note, updated_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT (stage_id, application_id) DO UPDATE SET
+           adjusted_score = EXCLUDED.adjusted_score,
+           manual_place = EXCLUDED.manual_place,
+           note = EXCLUDED.note,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = EXCLUDED.updated_at`,
+        stageId,
+        Number(applicationId),
+        adjustedScore !== undefined && adjustedScore !== null ? Number(adjustedScore) : null,
+        manualPlace !== undefined && manualPlace !== null ? Number(manualPlace) : null,
+        note ? String(note) : 'Корректировка организатора',
+        req.authUser!.id,
+      );
+
+      await logResultAudit({
+        eventId: stage.event_id,
+        entity: 'stage_adjustment',
+        entityId: Number(applicationId),
+        userId: req.authUser!.id,
+        action: prev ? 'UPDATE' : 'CREATE',
+        oldValue: prev ?? null,
+        newValue: {stageId, adjustedScore, manualPlace, note},
+      });
+
+      invalidateEventCache(stage.event_id);
+      res.json({ok: true});
+    }),
+  );
+
+  // ---------------- STANDINGS (PUBLIC) & PUBLISHING ----------------
+  app.get(
+    `${apiPrefix}/events/:id/stages/:stageId/standings`,
+    optionalAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const stageId = Number(req.params.stageId);
+      const stage = await dbGet<{id: number; status: string}>(
+        `SELECT * FROM stages WHERE id = ? AND event_id = ?`,
+        stageId,
+        eventId,
+      );
+
+      if (!stage) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+
+      const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+      if (stage.status !== 'published' && !access.canObserve) {
+        res.json({published: false, stage, standings: []});
+        return;
+      }
+
+      const cacheKey = `event:${eventId}:stage:${stageId}:${stage.status}`;
+      const cached = getCached<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.json(cached);
+        return;
+      }
+
+      const calc = await calculateStageStandings(stageId);
+      const payload = {published: stage.status === 'published', ...calc};
+      if (stage.status === 'published') setCached(cacheKey, payload);
+      res.json(payload);
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/stages/:stageId/publish`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const stageId = Number(req.params.stageId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Публикация результатов доступна только организатору'});
+        return;
+      }
+
+      await dbRun(
+        `UPDATE stages SET status = 'published', published_at = datetime('now') WHERE id = ? AND event_id = ?`,
+        stageId,
+        eventId,
+      );
+
+      const [event, stage, recipients] = await Promise.all([
+        dbGet<{title: string}>(`SELECT title FROM events WHERE id = ?`, eventId),
+        dbGet<{title: string}>(`SELECT title FROM stages WHERE id = ?`, stageId),
+        dbAll<{id: number; email: string}>(
+          `SELECT DISTINCT u.id, u.email FROM applications a JOIN users u ON u.id = a.user_id
+           WHERE a.event_id = ? AND a.status IN ('submitted','accepted')`,
+          eventId,
+        ),
+      ]);
+
+      if (event && stage) {
+        for (const r of recipients) {
+          await queueEmailNotification({
+            userId: r.id,
+            recipientEmail: r.email,
+            type: 'stage_published',
+            subject: `Опубликованы результаты этапа: ${event.title}`,
+            body: `Итоги этапа «${stage.title}» мероприятия «${event.title}» доступны в публичной таблице.`,
+            eventId,
+          });
+        }
+      }
+
+      invalidateEventCache(eventId);
+      res.json({ok: true});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/events/:id/standings`,
+    optionalAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const cacheKey = `event:${eventId}:season`;
+      const cached = getCached<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        res.json(cached);
+        return;
+      }
+
+      const [publishedRows, rules] = await Promise.all([
+        dbAll<Record<string, unknown>>(
+          `SELECT ss.*, u.full_name AS participant_name, a.team_name
+           FROM season_standings ss
+           JOIN applications a ON a.id = ss.application_id
+           JOIN users u ON u.id = a.user_id
+           WHERE ss.event_id = ?
+           ORDER BY ss.place ASC, ss.score DESC`,
+          eventId,
+        ),
+        dbAll(`SELECT * FROM season_rules WHERE event_id = ? ORDER BY version DESC`, eventId),
+      ]);
+
+      const payload = {
+        published: publishedRows.length > 0,
+        standings: publishedRows,
+        rules,
+      };
+      if (publishedRows.length > 0) setCached(cacheKey, payload);
+      res.json(payload);
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/standings/publish`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Публикация доступна только организатору'});
+        return;
+      }
+
+      const calc = await calculateSeasonStandings(eventId);
+      await dbRun(`DELETE FROM season_standings WHERE event_id = ?`, eventId);
+      for (const row of calc.standings) {
+        await dbRun(
+          `INSERT INTO season_standings (event_id, application_id, score, place, tie_note, rule_version, published_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`,
+          eventId,
+          row.application_id,
+          row.score,
+          row.place,
+          row.is_tie ? 'Ничья' : null,
+          calc.ruleVersion,
+        );
+      }
+
+      const [event, recipients] = await Promise.all([
+        dbGet<{title: string}>(`SELECT title FROM events WHERE id = ?`, eventId),
+        dbAll<{id: number; email: string}>(
+          `SELECT DISTINCT u.id, u.email FROM applications a JOIN users u ON u.id = a.user_id
+           WHERE a.event_id = ? AND a.status = 'accepted'`,
+          eventId,
+        ),
+      ]);
+
+      if (event) {
+        for (const r of recipients) {
+          await queueEmailNotification({
+            userId: r.id,
+            recipientEmail: r.email,
+            type: 'season_published',
+            subject: `Опубликован итог сезона: ${event.title}`,
+            body: `Итоговая таблица сезона мероприятия «${event.title}» (версия правила v${calc.ruleVersion}) опубликована.`,
+            eventId,
+          });
+        }
+      }
+
+      invalidateEventCache(eventId);
+      res.json({ok: true, ruleVersion: calc.ruleVersion, count: calc.standings.length});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/season-rules`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+
+      const {name, ruleDefinition, previewOnly} = req.body as {
+        name?: string;
+        ruleDefinition?: SeasonRuleDefinition;
+        previewOnly?: boolean;
+      };
+
+      if (!ruleDefinition || !ruleDefinition.mode) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите параметры правила подсчёта'});
+        return;
+      }
+
+      try {
+        const preview = await calculateSeasonStandings(eventId, ruleDefinition);
+        if (previewOnly) {
+          res.json({preview: true, ...preview});
+          return;
+        }
+
+        const maxVer = await dbGet<{v: number | string}>(
+          `SELECT COALESCE(MAX(version), 0) AS v FROM season_rules WHERE event_id = ?`,
+          eventId,
+        );
+        const currentMaxVer = Number(maxVer?.v ?? 0);
+        const nextVersion = currentMaxVer + 1;
+
+        await dbRun(`UPDATE season_rules SET active = 0 WHERE event_id = ?`, eventId);
+        const ins = await dbRun(
+          `INSERT INTO season_rules (event_id, name, rule_definition, version, active)
+           VALUES (?, ?, ?, ?, 1)`,
+          eventId,
+          (name || `Правило сезона v${nextVersion}`).trim(),
+          JSON.stringify(ruleDefinition),
+          nextVersion,
+        );
+
+        await logResultAudit({
+          eventId,
+          entity: 'season_rule',
+          entityId: Number(ins.lastInsertRowid),
+          userId: req.authUser!.id,
+          action: 'CREATE_VERSION',
+          oldValue: {version: currentMaxVer},
+          newValue: {version: nextVersion, ruleDefinition},
+        });
+
+        invalidateEventCache(eventId);
+        res.status(201).json({ok: true, version: nextVersion, ...preview});
+      } catch (err) {
+        res.status(400).json({
+          code: 'RULE_FORMULA_ERROR',
+          message: err instanceof Error ? err.message : 'Ошибка в формуле расчёта',
+        });
+      }
+    }),
+  );
+
+  // ---------------- BROADCAST NOTIFICATIONS ----------------
+  app.post(
+    `${apiPrefix}/events/:id/broadcast`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Только организатор может делать рассылку'});
+        return;
+      }
+      const {subject, body, targetStatus = 'all'} = req.body as {
+        subject?: string;
+        body?: string;
+        targetStatus?: string;
+      };
+      if (!subject || !body) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Заполните тему и текст рассылки'});
+        return;
+      }
+
+      const recipients = await dbAll<{id: number; email: string; status: string}>(
+        `SELECT DISTINCT u.id, u.email, a.status
+         FROM applications a JOIN users u ON u.id = a.user_id
+         WHERE a.event_id = ?`,
+        eventId,
+      );
+
+      const filtered = recipients.filter(
+        (r) => targetStatus === 'all' || r.status === targetStatus,
+      );
+      for (const r of filtered) {
+        await queueEmailNotification({
+          userId: r.id,
+          recipientEmail: r.email,
+          type: 'organizer_broadcast',
+          subject: subject.trim(),
+          body: body.trim(),
+          eventId,
+        });
+      }
+      res.json({ok: true, sentCount: filtered.length});
+    }),
+  );
+
+  // ---------------- ANALYTICS ----------------
+  app.get(
+    `${apiPrefix}/analytics/events`,
+    requireAuth,
+    ah(async (req, res) => {
+      const owner = await isPortalOwner(req.authUser!.id);
+      const filterEventId = req.query.event_id ? Number(req.query.event_id) : null;
+
+      const allEvents = await dbAll<{
+        id: number;
+        title: string;
+        format: string;
+        status: string;
+        start_date: string;
+        city_name: string;
+        country_name: string;
+      }>(
+        `SELECT e.id, e.title, e.format, e.status, e.start_date,
+                ci.name_ru AS city_name, co.name_ru AS country_name
+         FROM events e
+         JOIN cities ci ON ci.id = e.city_id
+         JOIN countries co ON co.id = e.country_id`,
+      );
+
+      const visibleEvents: typeof allEvents = [];
+      for (const ev of allEvents) {
+        if (filterEventId && ev.id !== filterEventId) continue;
+        if (owner) {
+          visibleEvents.push(ev);
+          continue;
+        }
+        const access = await getEffectiveEventAccess(req.authUser!.id, ev.id);
+        if (access.canViewAnalytics) {
+          visibleEvents.push(ev);
+        }
+      }
+
+      const visibleIds = visibleEvents.map((e) => e.id);
+      if (visibleIds.length === 0) {
+        res.json({
+          scope: owner ? 'owner' : 'organizer',
+          events: [],
+          summary: {
+            totalEvents: 0,
+            totalApplications: 0,
+            acceptedApplications: 0,
+            rejectedApplications: 0,
+            draftApplications: 0,
+            conversionRate: 0,
+            totalTeams: 0,
+          },
+          byCity: [],
+          byFormat: [],
+          timeline: [],
+          eventsBreakdown: [],
+        });
+        return;
+      }
+
+      const placeholders = visibleIds.map(() => '?').join(',');
+      const [apps, teamsCountRow] = await Promise.all([
+        dbAll<{
+          id: number;
+          event_id: number;
+          status: string;
+          created_at: string;
+          city_name: string;
+          format: string;
+        }>(
+          `SELECT a.*, e.title AS event_title, e.format, ci.name_ru AS city_name
+           FROM applications a
+           JOIN events e ON e.id = a.event_id
+           JOIN cities ci ON ci.id = e.city_id
+           WHERE a.event_id IN (${placeholders})`,
+          ...visibleIds,
+        ),
+        dbGet<{cnt: number | string}>(
+          `SELECT COUNT(*) AS cnt FROM teams WHERE event_id IN (${placeholders})`,
+          ...visibleIds,
+        ),
+      ]);
+
+      const accepted = apps.filter((a) => a.status === 'accepted').length;
+      const rejected = apps.filter((a) => a.status === 'rejected').length;
+      const submitted = apps.filter((a) => a.status === 'submitted').length;
+      const drafts = apps.filter((a) => a.status === 'draft').length;
+      const totalNonDraft = accepted + rejected + submitted;
+
+      const cityMap = new Map<string, number>();
+      const formatMap = new Map<string, number>();
+      const dateMap = new Map<string, number>();
+
+      for (const a of apps) {
+        cityMap.set(a.city_name, (cityMap.get(a.city_name) ?? 0) + 1);
+        formatMap.set(a.format, (formatMap.get(a.format) ?? 0) + 1);
+        const day = String(a.created_at).slice(0, 10);
+        dateMap.set(day, (dateMap.get(day) ?? 0) + 1);
+      }
+
+      const eventsBreakdown = visibleEvents.map((ev) => {
+        const evApps = apps.filter((a) => a.event_id === ev.id);
+        const evAcc = evApps.filter((a) => a.status === 'accepted').length;
+        const evRej = evApps.filter((a) => a.status === 'rejected').length;
+        return {
+          id: ev.id,
+          title: ev.title,
+          format: ev.format,
+          city: ev.city_name,
+          total: evApps.length,
+          accepted: evAcc,
+          rejected: evRej,
+          pending: evApps.filter((a) => a.status === 'submitted').length,
+        };
+      });
+
+      res.json({
+        scope: owner ? 'owner' : 'organizer',
+        events: visibleEvents,
+        summary: {
+          totalEvents: visibleEvents.length,
+          totalApplications: apps.length,
+          acceptedApplications: accepted,
+          rejectedApplications: rejected,
+          draftApplications: drafts,
+          conversionRate:
+            totalNonDraft > 0 ? Math.round((accepted / totalNonDraft) * 100) : 0,
+          totalTeams: Number(teamsCountRow?.cnt ?? 0),
+        },
+        byCity: Array.from(cityMap.entries()).map(([name, count]) => ({name, count})),
+        byFormat: Array.from(formatMap.entries()).map(([format, count]) => ({format, count})),
+        timeline: Array.from(dateMap.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([date, count]) => ({date, count})),
+        eventsBreakdown,
+      });
+    }),
+  );
+
+  // ---------------- ADMIN / PORTAL OWNER ----------------
+  app.get(
+    `${apiPrefix}/admin/users`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const users = await dbAll<{id: number; email: string; full_name: string; banned: number}>(
+        `SELECT id, email, full_name, email_verified, banned, is_demo, created_at
+         FROM users ORDER BY id ASC`,
+      );
+
+      const enriched = await Promise.all(
+        users.map(async (u) => ({
+          ...u,
+          roles: await getAllUserRolesWithScope(u.id),
+        })),
+      );
+      res.json({items: enriched});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/users/:id/ban`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const targetId = Number(req.params.id);
+      if (targetId === req.authUser!.id) {
+        res.status(400).json({code: 'CANNOT_BAN_SELF', message: 'Нельзя заблокировать самого себя'});
+        return;
+      }
+      await dbRun(`UPDATE users SET banned = 1 WHERE id = ?`, targetId);
+      res.json({ok: true, banned: 1});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/users/:id/unban`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      await dbRun(`UPDATE users SET banned = 0 WHERE id = ?`, Number(req.params.id));
+      res.json({ok: true, banned: 0});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/admin/audit/results`,
+    requireAuth,
+    ah(async (req, res) => {
+      const owner = await isPortalOwner(req.authUser!.id);
+      const eventId = req.query.event_id ? Number(req.query.event_id) : null;
+
+      if (!owner) {
+        if (!eventId) {
+          res.status(403).json({code: 'FORBIDDEN', message: 'Укажите мероприятие для просмотра журнала аудита'});
+          return;
+        }
+        const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+        if (!access.canViewAudit) {
+          res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав для просмотра аудита'});
+          return;
+        }
+      }
+
+      const rows = eventId
+        ? await dbAll(
+            `SELECT al.*, u.full_name AS actor_name, u.email AS actor_email, e.title AS event_title
+             FROM audit_logs al
+             LEFT JOIN users u ON u.id = al.user_id
+             LEFT JOIN events e ON e.id = al.event_id
+             WHERE al.event_id = ?
+             ORDER BY al.created_at DESC, al.id DESC LIMIT 100`,
+            eventId,
+          )
+        : await dbAll(
+            `SELECT al.*, u.full_name AS actor_name, u.email AS actor_email, e.title AS event_title
+             FROM audit_logs al
+             LEFT JOIN users u ON u.id = al.user_id
+             LEFT JOIN events e ON e.id = al.event_id
+             ORDER BY al.created_at DESC, al.id DESC LIMIT 150`,
+          );
+
+      res.json({items: rows});
+    }),
+  );
+
+  // ---------------- LIVE WEATHER WIDGET (OPEN-METEO) ----------------
+  const weatherCache = new Map<string, {ts: number; data: unknown}>();
+
+  app.get(
+    `${apiPrefix}/widgets/live`,
+    ah(async (req, res) => {
+      const lat = Number(req.query.lat ?? 55.79);
+      const lng = Number(req.query.lng ?? 49.12);
+      const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+      const now = Date.now();
+      const TTL = 10 * 60 * 1000;
+
+      let weather: {
+        temp: number;
+        windSpeed: number;
+        weatherCode: number;
+      } | null = null;
+      const cachedW = weatherCache.get(cacheKey);
+      if (cachedW && now - cachedW.ts < TTL) {
+        weather = cachedW.data as typeof weather;
+      } else {
+        try {
+          const wRes = await fetch(
+            `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,wind_speed_10m,weather_code&wind_speed_unit=ms`,
+            {signal: AbortSignal.timeout(3500)},
+          );
+          if (wRes.ok) {
+            const json = (await wRes.json()) as {
+              current?: {temperature_2m?: number; wind_speed_10m?: number; weather_code?: number};
+            };
+            if (json.current && typeof json.current.temperature_2m === 'number') {
+              weather = {
+                temp: Math.round(json.current.temperature_2m),
+                windSpeed: Math.round((json.current.wind_speed_10m ?? 0) * 10) / 10,
+                weatherCode: json.current.weather_code ?? 0,
+              };
+              weatherCache.set(cacheKey, {ts: now, data: weather});
+            }
+          }
+        } catch {
+          weather = null;
+        }
+      }
+
+      res.json({weather});
+    }),
+  );
+}

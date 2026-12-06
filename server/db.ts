@@ -1,0 +1,907 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import pg from 'pg';
+
+const {Pool, Client} = pg;
+
+export type DbMode = 'postgres' | 'sqlite' | 'pending';
+
+export interface PostgresConfig {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl: boolean;
+}
+
+export interface RunResult {
+  lastInsertRowid: number;
+  changes: number;
+}
+
+interface SqliteDbLike {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    get(...params: unknown[]): unknown;
+    all(...params: unknown[]): unknown[];
+    run(...params: unknown[]): {lastInsertRowid: number | bigint; changes: number | bigint};
+  };
+}
+
+let currentMode: DbMode = 'pending';
+let pgPool: pg.Pool | null = null;
+let sqliteDb: SqliteDbLike | null = null;
+
+export function getDbMode(): DbMode {
+  return currentMode;
+}
+
+export function isSetupLocked(): boolean {
+  return currentMode === 'postgres' && process.env.SETUP_REQUIRED !== 'true';
+}
+
+function sanitizeEnvValue(val: string, fieldName: string): string {
+  if (/[\r\n\0]/.test(val)) {
+    throw new Error(`Недопустимые управляющие символы в поле «${fieldName}»`);
+  }
+  return val;
+}
+
+function buildPgSslConfig(ssl: boolean): boolean | {rejectUnauthorized: boolean} {
+  if (!ssl) return false;
+  if (process.env.PGSSL_VERIFY === 'true') {
+    return {rejectUnauthorized: true};
+  }
+  return {rejectUnauthorized: false};
+}
+
+function getPgPoolConfigFromEnv(): pg.PoolConfig | null {
+  const databaseUrl = (process.env.DATABASE_URL || '').trim();
+  const host = (process.env.PGHOST || '').trim();
+  const sslEnabled =
+    process.env.PGSSL === 'true' ||
+    process.env.PGSSL === 'require' ||
+    process.env.PGSSLMODE === 'require';
+
+  if (databaseUrl) {
+    return {
+      connectionString: databaseUrl,
+      ssl: buildPgSslConfig(sslEnabled),
+      max: 12,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 8_000,
+    };
+  }
+
+  if (host) {
+    return {
+      host,
+      port: Number(process.env.PGPORT || 5432),
+      database: (process.env.PGDATABASE || 'placefest').trim(),
+      user: (process.env.PGUSER || 'postgres').trim(),
+      password: process.env.PGPASSWORD || '',
+      ssl: buildPgSslConfig(sslEnabled),
+      max: 12,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 8_000,
+    };
+  }
+
+  return null;
+}
+
+function convertPlaceholders(sql: string): string {
+  let index = 0;
+  let out = '';
+  let inSingleQuote = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      out += ch;
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += sql[i + 1];
+        i++;
+      } else {
+        inSingleQuote = !inSingleQuote;
+      }
+      continue;
+    }
+    if (ch === '?' && !inSingleQuote) {
+      index++;
+      out += `$${index}`;
+      continue;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+function normalizeSqlForPg(sql: string): string {
+  let normalized = sql.replace(
+    /datetime\('now'\)/gi,
+    "TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+  );
+  normalized = convertPlaceholders(normalized);
+  return normalized;
+}
+
+const TABLES_WITHOUT_ID = new Set(['application_values', 'portal_config']);
+
+function shouldAppendReturningId(sql: string): boolean {
+  if (!/^\s*INSERT\b/i.test(sql)) return false;
+  if (/\bRETURNING\b/i.test(sql)) return false;
+  const match = sql.match(/^\s*INSERT\s+INTO\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
+  if (!match) return false;
+  return !TABLES_WITHOUT_ID.has(match[1].toLowerCase());
+}
+
+function requireActiveDb() {
+  if (currentMode === 'pending') {
+    throw new Error('SETUP_REQUIRED');
+  }
+}
+
+export async function dbGet<T = Record<string, unknown>>(
+  sql: string,
+  ...params: unknown[]
+): Promise<T | undefined> {
+  requireActiveDb();
+  if (currentMode === 'postgres' && pgPool) {
+    const pgSql = normalizeSqlForPg(sql);
+    const res = await pgPool.query(pgSql, params);
+    return (res.rows[0] as T | undefined) ?? undefined;
+  }
+  if (!sqliteDb) throw new Error('SQLite не инициализирована');
+  return sqliteDb.prepare(sql).get(...params) as T | undefined;
+}
+
+export async function dbAll<T = Record<string, unknown>>(
+  sql: string,
+  ...params: unknown[]
+): Promise<T[]> {
+  requireActiveDb();
+  if (currentMode === 'postgres' && pgPool) {
+    const pgSql = normalizeSqlForPg(sql);
+    const res = await pgPool.query(pgSql, params);
+    return res.rows as T[];
+  }
+  if (!sqliteDb) throw new Error('SQLite не инициализирована');
+  return sqliteDb.prepare(sql).all(...params) as T[];
+}
+
+export async function dbRun(
+  sql: string,
+  ...params: unknown[]
+): Promise<RunResult> {
+  requireActiveDb();
+  if (currentMode === 'postgres' && pgPool) {
+    let pgSql = normalizeSqlForPg(sql);
+    const expectsId = shouldAppendReturningId(pgSql);
+    if (expectsId) {
+      pgSql = `${pgSql.trim().replace(/;+$/, '')} RETURNING id`;
+    }
+    const res = await pgPool.query(pgSql, params);
+    const insertedId =
+      expectsId && res.rows[0] && res.rows[0].id !== undefined
+        ? Number(res.rows[0].id)
+        : 0;
+    return {
+      lastInsertRowid: insertedId,
+      changes: res.rowCount ?? 0,
+    };
+  }
+  if (!sqliteDb) throw new Error('SQLite не инициализирована');
+  const res = sqliteDb.prepare(sql).run(...params);
+  return {
+    lastInsertRowid: Number(res.lastInsertRowid),
+    changes: Number(res.changes),
+  };
+}
+
+export async function assignUserRole(
+  userId: number,
+  roleCode: string,
+  scope: 'global' | 'event',
+  eventId: number | null,
+): Promise<void> {
+  if (scope === 'global' || eventId === null) {
+    const exists = await dbGet<{id: number}>(
+      `SELECT id FROM user_roles
+       WHERE user_id = ? AND role_code = ? AND scope = 'global'`,
+      userId,
+      roleCode,
+    );
+    if (!exists) {
+      await dbRun(
+        `INSERT INTO user_roles (user_id, role_code, scope, event_id)
+         VALUES (?, ?, 'global', NULL)`,
+        userId,
+        roleCode,
+      );
+    }
+    return;
+  }
+
+  const exists = await dbGet<{id: number}>(
+    `SELECT id FROM user_roles
+     WHERE user_id = ? AND role_code = ? AND scope = 'event' AND event_id = ?`,
+    userId,
+    roleCode,
+    eventId,
+  );
+  if (!exists) {
+    await dbRun(
+      `INSERT INTO user_roles (user_id, role_code, scope, event_id)
+       VALUES (?, ?, 'event', ?)`,
+      userId,
+      roleCode,
+      eventId,
+    );
+  }
+}
+
+const POSTGRES_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS portal_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    email_verified INTEGER NOT NULL DEFAULT 0,
+    verification_token TEXT,
+    reset_token TEXT,
+    reset_expires_at TEXT,
+    pdn_consent INTEGER NOT NULL DEFAULT 1,
+    banned INTEGER NOT NULL DEFAULT 0,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE TABLE IF NOT EXISTS roles (
+    id SERIAL PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    name_ru TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS countries (
+    id SERIAL PRIMARY KEY,
+    iso TEXT NOT NULL UNIQUE,
+    name_ru TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS cities (
+    id SERIAL PRIMARY KEY,
+    country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
+    name_ru TEXT NOT NULL,
+    lat DOUBLE PRECISION NOT NULL,
+    lng DOUBLE PRECISION NOT NULL,
+    UNIQUE(country_id, name_ru)
+  );
+
+  CREATE TABLE IF NOT EXISTS phone_codes (
+    id SERIAL PRIMARY KEY,
+    country_id INTEGER NOT NULL UNIQUE REFERENCES countries(id) ON DELETE CASCADE,
+    code TEXT NOT NULL,
+    mask TEXT NOT NULL,
+    min_digits INTEGER NOT NULL,
+    max_digits INTEGER NOT NULL,
+    example TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS license_plate_formats (
+    id SERIAL PRIMARY KEY,
+    country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
+    name_ru TEXT NOT NULL,
+    regex TEXT NOT NULL,
+    mask TEXT NOT NULL,
+    example TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS events (
+    id SERIAL PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    format TEXT NOT NULL CHECK(format IN ('car_audio', 'tuning_expo', 'city_quest', 'quiz', 'sport')),
+    country_id INTEGER NOT NULL REFERENCES countries(id),
+    city_id INTEGER NOT NULL REFERENCES cities(id),
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    application_deadline TEXT NOT NULL,
+    auto_accept INTEGER NOT NULL DEFAULT 0,
+    team_limit INTEGER NOT NULL DEFAULT 4,
+    allow_staff_participation INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden')),
+    invite_only INTEGER NOT NULL DEFAULT 0,
+    image_url TEXT,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE TABLE IF NOT EXISTS user_roles (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role_code TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('global', 'event')),
+    event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    UNIQUE(user_id, role_code, scope, event_id)
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS uq_user_roles_global
+    ON user_roles (user_id, role_code) WHERE scope = 'global';
+
+  CREATE TABLE IF NOT EXISTS stages (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    stage_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    metric_type TEXT NOT NULL CHECK(metric_type IN ('db', 'points', 'time', 'vote')),
+    judges_count INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published')),
+    published_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS form_fields (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    field_key TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('text', 'number', 'select', 'multiselect', 'date', 'phone', 'license_plate', 'checkbox', 'radio')),
+    label TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 0,
+    validation_rule TEXT,
+    options_json TEXT,
+    field_order INTEGER NOT NULL DEFAULT 1,
+    depends_on_key TEXT,
+    depends_on_value TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS applications (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'submitted', 'accepted', 'rejected')),
+    team_name TEXT,
+    is_captain INTEGER NOT NULL DEFAULT 0,
+    rejection_reason TEXT,
+    pdn_consent INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    submitted_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS application_values (
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    form_field_id INTEGER NOT NULL REFERENCES form_fields(id) ON DELETE CASCADE,
+    value TEXT NOT NULL,
+    PRIMARY KEY (application_id, form_field_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS teams (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    captain_user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    UNIQUE(event_id, name)
+  );
+
+  CREATE TABLE IF NOT EXISTS team_members (
+    id SERIAL PRIMARY KEY,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    joined_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    source TEXT NOT NULL DEFAULT 'direct' CHECK(source IN ('direct', 'invite')),
+    UNIQUE(team_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS invites (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    captain_user_id INTEGER NOT NULL REFERENCES users(id),
+    token TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    usage_limit INTEGER NOT NULL DEFAULT 5,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE TABLE IF NOT EXISTS results (
+    id SERIAL PRIMARY KEY,
+    stage_id INTEGER NOT NULL REFERENCES stages(id) ON DELETE CASCADE,
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    judge_id INTEGER NOT NULL REFERENCES users(id),
+    metric_value DOUBLE PRECISION NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    UNIQUE(stage_id, application_id, judge_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS stage_adjustments (
+    id SERIAL PRIMARY KEY,
+    stage_id INTEGER NOT NULL REFERENCES stages(id) ON DELETE CASCADE,
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    adjusted_score DOUBLE PRECISION,
+    manual_place INTEGER,
+    note TEXT,
+    updated_by INTEGER REFERENCES users(id),
+    updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    UNIQUE(stage_id, application_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS season_rules (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    rule_definition TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE TABLE IF NOT EXISTS season_standings (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    score DOUBLE PRECISION NOT NULL,
+    place INTEGER NOT NULL,
+    tie_note TEXT,
+    rule_version INTEGER NOT NULL DEFAULT 1,
+    published_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    UNIQUE(event_id, application_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id SERIAL PRIMARY KEY,
+    event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    entity TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    user_id INTEGER REFERENCES users(id),
+    action TEXT NOT NULL,
+    old_value TEXT,
+    new_value TEXT,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE TABLE IF NOT EXISTS notifications (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    recipient_email TEXT NOT NULL,
+    type TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'email',
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+    sent_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
+  CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
+  CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
+  CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event_id, created_at);
+`;
+
+const SQLITE_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS portal_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    email_verified INTEGER NOT NULL DEFAULT 0,
+    verification_token TEXT,
+    reset_token TEXT,
+    reset_expires_at TEXT,
+    pdn_consent INTEGER NOT NULL DEFAULT 1,
+    banned INTEGER NOT NULL DEFAULT 0,
+    is_demo INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS roles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    name_ru TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS countries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    iso TEXT NOT NULL UNIQUE,
+    name_ru TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS cities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
+    name_ru TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    UNIQUE(country_id, name_ru)
+  );
+
+  CREATE TABLE IF NOT EXISTS phone_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    country_id INTEGER NOT NULL UNIQUE REFERENCES countries(id) ON DELETE CASCADE,
+    code TEXT NOT NULL,
+    mask TEXT NOT NULL,
+    min_digits INTEGER NOT NULL,
+    max_digits INTEGER NOT NULL,
+    example TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS license_plate_formats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
+    name_ru TEXT NOT NULL,
+    regex TEXT NOT NULL,
+    mask TEXT NOT NULL,
+    example TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    format TEXT NOT NULL CHECK(format IN ('car_audio', 'tuning_expo', 'city_quest', 'quiz', 'sport')),
+    country_id INTEGER NOT NULL REFERENCES countries(id),
+    city_id INTEGER NOT NULL REFERENCES cities(id),
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    application_deadline TEXT NOT NULL,
+    auto_accept INTEGER NOT NULL DEFAULT 0,
+    team_limit INTEGER NOT NULL DEFAULT 4,
+    allow_staff_participation INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden')),
+    invite_only INTEGER NOT NULL DEFAULT 0,
+    image_url TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS user_roles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role_code TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('global', 'event')),
+    event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_id, role_code, scope, event_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS stages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    stage_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    metric_type TEXT NOT NULL CHECK(metric_type IN ('db', 'points', 'time', 'vote')),
+    judges_count INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published')),
+    published_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS form_fields (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    field_key TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('text', 'number', 'select', 'multiselect', 'date', 'phone', 'license_plate', 'checkbox', 'radio')),
+    label TEXT NOT NULL,
+    required INTEGER NOT NULL DEFAULT 0,
+    validation_rule TEXT,
+    options_json TEXT,
+    field_order INTEGER NOT NULL DEFAULT 1,
+    depends_on_key TEXT,
+    depends_on_value TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'submitted', 'accepted', 'rejected')),
+    team_name TEXT,
+    is_captain INTEGER NOT NULL DEFAULT 0,
+    rejection_reason TEXT,
+    pdn_consent INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    submitted_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS application_values (
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    form_field_id INTEGER NOT NULL REFERENCES form_fields(id) ON DELETE CASCADE,
+    value TEXT NOT NULL,
+    PRIMARY KEY (application_id, form_field_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS teams (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    captain_user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(event_id, name)
+  );
+
+  CREATE TABLE IF NOT EXISTS team_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+    source TEXT NOT NULL DEFAULT 'direct' CHECK(source IN ('direct', 'invite')),
+    UNIQUE(team_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS invites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    captain_user_id INTEGER NOT NULL REFERENCES users(id),
+    token TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    usage_limit INTEGER NOT NULL DEFAULT 5,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stage_id INTEGER NOT NULL REFERENCES stages(id) ON DELETE CASCADE,
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    judge_id INTEGER NOT NULL REFERENCES users(id),
+    metric_value REAL NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(stage_id, application_id, judge_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS stage_adjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stage_id INTEGER NOT NULL REFERENCES stages(id) ON DELETE CASCADE,
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    adjusted_score REAL,
+    manual_place INTEGER,
+    note TEXT,
+    updated_by INTEGER REFERENCES users(id),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(stage_id, application_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS season_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    rule_definition TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS season_standings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    application_id INTEGER NOT NULL REFERENCES applications(id) ON DELETE CASCADE,
+    score REAL NOT NULL,
+    place INTEGER NOT NULL,
+    tie_note TEXT,
+    rule_version INTEGER NOT NULL DEFAULT 1,
+    published_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(event_id, application_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    entity TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    user_id INTEGER REFERENCES users(id),
+    action TEXT NOT NULL,
+    old_value TEXT,
+    new_value TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    recipient_email TEXT NOT NULL,
+    type TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'email',
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+    sent_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
+  CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
+  CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
+  CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event_id, created_at);
+`;
+
+export async function initSchema(): Promise<void> {
+  if (currentMode === 'postgres' && pgPool) {
+    await pgPool.query(POSTGRES_SCHEMA_SQL);
+    return;
+  }
+  if (currentMode === 'sqlite' && sqliteDb) {
+    sqliteDb.exec(SQLITE_SCHEMA_SQL);
+  }
+}
+
+export async function initDatabase(): Promise<DbMode> {
+  const setupRequired = process.env.SETUP_REQUIRED === 'true';
+  const pgConfig = getPgPoolConfigFromEnv();
+
+  if (pgConfig && !setupRequired) {
+    pgPool = new Pool(pgConfig);
+    await pgPool.query('SELECT 1');
+    currentMode = 'postgres';
+    await initSchema();
+    return currentMode;
+  }
+
+  if (setupRequired) {
+    currentMode = 'pending';
+    return currentMode;
+  }
+
+  // Fallback for local AI Studio preview / standalone local run without PostgreSQL configured
+  const dataDir = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, {recursive: true});
+  }
+  const dbPath = path.join(dataDir, 'portal.db');
+  const {DatabaseSync} = await import('node:sqlite');
+  const instance = new DatabaseSync(dbPath) as unknown as SqliteDbLike;
+  instance.exec('PRAGMA journal_mode = WAL;');
+  instance.exec('PRAGMA foreign_keys = ON;');
+  sqliteDb = instance;
+  currentMode = 'sqlite';
+  await initSchema();
+  return currentMode;
+}
+
+export async function testPostgresConnection(cfg: PostgresConfig): Promise<{
+  version: string;
+  databaseName: string;
+  hasExistingTables: boolean;
+}> {
+  const client = new Client({
+    host: sanitizeEnvValue(cfg.host.trim(), 'host'),
+    port: cfg.port,
+    database: sanitizeEnvValue(cfg.database.trim(), 'database'),
+    user: sanitizeEnvValue(cfg.user.trim(), 'user'),
+    password: sanitizeEnvValue(cfg.password, 'password'),
+    ssl: buildPgSslConfig(cfg.ssl),
+    connectionTimeoutMillis: 6_000,
+  });
+
+  await client.connect();
+  try {
+    const verRes = await client.query<{version: string; database_name: string}>(
+      'SELECT version() AS version, current_database() AS database_name',
+    );
+    const tblRes = await client.query<{cnt: number}>(
+      `SELECT COUNT(*)::int AS cnt
+       FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_name = 'events'`,
+    );
+    return {
+      version: verRes.rows[0]?.version || 'PostgreSQL',
+      databaseName: verRes.rows[0]?.database_name || cfg.database,
+      hasExistingTables: (tblRes.rows[0]?.cnt ?? 0) > 0,
+    };
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
+function formatEnvLine(key: string, val: string): string {
+  const escaped = val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `${key}="${escaped}"`;
+}
+
+export async function activatePostgresAndWriteEnv(
+  cfg: PostgresConfig,
+): Promise<void> {
+  const host = sanitizeEnvValue(cfg.host.trim(), 'Адрес сервера');
+  const database = sanitizeEnvValue(cfg.database.trim(), 'База данных');
+  const user = sanitizeEnvValue(cfg.user.trim(), 'Логин БД');
+  const password = sanitizeEnvValue(cfg.password, 'Пароль БД');
+  const port = Math.max(1, Math.min(65535, Math.floor(Number(cfg.port) || 5432)));
+
+  const nextPool = new Pool({
+    host,
+    port,
+    database,
+    user,
+    password,
+    ssl: buildPgSslConfig(cfg.ssl),
+    max: 12,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 8_000,
+  });
+
+  try {
+    await nextPool.query('SELECT 1');
+    await nextPool.query(POSTGRES_SCHEMA_SQL);
+  } catch (err) {
+    await nextPool.end().catch(() => undefined);
+    throw err;
+  }
+
+  const prevPool = pgPool;
+  pgPool = nextPool;
+  currentMode = 'postgres';
+  if (prevPool) {
+    await prevPool.end().catch(() => undefined);
+  }
+
+  const jwtSecret =
+    (process.env.JWT_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+  process.env.PGHOST = host;
+  process.env.PGPORT = String(port);
+  process.env.PGDATABASE = database;
+  process.env.PGUSER = user;
+  process.env.PGPASSWORD = password;
+  process.env.PGSSL = cfg.ssl ? 'true' : 'false';
+  process.env.JWT_SECRET = jwtSecret;
+  process.env.SETUP_REQUIRED = 'false';
+
+  const envPath = path.resolve(process.cwd(), '.env');
+  const preservedLines: string[] = [];
+  const managedKeys = new Set([
+    'PGHOST',
+    'PGPORT',
+    'PGDATABASE',
+    'PGUSER',
+    'PGPASSWORD',
+    'PGSSL',
+    'JWT_SECRET',
+    'SETUP_REQUIRED',
+  ]);
+
+  if (fs.existsSync(envPath)) {
+    const existing = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const line of existing) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq === -1) continue;
+      const k = trimmed.slice(0, eq).trim();
+      if (!managedKeys.has(k)) {
+        preservedLines.push(line);
+      }
+    }
+  }
+
+  const nextEnvContent = [
+    '# PlaceFest runtime configuration (generated by Setup Wizard)',
+    ...preservedLines,
+    formatEnvLine('SETUP_REQUIRED', 'false'),
+    formatEnvLine('PGHOST', host),
+    formatEnvLine('PGPORT', String(port)),
+    formatEnvLine('PGDATABASE', database),
+    formatEnvLine('PGUSER', user),
+    formatEnvLine('PGPASSWORD', password),
+    formatEnvLine('PGSSL', cfg.ssl ? 'true' : 'false'),
+    formatEnvLine('JWT_SECRET', jwtSecret),
+    '',
+  ].join('\n');
+
+  fs.writeFileSync(envPath, nextEnvContent, {encoding: 'utf8', mode: 0o600});
+}
