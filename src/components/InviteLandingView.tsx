@@ -1,6 +1,6 @@
 import {AlertTriangle, CheckCircle2, Users} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
-import {formatDateRu} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
 import type {AuthUser, EventItem, FormFieldItem} from '../types';
 import {ApplicationModal} from './ApplicationModal';
@@ -39,6 +39,7 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
   onOpenAuth,
   onDone,
 }) => {
+  const {t, formatDate} = useLanguage();
   const [data, setData] = useState<InviteData | null>(null);
   const [eventDetail, setEventDetail] = useState<{
     event: EventItem;
@@ -58,9 +59,9 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
         );
         setEventDetail(ev);
       })
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Ссылка недействительна'))
+      .catch((err) => setError(err instanceof ApiError ? err.message : t.invite.invalidLink))
       .finally(() => setLoading(false));
-  }, [token]);
+  }, [token, t.invite.invalidLink]);
 
   const handleDirectAccept = async () => {
     if (!data) return;
@@ -71,13 +72,13 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
       });
       onDone(data.invite.event_id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Не удалось принять приглашение');
+      setError(err instanceof ApiError ? err.message : t.invite.acceptError);
     }
   };
 
   if (loading) {
     return (
-      <div className="p-8 text-sm text-muted-foreground">Проверка приглашения...</div>
+      <div className="p-8 text-sm text-muted-foreground">{t.invite.checking}</div>
     );
   }
 
@@ -95,21 +96,25 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
     <Card className="mx-auto max-w-xl p-6 sm:p-8 space-y-5">
       <div className="inline-flex items-center gap-2 text-xs font-semibold text-brand">
         <Users className="h-4 w-4" />
-        Приглашение в команду
+        {t.invite.badge}
       </div>
       <h1 className="text-2xl font-extrabold text-foreground">
-        Команда «{data.invite.team_name}»
+        {t.invite.teamPrefix} «{data.invite.team_name}»
       </h1>
       <p className="text-sm text-muted-foreground">
-        Мероприятие: <strong className="text-foreground">{data.invite.event_title}</strong>
+        {t.invite.eventLabel}{' '}
+        <strong className="text-foreground">{data.invite.event_title}</strong>
         <br />
-        Капитан команды: <strong className="text-foreground">{data.invite.captain_name}</strong>
+        {t.invite.captainLabel}{' '}
+        <strong className="text-foreground">{data.invite.captain_name}</strong>
         <br />
-        Состав:{' '}
+        {t.invite.rosterLabel}{' '}
         <span className="font-mono tabular-nums">
-          {data.invite.members_count}/{data.invite.team_limit}
+          {data.invite.team_limit > 0
+            ? `${data.invite.members_count}/${data.invite.team_limit}`
+            : data.invite.members_count}
         </span>{' '}
-        · Срок действия до {formatDateRu(data.invite.expires_at)}
+        · {t.invite.validUntil} {formatDate(data.invite.expires_at)}
       </p>
 
       {error && (
@@ -122,7 +127,7 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
       {!data.valid ? (
         <Alert variant="warning">
           <AlertDescription>
-            Присоединение невозможно: {data.reason}
+            {t.invite.cannotJoin} {data.reason}
           </AlertDescription>
         </Alert>
       ) : (
@@ -135,7 +140,7 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
             className="flex-1"
           >
             <CheckCircle2 className="h-4 w-4" />
-            Подать заявку в команду
+            {t.invite.applyToTeam}
           </Button>
           {user && (
             <Button
@@ -144,7 +149,7 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
               size="lg"
               onClick={handleDirectAccept}
             >
-              Принять инвайт сразу
+              {t.invite.acceptDirect}
             </Button>
           )}
         </div>

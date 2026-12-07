@@ -18,29 +18,51 @@ export async function seedDictionaries(): Promise<void> {
     );
   }
 
-  const existingCountries = await dbGet<{cnt: number | string}>(
-    `SELECT COUNT(*) AS cnt FROM countries`,
+  // Keep only the 4 canonical countries: Russia, Belarus, Kazakhstan, Serbia (safely skip any referenced by legacy events)
+  await dbRun(
+    `DELETE FROM countries
+     WHERE iso NOT IN ('RU', 'BY', 'KZ', 'RS')
+       AND id NOT IN (SELECT DISTINCT country_id FROM events)`,
   );
 
-  if (Number(existingCountries?.cnt ?? 0) === 0) {
-    const countries: Array<[string, string, string, string, number, number, string]> = [
-      ['RU', 'Россия', '+7', '+7 (999) 000-00-00', 11, 11, '+7 (916) 450-12-34'],
-      ['BY', 'Беларусь', '+375', '+375 (29) 000-00-00', 12, 12, '+375 (29) 612-34-56'],
-      ['KZ', 'Казахстан', '+7', '+7 (701) 000-00-00', 11, 11, '+7 (701) 555-12-34'],
-      ['UZ', 'Узбекистан', '+998', '+998 (90) 000-00-00', 12, 12, '+998 (90) 123-45-67'],
-      ['AM', 'Армения', '+374', '+374 (91) 000-000', 11, 11, '+374 (91) 234-567'],
-      ['GE', 'Грузия', '+995', '+995 (555) 00-00-00', 12, 12, '+995 (555) 12-34-56'],
-    ];
+  const countries: Array<[string, string, string, string, string, number, number, string]> = [
+    ['RU', 'Россия', 'Russia', '+7', '+7 (999) 000-00-00', 11, 11, '+7 (916) 450-12-34'],
+    ['BY', 'Беларусь', 'Belarus', '+375', '+375 (29) 000-00-00', 12, 12, '+375 (29) 612-34-56'],
+    ['KZ', 'Казахстан', 'Kazakhstan', '+7', '+7 (701) 000-00-00', 11, 11, '+7 (701) 555-12-34'],
+    ['RS', 'Сербия', 'Serbia', '+381', '+381 (60) 000-0000', 11, 12, '+381 (60) 123-4567'],
+  ];
 
-    const countryIdByIso = new Map<string, number>();
-    for (const [iso, nameRu, code, mask, minD, maxD, example] of countries) {
+  const countryIdByIso = new Map<string, number>();
+  for (const [iso, nameRu, nameEn, code, mask, minD, maxD, example] of countries) {
+    const existing = await dbGet<{id: number}>(
+      `SELECT id FROM countries WHERE iso = ?`,
+      iso,
+    );
+    let cid: number;
+    if (existing) {
+      cid = existing.id;
+      await dbRun(
+        `UPDATE countries SET name_ru = ?, name_en = ? WHERE id = ?`,
+        nameRu,
+        nameEn,
+        cid,
+      );
+    } else {
       const res = await dbRun(
-        `INSERT INTO countries (iso, name_ru) VALUES (?, ?)`,
+        `INSERT INTO countries (iso, name_ru, name_en) VALUES (?, ?, ?)`,
         iso,
         nameRu,
+        nameEn,
       );
-      const cid = Number(res.lastInsertRowid);
-      countryIdByIso.set(iso, cid);
+      cid = Number(res.lastInsertRowid);
+    }
+    countryIdByIso.set(iso, cid);
+
+    const existingPhone = await dbGet<{id: number}>(
+      `SELECT id FROM phone_codes WHERE country_id = ?`,
+      cid,
+    );
+    if (!existingPhone) {
       await dbRun(
         `INSERT INTO phone_codes (country_id, code, mask, min_digits, max_digits, example)
          VALUES (?, ?, ?, ?, ?, ?)`,
@@ -52,77 +74,115 @@ export async function seedDictionaries(): Promise<void> {
         example,
       );
     }
+  }
 
-    const cities: Array<[string, string, number, number]> = [
-      ['RU', 'Москва', 55.7558, 37.6173],
-      ['RU', 'Санкт-Петербург', 59.9343, 30.3351],
-      ['RU', 'Казань', 55.7961, 49.1064],
-      ['RU', 'Екатеринбург', 56.8389, 60.6057],
-      ['RU', 'Краснодар', 45.0355, 38.9753],
-      ['RU', 'Сочи', 43.5855, 39.7231],
-      ['BY', 'Минск', 53.9006, 27.559],
-      ['KZ', 'Алматы', 43.2389, 76.8897],
-      ['KZ', 'Астана', 51.1694, 71.4491],
-      ['UZ', 'Ташкент', 41.2995, 69.2401],
-      ['AM', 'Ереван', 40.1792, 44.4991],
-      ['GE', 'Тбилиси', 41.7151, 44.8271],
-    ];
-    for (const [iso, cityName, lat, lng] of cities) {
-      const cid = countryIdByIso.get(iso);
-      if (cid) {
-        await dbRun(
-          `INSERT INTO cities (country_id, name_ru, lat, lng) VALUES (?, ?, ?, ?)`,
-          cid,
-          cityName,
-          lat,
-          lng,
-        );
-      }
-    }
+  const cities: Array<[string, string, string, number, number]> = [
+    // Russia
+    ['RU', 'Москва', 'Moscow', 55.7558, 37.6173],
+    ['RU', 'Санкт-Петербург', 'Saint Petersburg', 59.9343, 30.3351],
+    ['RU', 'Казань', 'Kazan', 55.7961, 49.1064],
+    ['RU', 'Екатеринбург', 'Yekaterinburg', 56.8389, 60.6057],
+    ['RU', 'Новосибирск', 'Novosibirsk', 55.0084, 82.9357],
+    ['RU', 'Нижний Новгород', 'Nizhny Novgorod', 56.3269, 44.0059],
+    ['RU', 'Самара', 'Samara', 53.1959, 50.1002],
+    ['RU', 'Ростов-на-Дону', 'Rostov-on-Don', 47.2357, 39.7015],
+    ['RU', 'Краснодар', 'Krasnodar', 45.0355, 38.9753],
+    ['RU', 'Сочи', 'Sochi', 43.5855, 39.7231],
+    ['RU', 'Уфа', 'Ufa', 54.7388, 55.9721],
+    ['RU', 'Челябинск', 'Chelyabinsk', 55.1644, 61.4368],
+    ['RU', 'Пермь', 'Perm', 58.0105, 56.2502],
+    ['RU', 'Воронеж', 'Voronezh', 51.672, 39.1843],
+    ['RU', 'Волгоград', 'Volgograd', 48.708, 44.5133],
+    ['RU', 'Красноярск', 'Krasnoyarsk', 56.0153, 92.8932],
+    ['RU', 'Калининград', 'Kaliningrad', 54.7104, 20.4522],
+    ['RU', 'Владивосток', 'Vladivostok', 43.1155, 131.8855],
+    ['RU', 'Тюмень', 'Tyumen', 57.1522, 65.5272],
+    ['RU', 'Тольятти', 'Tolyatti', 53.5078, 49.4204],
+    // Belarus
+    ['BY', 'Минск', 'Minsk', 53.9006, 27.559],
+    ['BY', 'Гомель', 'Gomel', 52.4412, 30.9878],
+    ['BY', 'Брест', 'Brest', 52.0976, 23.7341],
+    ['BY', 'Гродно', 'Grodno', 53.6694, 23.8131],
+    ['BY', 'Витебск', 'Vitebsk', 55.1904, 30.2049],
+    ['BY', 'Могилёв', 'Mogilev', 53.8981, 30.3325],
+    // Kazakhstan
+    ['KZ', 'Алматы', 'Almaty', 43.2389, 76.8897],
+    ['KZ', 'Астана', 'Astana', 51.1694, 71.4491],
+    ['KZ', 'Шымкент', 'Shymkent', 42.3417, 69.5901],
+    ['KZ', 'Караганда', 'Karaganda', 49.8047, 73.1094],
+    ['KZ', 'Актобе', 'Aktobe', 50.2839, 57.167],
+    ['KZ', 'Атырау', 'Atyrau', 47.0945, 51.9238],
+    // Serbia
+    ['RS', 'Белград', 'Belgrade', 44.7866, 20.4489],
+    ['RS', 'Нови-Сад', 'Novi Sad', 45.2671, 19.8335],
+    ['RS', 'Ниш', 'Nis', 43.3209, 21.8958],
+    ['RS', 'Крагуевац', 'Kragujevac', 44.0128, 20.9114],
+    ['RS', 'Суботица', 'Subotica', 46.1005, 19.6651],
+  ];
 
-    const plates: Array<[string, string, string, string, string]> = [
-      [
-        'RU',
-        'РФ стандартный (А123ВС777)',
-        '^[АВЕКМНОРСТУХABEKMHOPCTYX]\\d{3}[АВЕКМНОРСТУХABEKMHOPCTYX]{2}\\d{2,3}$',
-        'A000AA000',
-        'А123ВС777',
-      ],
-      [
-        'BY',
-        'РБ стандартный (1234AB-7)',
-        '^\\d{4}[ABEKMHOPCTXАВЕКМНОРСТХ]{2}-?[1-7]$',
-        '0000AA-0',
-        '1234AB-7',
-      ],
-      [
-        'KZ',
-        'РК стандартный (123ABC02)',
-        '^\\d{3}[A-Z]{2,3}\\d{2}$',
-        '000AAA00',
-        '123ABC02',
-      ],
-      [
-        'UZ',
-        'УЗ стандартный (01A123BC)',
-        '^\\d{2}[A-Z]\\d{3}[A-Z]{2}$',
-        '00A000AA',
-        '01A123BC',
-      ],
-    ];
-    for (const [iso, nameRu, regex, mask, ex] of plates) {
-      const cid = countryIdByIso.get(iso);
-      if (cid) {
-        await dbRun(
-          `INSERT INTO license_plate_formats (country_id, name_ru, regex, mask, example)
-           VALUES (?, ?, ?, ?, ?)`,
-          cid,
-          nameRu,
-          regex,
-          mask,
-          ex,
-        );
-      }
+  for (const [iso, cityRu, cityEn, lat, lng] of cities) {
+    const cid = countryIdByIso.get(iso);
+    if (!cid) continue;
+    await dbRun(
+      `INSERT INTO cities (country_id, name_ru, name_en, lat, lng)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (country_id, name_ru) DO UPDATE SET name_en = COALESCE(cities.name_en, EXCLUDED.name_en)`,
+      cid,
+      cityRu,
+      cityEn,
+      lat,
+      lng,
+    );
+  }
+
+  const plates: Array<[string, string, string, string, string]> = [
+    [
+      'RU',
+      'РФ стандартный (А123ВС777)',
+      '^[АВЕКМНОРСТУХABEKMHOPCTYX]\\d{3}[АВЕКМНОРСТУХABEKMHOPCTYX]{2}\\d{2,3}$',
+      'A000AA000',
+      'А123ВС777',
+    ],
+    [
+      'BY',
+      'РБ стандартный (1234AB-7)',
+      '^\\d{4}[ABEKMHOPCTXАВЕКМНОРСТХ]{2}-?[1-7]$',
+      '0000AA-0',
+      '1234AB-7',
+    ],
+    [
+      'KZ',
+      'РК стандартный (123ABC02)',
+      '^\\d{3}[A-Z]{2,3}\\d{2}$',
+      '000AAA00',
+      '123ABC02',
+    ],
+    [
+      'RS',
+      'РС стандартный (BG 123-AB)',
+      '^[A-ZŠĐČĆŽ]{2}-?\\d{3,4}-?[A-ZŠĐČĆŽ]{2}$',
+      'AA-000-AA',
+      'BG 123-AB',
+    ],
+  ];
+
+  for (const [iso, nameRu, regex, mask, ex] of plates) {
+    const cid = countryIdByIso.get(iso);
+    if (!cid) continue;
+    const existingPlate = await dbGet<{id: number}>(
+      `SELECT id FROM license_plate_formats WHERE country_id = ?`,
+      cid,
+    );
+    if (!existingPlate) {
+      await dbRun(
+        `INSERT INTO license_plate_formats (country_id, name_ru, regex, mask, example)
+         VALUES (?, ?, ?, ?, ?)`,
+        cid,
+        nameRu,
+        regex,
+        mask,
+        ex,
+      );
     }
   }
 }

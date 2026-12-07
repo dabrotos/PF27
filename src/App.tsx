@@ -22,12 +22,14 @@ import {
   DialogTitle,
 } from './components/ui/dialog';
 import {useTheme} from './hooks/useTheme';
+import {useLanguage} from './i18n/LanguageContext';
 import {apiRequest, setAuthToken} from './lib/api';
 import type {AppView, AuthUser, UserRolesPayload} from './types';
 
 export default function App() {
   const [view, setView] = useState<AppView>('catalog');
   const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
+  const [organizerStartCreate, setOrganizerStartCreate] = useState(false);
   const [inviteToken, setInviteToken] = useState<string | null>(null);
 
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -40,6 +42,7 @@ export default function App() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const {theme, isDark, setTheme, toggleTheme} = useTheme();
+  const {lang, setLang, t} = useLanguage();
   const [setupStatus, setSetupStatus] = useState<SetupStatusPayload | null>(null);
   const [setupChecked, setSetupChecked] = useState(false);
 
@@ -123,7 +126,14 @@ export default function App() {
   };
 
   const openOrganizer = (id: number) => {
+    setOrganizerStartCreate(false);
     setSelectedEventId(id);
+    setView('organizer');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  const openCreateEvent = () => {
+    setOrganizerStartCreate(true);
     setView('organizer');
     window.scrollTo({top: 0, behavior: 'smooth'});
   };
@@ -175,6 +185,7 @@ export default function App() {
         <TopBar
           currentView={view}
           onNavigate={(next) => {
+            setOrganizerStartCreate(false);
             setView(next);
             window.scrollTo({top: 0, behavior: 'smooth'});
           }}
@@ -195,7 +206,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 pt-8 sm:pt-10 pb-24 md:pb-12">
         {!setupChecked && (
           <div className="py-24 text-center text-sm text-muted-foreground">
-            Загрузка PlaceFest...
+            {t.loadingApp}
           </div>
         )}
 
@@ -261,6 +272,7 @@ export default function App() {
             onLogout={handleLogout}
             onSelectEvent={openEvent}
             onOpenOrganizer={openOrganizer}
+            onCreateEvent={openCreateEvent}
             onOpenJudging={openJudging}
             onUserUpdated={refreshRoles}
           />
@@ -270,6 +282,8 @@ export default function App() {
           <OrganizerStudioView
             user={user}
             initialEventId={selectedEventId}
+            initialCreateMode={organizerStartCreate}
+            onConsumeCreateMode={() => setOrganizerStartCreate(false)}
             onOpenAuth={() => {
               setAuthModalMode('login');
               setAuthModalOpen(true);
@@ -332,9 +346,9 @@ export default function App() {
       </main>
 
       <footer className="relative hidden md:block mx-auto w-full max-w-6xl px-4 sm:px-6 pb-8">
-        <div className="liquid-glass w-full flex flex-wrap items-center justify-between gap-4 rounded-[28px] border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-4 sm:px-6 py-4 text-xs text-muted-foreground backdrop-blur-2xl">
-          <div className="flex items-center gap-3">
-            <span className="inline-flex items-center gap-2 font-bold tracking-tight text-foreground">
+        <div className="liquid-glass w-full h-14 flex items-center justify-between gap-3 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-4 sm:px-5 text-xs text-muted-foreground backdrop-blur-2xl">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="inline-flex items-center gap-2 font-bold tracking-tight text-foreground shrink-0">
               <img
                 src="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
                 alt="PlaceFest"
@@ -342,41 +356,64 @@ export default function App() {
               />
               PlaceFest
             </span>
-            <span>Портал автоматизации заявок, результатов и аналитики мероприятий</span>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2.5 lg:gap-3 shrink-0 whitespace-nowrap">
+            <div className="inline-flex items-center rounded-full border border-white/60 dark:border-white/25 bg-white/45 dark:bg-white/10 p-0.5 backdrop-blur-xl">
+              <button
+                type="button"
+                onClick={() => setLang('ru')}
+                className={`w-9 rounded-full py-1 text-center text-[11px] font-bold transition-colors cursor-pointer ${
+                  lang === 'ru'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                RU
+              </button>
+              <button
+                type="button"
+                onClick={() => setLang('en')}
+                className={`w-9 rounded-full py-1 text-center text-[11px] font-bold transition-colors cursor-pointer ${
+                  lang === 'en'
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                EN
+              </button>
+            </div>
             <div className="inline-flex items-center rounded-full border border-white/60 dark:border-white/25 bg-white/45 dark:bg-white/10 p-0.5 backdrop-blur-xl">
               <button
                 type="button"
                 onClick={() => setTheme('dark')}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`inline-flex min-w-[74px] items-center justify-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                   theme === 'dark'
                     ? 'bg-primary text-primary-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                <Moon className="h-3 w-3" />
-                Тёмная
+                <Moon className="h-3 w-3 shrink-0" />
+                {t.nav.darkShort}
               </button>
               <button
                 type="button"
                 onClick={() => setTheme('light')}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`inline-flex min-w-[74px] items-center justify-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                   theme === 'light'
                     ? 'bg-primary text-primary-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                <Sun className="h-3 w-3" />
-                Светлая
+                <Sun className="h-3 w-3 shrink-0" />
+                {t.nav.lightShort}
               </button>
             </div>
             <button
               type="button"
               onClick={() => setShowLegalModal(true)}
-              className="hover:text-foreground transition-colors cursor-pointer"
+              className="hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
             >
-              Обработка ПДн и правила
+              {t.footer.legal}
             </button>
             <button
               type="button"
@@ -384,9 +421,9 @@ export default function App() {
                 setAuthModalMode('owner');
                 setAuthModalOpen(true);
               }}
-              className="hover:text-foreground transition-colors cursor-pointer"
+              className="hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
             >
-              Владелец портала
+              {t.footer.owner}
             </button>
             <PWAInstallButton compact />
           </div>
@@ -397,6 +434,7 @@ export default function App() {
         <MobileBottomNav
           currentView={view}
           onNavigate={(next) => {
+            setOrganizerStartCreate(false);
             setView(next);
             window.scrollTo({top: 0, behavior: 'smooth'});
           }}
@@ -418,10 +456,10 @@ export default function App() {
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle className="text-base">
-              Политика обработки персональных данных и условия портала
+              {t.footer.legalTitle}
             </DialogTitle>
             <DialogDescription className="pt-2 text-xs leading-relaxed text-muted-foreground">
-              Портал собирает только данные, необходимые для регистрации и участия в мероприятиях (ФИО, email, контактный телефон, госномер автомобиля при выборе соответствующих форматов). Оплата участия происходит вне портала. Удаление или выгрузка персональных данных выполняется по запросу к владельцу портала.
+              {t.footer.legalBody}
             </DialogDescription>
           </DialogHeader>
           <Button
@@ -430,7 +468,7 @@ export default function App() {
             className="mt-4 w-full"
             onClick={() => setShowLegalModal(false)}
           >
-            Закрыть
+            {t.footer.close}
           </Button>
         </DialogContent>
       </Dialog>

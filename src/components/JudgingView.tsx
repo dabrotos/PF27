@@ -1,6 +1,6 @@
 import {CheckCircle2, Gavel, Save, Sliders} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
-import {METRIC_LABELS} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
 import type {AuthUser, EffectiveAccess, EventItem, StageItem} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
@@ -43,6 +43,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
   onOpenAuth,
   onOpenStandings,
 }) => {
+  const {t, getMetricLabel} = useLanguage();
   const [events, setEvents] = useState<EventItem[]>([]);
   const [selectedEventId, setSelectedEventId] = useState<number>(initialEventId || 0);
   const [stages, setStages] = useState<StageItem[]>([]);
@@ -102,24 +103,23 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         }
         setInputs(initInputs);
       })
-      .catch((err) => setError(err.message || 'Нет доступа к результатам'));
+      .catch((err) => setError(err.message || t.judging.errNoAccess));
   };
 
   useEffect(() => {
     if (selectedStageId && user) {
       loadStageResults(selectedStageId);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedStageId, user]);
 
   if (!user) {
     return (
       <Card className="mx-auto max-w-lg p-8 text-center">
-        <h1 className="text-xl font-bold text-foreground">Судейская панель</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Войдите в учётную запись судьи, секретаря или организатора мероприятия.
-        </p>
+        <h1 className="text-xl font-bold text-foreground">{t.judging.guestTitle}</h1>
+        <p className="mt-2 text-sm text-muted-foreground">{t.judging.guestDesc}</p>
         <Button type="button" size="lg" onClick={onOpenAuth} className="mt-5">
-          Войти
+          {t.judging.loginBtn}
         </Button>
       </Card>
     );
@@ -130,7 +130,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
     setFeedback(null);
     const entry = inputs[applicationId];
     if (!entry || entry.value.trim() === '') {
-      setError('Введите числовое значение результата');
+      setError(t.judging.errNum);
       return;
     }
     try {
@@ -142,10 +142,10 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
           note: entry.note,
         }),
       });
-      setFeedback('Результат сохранён и зафиксирован в журнале аудита');
+      setFeedback(t.judging.msgSaved);
       loadStageResults(selectedStageId);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка сохранения результата');
+      setError(err instanceof ApiError ? err.message : t.judging.errSave);
     }
   };
 
@@ -156,10 +156,10 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         `/events/${selectedEventId}/stages/${selectedStageId}/publish`,
         {method: 'POST'},
       );
-      setFeedback('Таблица этапа опубликована для всех пользователей');
+      setFeedback(t.judging.msgPublished);
       loadStageResults(selectedStageId);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка публикации');
+      setError(err instanceof ApiError ? err.message : t.judging.errPublish);
     }
   };
 
@@ -178,10 +178,10 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         }),
       });
       setAdjTarget(null);
-      setFeedback('Ручная корректировка организатора применена');
+      setFeedback(t.judging.msgAdjusted);
       loadStageResults(selectedStageId);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка корректировки');
+      setError(err instanceof ApiError ? err.message : t.judging.errAdjust);
     }
   };
 
@@ -193,18 +193,16 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight text-foreground flex items-center gap-2">
             <Gavel className="h-6 w-6 text-brand" />
-            Внесение и публикация результатов
+            {t.judging.title}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Автоматический расчёт мест, обработка ничьих, корректировка организатора и аудит всех изменений.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">{t.judging.subtitle}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {access?.canManageEvent && selectedStageId > 0 && (
             <Button type="button" variant="success" onClick={handlePublishStage}>
               <CheckCircle2 className="h-4 w-4" />
-              Опубликовать этап
+              {t.judging.publishStageBtn}
             </Button>
           )}
           {selectedEventId > 0 && (
@@ -213,7 +211,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               variant="outline"
               onClick={() => onOpenStandings(selectedEventId)}
             >
-              Открыть таблицу
+              {t.judging.openTableBtn}
             </Button>
           )}
         </div>
@@ -232,14 +230,14 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
 
       {events.length === 0 ? (
         <Card className="p-10 text-center text-sm text-muted-foreground">
-          У вас нет назначенных мероприятий для судейства или наблюдения.
+          {t.judging.noEvents}
         </Card>
       ) : (
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="min-w-0">
               <label className="block text-xs font-semibold text-muted-foreground mb-1">
-                Мероприятие
+                {t.judging.eventLabel}
               </label>
               <Select
                 value={selectedEventId}
@@ -255,7 +253,8 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
             </div>
             <div className="min-w-0">
               <label className="block text-xs font-semibold text-muted-foreground mb-1">
-                Этап ({currentStage ? METRIC_LABELS[currentStage.metric_type] : ''})
+                {t.judging.stageLabel} (
+                {currentStage ? getMetricLabel(currentStage.metric_type) : ''})
               </label>
               <Select
                 value={selectedStageId}
@@ -264,7 +263,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               >
                 {stages.map((st) => (
                   <option key={st.id} value={st.id}>
-                    Этап {st.stage_order}: {st.title}
+                    {t.standings.stagePrefix} {st.stage_order}: {st.title}
                   </option>
                 ))}
               </Select>
@@ -275,12 +274,12 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="px-4">Место</TableHead>
-                  <TableHead className="px-4">Участник / Команда</TableHead>
-                  <TableHead className="px-4">Текущий расчёт</TableHead>
-                  <TableHead className="px-4">Значение судьи</TableHead>
-                  <TableHead className="px-4">Комментарий</TableHead>
-                  <TableHead className="px-4 text-right">Действия</TableHead>
+                  <TableHead className="px-4">{t.judging.colPlace}</TableHead>
+                  <TableHead className="px-4">{t.judging.colParticipant}</TableHead>
+                  <TableHead className="px-4">{t.judging.colCurrentCalc}</TableHead>
+                  <TableHead className="px-4">{t.judging.colJudgeVal}</TableHead>
+                  <TableHead className="px-4">{t.judging.colComment}</TableHead>
+                  <TableHead className="px-4 text-right">{t.judging.colActions}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -294,7 +293,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                           : '—'}
                         {row.is_tie && (
                           <div className="text-[11px] font-sans font-semibold text-brand">
-                            Ничья
+                            {t.judging.tie}
                           </div>
                         )}
                       </TableCell>
@@ -303,13 +302,14 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                           {row.participant_name}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {row.team_name || 'Личный зачёт'} · Оценок судей: {row.judge_entries_count}
+                          {row.team_name || t.judging.personalEntry} · {t.judging.judgeRatings}{' '}
+                          {row.judge_entries_count}
                         </div>
                       </TableCell>
                       <TableCell className="px-4 py-3 font-mono font-bold text-brand tabular-nums">
                         {row.judge_entries_count > 0 || row.manual_adjusted
                           ? row.score
-                          : 'Пропуск'}
+                          : t.judging.skipped}
                       </TableCell>
                       <TableCell className="px-4 py-3">
                         <Input
@@ -338,7 +338,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                               [row.application_id]: {...inp, note: e.target.value},
                             })
                           }
-                          placeholder="Заметка..."
+                          placeholder={t.judging.notePlaceholder}
                           className="w-40 min-h-[34px] px-2.5 py-1.5 text-xs"
                         />
                       </TableCell>
@@ -350,7 +350,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                             onClick={() => handleSaveResult(row.application_id)}
                           >
                             <Save className="h-3.5 w-3.5" />
-                            Записать
+                            {t.judging.saveBtn}
                           </Button>
                         )}
                         {access?.canManageEvent && (
@@ -366,7 +366,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                             }}
                           >
                             <Sliders className="h-3.5 w-3.5" />
-                            Правка
+                            {t.judging.adjustBtn}
                           </Button>
                         )}
                       </TableCell>
@@ -383,14 +383,14 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle className="text-base">
-              Ручная корректировка: {adjTarget?.participant_name}
+              {t.judging.adjModalTitle} {adjTarget?.participant_name}
             </DialogTitle>
           </DialogHeader>
           <form onSubmit={handleSaveAdjustment} className="mt-4 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-foreground/85 mb-1">
-                  Итоговый балл
+                  {t.judging.adjScoreLabel}
                 </label>
                 <Input
                   type="number"
@@ -402,7 +402,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-foreground/85 mb-1">
-                  Место вручную
+                  {t.judging.adjPlaceLabel}
                 </label>
                 <Input
                   type="number"
@@ -415,7 +415,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
             </div>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1">
-                Причина корректировки
+                {t.judging.adjReasonLabel}
               </label>
               <Input
                 type="text"
@@ -425,10 +425,10 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setAdjTarget(null)}>
-                Отмена
+                {t.judging.cancelBtn}
               </Button>
               <Button type="submit" variant="default">
-                Применить
+                {t.judging.applyBtn}
               </Button>
             </div>
           </form>

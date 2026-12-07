@@ -1,6 +1,8 @@
 import {AlertTriangle, CheckCircle2, Info} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
+import {isFieldVisible, parseFieldOptions} from '../lib/formScenarios';
 import type {
   AuthUser,
   DictionaryPhoneCode,
@@ -38,6 +40,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
   onSuccess,
   onOpenLogin,
 }) => {
+  const {t} = useLanguage();
   const [values, setValues] = useState<Record<string, string>>({});
   const [teamName, setTeamName] = useState(inviteContext?.teamName || '');
   const [isCaptain, setIsCaptain] = useState(false);
@@ -95,8 +98,10 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
   }, [teamName, event.id, open]);
 
   const valueByKey: Record<string, string> = {};
+  const fieldByKey = new Map<string, FormFieldItem>();
   for (const f of fields) {
     valueByKey[f.field_key] = values[String(f.id)] || '';
+    fieldByKey.set(f.field_key, f);
   }
 
   const handleSave = async (submitNow: boolean) => {
@@ -141,7 +146,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
           setFieldErrors(map);
         }
       } else {
-        setError('Не удалось отправить заявку');
+        setError(t.applicationModal.submitError);
       }
     } finally {
       setSubmitting(false);
@@ -152,14 +157,15 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
-          <div className="text-xs text-muted-foreground">Подача заявки на участие</div>
+          <div className="text-xs text-muted-foreground">{t.applicationModal.subtitle}</div>
           <DialogTitle>{event.title}</DialogTitle>
         </DialogHeader>
 
         {inviteContext && (
           <Alert variant="info" className="mt-4">
             <AlertDescription>
-              Приглашение в команду <strong>«{inviteContext.teamName}»</strong> · Капитан:{' '}
+              {t.applicationModal.inviteInfo}{' '}
+              <strong>«{inviteContext.teamName}»</strong> · {t.applicationModal.captain}:{' '}
               <strong>{inviteContext.captainName}</strong>
             </AlertDescription>
           </Alert>
@@ -177,32 +183,32 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
             <div className="rounded-xl border border-border bg-muted/50 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-foreground">
-                  Данные для автоматического создания личного кабинета
+                  {t.applicationModal.guestHeader}
                 </span>
                 <button
                   type="button"
                   onClick={onOpenLogin}
                   className="text-xs font-semibold text-brand hover:underline cursor-pointer whitespace-nowrap"
                 >
-                  Уже есть аккаунт? Войти
+                  {t.applicationModal.alreadyHaveAccount}
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-foreground/85 mb-1">
-                    Имя и фамилия *
+                    {t.applicationModal.fullName}
                   </label>
                   <Input
                     type="text"
                     required
                     value={guestFullName}
                     onChange={(e) => setGuestFullName(e.target.value)}
-                    placeholder="Александр Смирнов"
+                    placeholder={t.applicationModal.fullNamePlaceholder}
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-foreground/85 mb-1">
-                    Email *
+                    {t.applicationModal.email}
                   </label>
                   <Input
                     type="email"
@@ -215,33 +221,25 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-foreground/85 mb-1">
-                  Пароль для входа в ЛК (опционально)
+                  {t.applicationModal.passwordOptional}
                 </label>
                 <Input
                   type="password"
                   value={guestPassword}
                   onChange={(e) => setGuestPassword(e.target.value)}
-                  placeholder="Если оставить пустым, пароль сформируется автоматически"
+                  placeholder={t.applicationModal.passwordOptionalPlaceholder}
                 />
               </div>
             </div>
           )}
 
           {fields.map((field) => {
-            if (field.depends_on_key) {
-              const parentVal = valueByKey[field.depends_on_key] || '';
-              if (
-                field.depends_on_value !== null &&
-                parentVal !== field.depends_on_value
-              ) {
-                return null;
-              }
+            if (!isFieldVisible(field, fieldByKey, valueByKey)) {
+              return null;
             }
 
             const val = values[String(field.id)] ?? '';
-            const options: string[] = field.options_json
-              ? (JSON.parse(field.options_json) as string[])
-              : [];
+            const options = parseFieldOptions(field.options_json);
             const fErr = fieldErrors[field.id];
 
             return (
@@ -257,7 +255,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                   <div className="space-y-1.5">
                     <div className="flex flex-col sm:flex-row gap-2">
                       <Select
-                        aria-label="Код страны"
+                        aria-label={t.applicationModal.countryCode}
                         onChange={(e) => {
                           const code = e.target.value;
                           if (code && !val.startsWith(code)) {
@@ -266,7 +264,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                         }}
                         className="w-full sm:w-40 shrink-0 text-xs font-mono"
                       >
-                        <option value="">Код страны</option>
+                        <option value="">{t.applicationModal.countryCode}</option>
                         {phoneCodes.map((pc) => (
                           <option key={pc.id} value={pc.code}>
                             {pc.country_iso} ({pc.code})
@@ -293,13 +291,14 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                         setValues({...values, [field.id]: e.target.value.toUpperCase()})
                       }
                       placeholder={
-                        plateFormats.map((p) => p.example).slice(0, 2).join(' или ') ||
+                        plateFormats.map((p) => p.example).slice(0, 2).join(' / ') ||
                         'А123ВС777'
                       }
                       className="font-mono uppercase"
                     />
                     <div className="text-[11px] text-muted-foreground">
-                      Допустимые форматы: {plateFormats.map((p) => `${p.country_iso}: ${p.example}`).join(' · ')}
+                      {t.applicationModal.allowedFormats}{' '}
+                      {plateFormats.map((p) => `${p.country_iso}: ${p.example}`).join(' · ')}
                     </div>
                   </div>
                 )}
@@ -335,7 +334,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                     value={val}
                     onChange={(e) => setValues({...values, [field.id]: e.target.value})}
                   >
-                    <option value="">Выберите вариант...</option>
+                    <option value="">{t.applicationModal.selectPlaceholder}</option>
                     {options.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
@@ -403,7 +402,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                       }
                       className="h-4 w-4 rounded border-border accent-primary"
                     />
-                    <span>Да, подтверждаю</span>
+                    <span>{t.applicationModal.checkboxConfirm}</span>
                   </label>
                 )}
 
@@ -414,22 +413,28 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
 
           <div className="border-t border-border pt-5 space-y-3">
             <label className="block text-xs font-semibold text-foreground/90">
-              Команда (необязательно; лимит до {event.team_limit} чел.)
+              {event.team_limit === 0
+                ? t.applicationModal.teamOptionalUnlimited
+                : t.applicationModal.teamOptional.replace('{limit}', String(event.team_limit))}
             </label>
             <Input
               type="text"
               value={teamName}
               disabled={Boolean(inviteContext)}
               onChange={(e) => setTeamName(e.target.value)}
-              placeholder="Название команды, например Apex Racing"
+              placeholder={t.applicationModal.teamPlaceholder}
             />
             {teamLookup.found && teamLookup.team && (
               <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/60 px-3 py-2 text-xs text-foreground">
                 <Info className="h-4 w-4 text-brand shrink-0" />
                 <span>
-                  Команда уже существует · Капитан: <strong>{teamLookup.team.captain_name}</strong> · Состав:{' '}
+                  {t.applicationModal.teamExists}{' '}
+                  <strong>{teamLookup.team.captain_name}</strong> ·{' '}
+                  {t.applicationModal.roster}{' '}
                   <span className="font-mono tabular-nums">
-                    {teamLookup.team.members_count}/{teamLookup.team.team_limit}
+                    {teamLookup.team.team_limit > 0
+                      ? `${teamLookup.team.members_count}/${teamLookup.team.team_limit}`
+                      : teamLookup.team.members_count}
                   </span>
                 </span>
               </div>
@@ -442,7 +447,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                   onChange={(e) => setIsCaptain(e.target.checked)}
                   className="mt-0.5 h-4 w-4 shrink-0 rounded border-border accent-primary"
                 />
-                <span>Я капитан этой команды (смогу генерировать инвайт-ссылки и управлять составом)</span>
+                <span>{t.applicationModal.iAmCaptain}</span>
               </label>
             )}
           </div>
@@ -454,9 +459,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
               onChange={(e) => setPdnConsent(e.target.checked)}
               className="mt-0.5 h-4 w-4 rounded border-border accent-primary"
             />
-            <span>
-              Подтверждаю согласие на обработку персональных данных (ФИО, телефон, госномер) и ознакомлен с правилами мероприятия.
-            </span>
+            <span>{t.applicationModal.pdnText}</span>
           </label>
         </div>
 
@@ -468,7 +471,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
             disabled={submitting}
             onClick={() => handleSave(false)}
           >
-            Сохранить черновик
+            {t.applicationModal.saveDraft}
           </Button>
           <Button
             type="button"
@@ -478,7 +481,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
             onClick={() => handleSave(true)}
           >
             <CheckCircle2 className="h-4 w-4" />
-            {submitting ? 'Отправка...' : 'Подать заявку'}
+            {submitting ? t.applicationModal.submitting : t.applicationModal.submit}
           </Button>
         </div>
       </DialogContent>

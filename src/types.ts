@@ -50,8 +50,10 @@ export interface EventItem {
   country_id: number;
   city_id: number;
   country_name: string;
+  country_name_en?: string | null;
   country_iso: string;
   city_name: string;
+  city_name_en?: string | null;
   lat: number;
   lng: number;
   organizer_name: string;
@@ -131,7 +133,9 @@ export interface ApplicationRow {
   application_deadline?: string;
   team_limit?: number;
   city_name?: string;
+  city_name_en?: string | null;
   country_name?: string;
+  country_name_en?: string | null;
   participant_name?: string;
   participant_email?: string;
   values?: Array<{fieldId: number; key: string; label: string; value: string}>;
@@ -141,15 +145,33 @@ export interface DictionaryCountry {
   id: number;
   iso: string;
   name_ru: string;
+  name_en?: string | null;
 }
 
 export interface DictionaryCity {
   id: number;
   country_id: number;
   name_ru: string;
+  name_en?: string | null;
   lat: number;
   lng: number;
+  country_iso?: string;
   country_name?: string;
+  country_name_en?: string | null;
+}
+
+export interface CitySearchCandidate {
+  existingCityId: number | null;
+  countryId: number;
+  countryIso: string;
+  countryNameRu: string;
+  countryNameEn: string;
+  nameRu: string;
+  nameEn: string;
+  region: string | null;
+  lat: number;
+  lng: number;
+  source: 'db' | 'geocoder';
 }
 
 export interface DictionaryPhoneCode {
@@ -162,6 +184,7 @@ export interface DictionaryPhoneCode {
   example: string;
   country_iso: string;
   country_name: string;
+  country_name_en?: string | null;
 }
 
 export interface DictionaryPlateFormat {
@@ -173,4 +196,5 @@ export interface DictionaryPlateFormat {
   example: string;
   country_iso: string;
   country_name: string;
+  country_name_en?: string | null;
 }

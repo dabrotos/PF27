@@ -1,5 +1,6 @@
 import {KeyRound, ShieldAlert} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
 import type {AuthUser} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
@@ -29,6 +30,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onAuthenticated,
   initialMode = 'login',
 }) => {
+  const {t, getRoleLabel} = useLanguage();
   const [mode, setMode] = useState<'login' | 'register' | 'reset' | 'owner'>(initialMode);
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
@@ -74,7 +76,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthenticated(res.token, res.user);
       onClose();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка входа');
+      setError(err instanceof ApiError ? err.message : t.auth.loginError);
     } finally {
       setLoading(false);
     }
@@ -96,7 +98,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthenticated(res.token, res.user);
       onClose();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка регистрации');
+      setError(err instanceof ApiError ? err.message : t.auth.registerError);
     } finally {
       setLoading(false);
     }
@@ -113,12 +115,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       );
       setInfo(
         res.resetCodePreview
-          ? `${res.message}. Код для проверки (email-лог): ${res.resetCodePreview}`
+          ? `${res.message}. ${t.auth.codeLogPrefix} ${res.resetCodePreview}`
           : res.message,
       );
       setResetStep('confirm');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка сброса пароля');
+      setError(err instanceof ApiError ? err.message : t.auth.resetError);
     } finally {
       setLoading(false);
     }
@@ -133,11 +135,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         method: 'POST',
         body: JSON.stringify({email, code: resetCode, newPassword: password}),
       });
-      setInfo('Пароль обновлён. Теперь вы можете войти.');
+      setInfo(t.auth.resetSuccess);
       setMode('login');
       setResetStep('request');
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка подтверждения');
+      setError(err instanceof ApiError ? err.message : t.auth.confirmError);
     } finally {
       setLoading(false);
     }
@@ -154,7 +156,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           method: 'POST',
           body: JSON.stringify({
             email,
-            fullName: fullName || 'Владелец портала',
+            fullName: fullName || t.auth.ownerNamePlaceholder,
             password,
             passcode: ownerPasscode,
           }),
@@ -163,7 +165,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthenticated(res.token, res.user);
       onClose();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Не удалось получить права владельца');
+      setError(err instanceof ApiError ? err.message : t.auth.ownerError);
     } finally {
       setLoading(false);
     }
@@ -180,7 +182,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthenticated(res.token, res.user);
       onClose();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка демо-входа');
+      setError(err instanceof ApiError ? err.message : t.auth.demoError);
     } finally {
       setLoading(false);
     }
@@ -191,20 +193,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>
-            {mode === 'login' && 'Вход в личный кабинет'}
-            {mode === 'register' && 'Регистрация участника'}
-            {mode === 'reset' && 'Восстановление пароля'}
-            {mode === 'owner' && 'Права владельца портала'}
+            {mode === 'login' && t.auth.loginTitle}
+            {mode === 'register' && t.auth.registerTitle}
+            {mode === 'reset' && t.auth.resetTitle}
+            {mode === 'owner' && t.auth.ownerTitle}
           </DialogTitle>
         </DialogHeader>
 
         <TabsList className="mt-4 w-full justify-start">
           {[
-            {id: 'login', label: 'Вход'},
-            {id: 'register', label: 'Регистрация'},
-            {id: 'reset', label: 'Забыли пароль'},
+            {id: 'login', label: t.auth.tabLogin},
+            {id: 'register', label: t.auth.tabRegister},
+            {id: 'reset', label: t.auth.tabReset},
             ...(!ownerStatus.ownerClaimed || ownerStatus.envPasscodeConfigured
-              ? [{id: 'owner', label: 'Владелец портала'}]
+              ? [{id: 'owner', label: t.auth.tabOwner}]
               : []),
           ].map((tab) => (
             <TabsTrigger
@@ -236,7 +238,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <form onSubmit={handleLogin} className="mt-5 space-y-4">
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Email
+                {t.auth.email}
               </label>
               <Input
                 type="email"
@@ -248,7 +250,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Пароль
+                {t.auth.password}
               </label>
               <Input
                 type="password"
@@ -259,7 +261,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               />
             </div>
             <Button type="submit" size="lg" disabled={loading} className="w-full">
-              {loading ? 'Выполняется вход...' : 'Войти'}
+              {loading ? t.auth.loggingIn : t.auth.loginBtn}
             </Button>
           </form>
         )}
@@ -268,19 +270,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <form onSubmit={handleRegister} className="mt-5 space-y-4">
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Имя и фамилия
+                {t.auth.fullName}
               </label>
               <Input
                 type="text"
                 required
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                placeholder="Иван Петров"
+                placeholder="Ivan Petrov"
               />
             </div>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Email
+                {t.auth.email}
               </label>
               <Input
                 type="email"
@@ -292,7 +294,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Пароль (от 6 символов)
+                {t.auth.passwordMin}
               </label>
               <Input
                 type="password"
@@ -309,12 +311,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 onChange={(e) => setPdnConsent(e.target.checked)}
                 className="mt-0.5 h-4 w-4 rounded border-border accent-primary"
               />
-              <span>
-                Согласен на обработку персональных данных (ФИО, email, телефон, госномер) в соответствии с политикой портала
-              </span>
+              <span>{t.auth.pdnConsent}</span>
             </label>
             <Button type="submit" size="lg" disabled={loading} className="w-full">
-              {loading ? 'Создание учётной записи...' : 'Зарегистрироваться'}
+              {loading ? t.auth.registering : t.auth.registerBtn}
             </Button>
           </form>
         )}
@@ -326,7 +326,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           >
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Email учётной записи
+                {t.auth.accountEmail}
               </label>
               <Input
                 type="email"
@@ -339,7 +339,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <>
                 <div>
                   <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                    Код из письма
+                    {t.auth.resetCode}
                   </label>
                   <Input
                     type="text"
@@ -351,7 +351,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                    Новый пароль
+                    {t.auth.newPassword}
                   </label>
                   <Input
                     type="password"
@@ -364,7 +364,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </>
             )}
             <Button type="submit" size="lg" disabled={loading} className="w-full">
-              {resetStep === 'request' ? 'Отправить код восстановления' : 'Сохранить новый пароль'}
+              {resetStep === 'request' ? t.auth.sendResetCode : t.auth.saveNewPassword}
             </Button>
           </form>
         )}
@@ -372,24 +372,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         {mode === 'owner' && (
           <form onSubmit={handleClaimOwner} className="mt-5 space-y-4">
             <p className="text-xs leading-relaxed text-muted-foreground">
-              {ownerStatus.envPasscodeConfigured
-                ? 'Укажите код доступа из PORTAL_OWNER_PASSCODE и данные учётной записи.'
-                : 'Первичная инициализация владельца портала: назначьте первый аккаунт с правами модерации каталога, бана пользователей и глобального аудита.'}
+              {ownerStatus.envPasscodeConfigured ? t.auth.ownerPasscodeHint : t.auth.ownerInitHint}
             </p>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Имя владельца
+                {t.auth.ownerName}
               </label>
               <Input
                 type="text"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                placeholder="Руководитель портала"
+                placeholder={t.auth.ownerNamePlaceholder}
               />
             </div>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Email
+                {t.auth.email}
               </label>
               <Input
                 type="email"
@@ -401,7 +399,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                Пароль (от 6 символов)
+                {t.auth.passwordMin}
               </label>
               <Input
                 type="password"
@@ -414,7 +412,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {ownerStatus.envPasscodeConfigured && (
               <div>
                 <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                  Код владельца (PORTAL_OWNER_PASSCODE)
+                  {t.auth.ownerCodeLabel}
                 </label>
                 <Input
                   type="password"
@@ -426,7 +424,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
             <Button type="submit" size="lg" disabled={loading} className="w-full">
               <KeyRound className="h-4 w-4" />
-              Назначить владельцем портала
+              {t.auth.claimOwnerBtn}
             </Button>
           </form>
         )}
@@ -434,13 +432,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         {demoAccounts.length > 0 && mode === 'login' && (
           <div className="mt-6 border-t border-border pt-5">
             <div className="text-xs font-semibold text-muted-foreground mb-3">
-              Быстрый вход в тестовые мультиролевые профили
+              {t.auth.demoQuickLogin}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {demoAccounts.slice(0, 4).map((acc) => {
                 const roleSummary = [
-                  ...acc.eventRoles.map((r) => `${r.name_ru}: ${r.event_title.slice(0, 18)}`),
-                  ...acc.participationRoles.map((p) => `${p.name_ru}: ${p.event_title.slice(0, 18)}`),
+                  ...acc.eventRoles.map(
+                    (r) => `${getRoleLabel(r.role_code, r.name_ru)}: ${r.event_title.slice(0, 18)}`,
+                  ),
+                  ...acc.participationRoles.map(
+                    (p) => `${getRoleLabel(p.role_code, p.name_ru)}: ${p.event_title.slice(0, 18)}`,
+                  ),
                 ]
                   .slice(0, 2)
                   .join(' · ');

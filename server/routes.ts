@@ -140,7 +140,7 @@ async function syncTeamMembershipOnAccept(
       `SELECT COUNT(*) AS cnt FROM team_members WHERE team_id = ?`,
       team.id,
     );
-    if (Number(countRow?.cnt ?? 0) >= limit) {
+    if (limit > 0 && Number(countRow?.cnt ?? 0) >= limit) {
       return {
         ok: false,
         error: {
@@ -164,11 +164,24 @@ export function registerApiRoutes(app: Express): void {
 
   registerSetupRoutes(app);
 
-  // ---------------- DICTIONARIES ----------------
+  // ---------------- DICTIONARIES & ADDRESS CITY SEARCH ----------------
+  const ALLOWED_COUNTRY_ISOS = new Set(['RU', 'BY', 'KZ', 'RS']);
+  const citySearchCache = new Map<string, {ts: number; items: unknown[]}>();
+
   app.get(
     `${apiPrefix}/dictionaries/countries`,
     ah(async (_req, res) => {
-      const rows = await dbAll(`SELECT * FROM countries ORDER BY name_ru ASC`);
+      const rows = await dbAll(
+        `SELECT * FROM countries
+         WHERE iso IN ('RU', 'BY', 'KZ', 'RS')
+         ORDER BY CASE iso
+           WHEN 'RU' THEN 1
+           WHEN 'BY' THEN 2
+           WHEN 'KZ' THEN 3
+           WHEN 'RS' THEN 4
+           ELSE 5
+         END`,
+      );
       res.json({items: rows});
     }),
   );
@@ -179,14 +192,16 @@ export function registerApiRoutes(app: Express): void {
       const countryId = req.query.country_id ? Number(req.query.country_id) : null;
       const rows = countryId
         ? await dbAll(
-            `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name
+            `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name, co.name_en AS country_name_en
              FROM cities c JOIN countries co ON co.id = c.country_id
-             WHERE c.country_id = ? ORDER BY c.name_ru ASC`,
+             WHERE c.country_id = ? AND co.iso IN ('RU', 'BY', 'KZ', 'RS')
+             ORDER BY c.name_ru ASC`,
             countryId,
           )
         : await dbAll(
-            `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name
+            `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name, co.name_en AS country_name_en
              FROM cities c JOIN countries co ON co.id = c.country_id
+             WHERE co.iso IN ('RU', 'BY', 'KZ', 'RS')
              ORDER BY c.name_ru ASC`,
           );
       res.json({items: rows});
@@ -194,11 +209,245 @@ export function registerApiRoutes(app: Express): void {
   );
 
   app.get(
+    `${apiPrefix}/dictionaries/cities/search`,
+    ah(async (req, res) => {
+      const q = String(req.query.q || '').trim();
+      const countryIdFilter = req.query.country_id ? Number(req.query.country_id) : null;
+
+      const allowedCountries = await dbAll<{
+        id: number;
+        iso: string;
+        name_ru: string;
+        name_en: string | null;
+      }>(
+        `SELECT id, iso, name_ru, name_en FROM countries WHERE iso IN ('RU', 'BY', 'KZ', 'RS')`,
+      );
+      const countryByIso = new Map(allowedCountries.map((c) => [c.iso.toUpperCase(), c]));
+      const targetCountry = countryIdFilter
+        ? allowedCountries.find((c) => c.id === countryIdFilter) || null
+        : null;
+
+      const dbCities = await dbAll<{
+        id: number;
+        country_id: number;
+        name_ru: string;
+        name_en: string | null;
+        lat: number;
+        lng: number;
+        country_iso: string;
+        country_name: string;
+        country_name_en: string | null;
+      }>(
+        `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name, co.name_en AS country_name_en
+         FROM cities c JOIN countries co ON co.id = c.country_id
+         WHERE co.iso IN ('RU', 'BY', 'KZ', 'RS')
+         ${countryIdFilter ? 'AND c.country_id = ?' : ''}
+         ORDER BY c.name_ru ASC`,
+        ...(countryIdFilter ? [countryIdFilter] : []),
+      );
+
+      interface CitySearchCandidate {
+        existingCityId: number | null;
+        countryId: number;
+        countryIso: string;
+        countryNameRu: string;
+        countryNameEn: string;
+        nameRu: string;
+        nameEn: string;
+        region: string | null;
+        lat: number;
+        lng: number;
+        source: 'db' | 'geocoder';
+      }
+
+      const qLower = q.toLowerCase();
+      const results: CitySearchCandidate[] = [];
+      const seenKeys = new Set<string>();
+
+      for (const c of dbCities) {
+        if (
+          !qLower ||
+          c.name_ru.toLowerCase().includes(qLower) ||
+          (c.name_en && c.name_en.toLowerCase().includes(qLower))
+        ) {
+          const key = `${c.country_iso}:${c.name_ru.toLowerCase()}`;
+          seenKeys.add(key);
+          results.push({
+            existingCityId: c.id,
+            countryId: c.country_id,
+            countryIso: c.country_iso,
+            countryNameRu: c.country_name,
+            countryNameEn: c.country_name_en || c.country_name,
+            nameRu: c.name_ru,
+            nameEn: c.name_en || c.name_ru,
+            region: null,
+            lat: c.lat,
+            lng: c.lng,
+            source: 'db',
+          });
+        }
+      }
+
+      if (q.length >= 2) {
+        const cacheKey = `${qLower}:${targetCountry?.iso || 'ALL'}`;
+        const cached = citySearchCache.get(cacheKey);
+        if (cached && Date.now() - cached.ts < 10 * 60_000) {
+          res.json({items: cached.items});
+          return;
+        }
+
+        interface GeoResult {
+          id: number;
+          name: string;
+          latitude: number;
+          longitude: number;
+          country_code?: string;
+          admin1?: string;
+        }
+
+        try {
+          const encoded = encodeURIComponent(q);
+          const [ruRes, enRes] = await Promise.all([
+            fetch(
+              `https://geocoding-api.open-meteo.com/v1/search?name=${encoded}&count=20&language=ru&format=json`,
+              {signal: AbortSignal.timeout(3500)},
+            ),
+            fetch(
+              `https://geocoding-api.open-meteo.com/v1/search?name=${encoded}&count=20&language=en&format=json`,
+              {signal: AbortSignal.timeout(3500)},
+            ),
+          ]);
+
+          const ruJson = ruRes.ok ? ((await ruRes.json()) as {results?: GeoResult[]}) : {};
+          const enJson = enRes.ok ? ((await enRes.json()) as {results?: GeoResult[]}) : {};
+
+          const enById = new Map<number, GeoResult>();
+          for (const item of enJson.results || []) {
+            enById.set(item.id, item);
+          }
+
+          const ruById = new Map<number, GeoResult>();
+          for (const item of ruJson.results || []) {
+            ruById.set(item.id, item);
+          }
+
+          const combined = (ruJson.results && ruJson.results.length > 0 ? ruJson.results : enJson.results) || [];
+
+          for (const item of combined) {
+            const iso = String(item.country_code || '').toUpperCase();
+            if (!ALLOWED_COUNTRY_ISOS.has(iso)) continue;
+            if (targetCountry && targetCountry.iso !== iso) continue;
+
+            const countryRow = countryByIso.get(iso);
+            if (!countryRow) continue;
+
+            const ruEntry = ruById.get(item.id) || item;
+            const enEntry = enById.get(item.id) || item;
+            const nameRu = ruEntry.name.trim();
+            const nameEn = enEntry.name.trim();
+            const dedupKey = `${iso}:${nameRu.toLowerCase()}`;
+            if (seenKeys.has(dedupKey)) continue;
+
+            const existingInDb = dbCities.find(
+              (c) =>
+                c.country_iso === iso &&
+                (c.name_ru.toLowerCase() === nameRu.toLowerCase() ||
+                  (c.name_en && c.name_en.toLowerCase() === nameEn.toLowerCase())),
+            );
+
+            seenKeys.add(dedupKey);
+            results.push({
+              existingCityId: existingInDb ? existingInDb.id : null,
+              countryId: countryRow.id,
+              countryIso: iso,
+              countryNameRu: countryRow.name_ru,
+              countryNameEn: countryRow.name_en || countryRow.name_ru,
+              nameRu,
+              nameEn,
+              region: ruEntry.admin1 || enEntry.admin1 || null,
+              lat: Number(item.latitude.toFixed(4)),
+              lng: Number(item.longitude.toFixed(4)),
+              source: existingInDb ? 'db' : 'geocoder',
+            });
+          }
+        } catch {
+          // Return DB matches gracefully when offline or geocoder unavailable
+        }
+
+        citySearchCache.set(cacheKey, {ts: Date.now(), items: results.slice(0, 25)});
+      }
+
+      res.json({items: results.slice(0, 25)});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/dictionaries/cities/resolve`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {countryId, nameRu, nameEn, lat, lng} = req.body as {
+        countryId?: number;
+        nameRu?: string;
+        nameEn?: string;
+        lat?: number;
+        lng?: number;
+      };
+
+      const cleanRu = String(nameRu || '').trim();
+      const cleanEn = String(nameEn || cleanRu).trim();
+      if (!countryId || !cleanRu || lat === undefined || lng === undefined) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите страну, город и координаты'});
+        return;
+      }
+
+      const country = await dbGet<{id: number; iso: string; name_ru: string; name_en: string | null}>(
+        `SELECT id, iso, name_ru, name_en FROM countries WHERE id = ? AND iso IN ('RU', 'BY', 'KZ', 'RS')`,
+        Number(countryId),
+      );
+      if (!country) {
+        res.status(400).json({code: 'INVALID_COUNTRY', message: 'Страна недоступна'});
+        return;
+      }
+
+      const existing = await dbGet<Record<string, unknown>>(
+        `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name, co.name_en AS country_name_en
+         FROM cities c JOIN countries co ON co.id = c.country_id
+         WHERE c.country_id = ? AND (LOWER(c.name_ru) = LOWER(?) OR (c.name_en IS NOT NULL AND LOWER(c.name_en) = LOWER(?)))`,
+        country.id,
+        cleanRu,
+        cleanEn,
+      );
+
+      if (existing) {
+        res.json({item: existing});
+        return;
+      }
+
+      const ins = await dbRun(
+        `INSERT INTO cities (country_id, name_ru, name_en, lat, lng) VALUES (?, ?, ?, ?, ?)`,
+        country.id,
+        cleanRu,
+        cleanEn,
+        Number(lat),
+        Number(lng),
+      );
+      const created = await dbGet<Record<string, unknown>>(
+        `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name, co.name_en AS country_name_en
+         FROM cities c JOIN countries co ON co.id = c.country_id
+         WHERE c.id = ?`,
+        Number(ins.lastInsertRowid),
+      );
+      res.status(201).json({item: created});
+    }),
+  );
+
+  app.get(
     `${apiPrefix}/dictionaries/phone-codes`,
     ah(async (_req, res) => {
       const rows = await dbAll(
-        `SELECT pc.*, c.iso AS country_iso, c.name_ru AS country_name
+        `SELECT pc.*, c.iso AS country_iso, c.name_ru AS country_name, c.name_en AS country_name_en
          FROM phone_codes pc JOIN countries c ON c.id = pc.country_id
+         WHERE c.iso IN ('RU', 'BY', 'KZ', 'RS')
          ORDER BY c.name_ru ASC`,
       );
       res.json({items: rows});
@@ -209,8 +458,9 @@ export function registerApiRoutes(app: Express): void {
     `${apiPrefix}/dictionaries/plate-formats`,
     ah(async (_req, res) => {
       const rows = await dbAll(
-        `SELECT lpf.*, c.iso AS country_iso, c.name_ru AS country_name
+        `SELECT lpf.*, c.iso AS country_iso, c.name_ru AS country_name, c.name_en AS country_name_en
          FROM license_plate_formats lpf JOIN countries c ON c.id = lpf.country_id
+         WHERE c.iso IN ('RU', 'BY', 'KZ', 'RS')
          ORDER BY c.name_ru ASC`,
       );
       res.json({items: rows});
@@ -665,7 +915,8 @@ export function registerApiRoutes(app: Express): void {
       const apps = await dbAll(
         `SELECT a.*, e.title AS event_title, e.format AS event_format,
                 e.start_date, e.application_deadline, e.team_limit,
-                c.name_ru AS city_name, co.name_ru AS country_name
+                c.name_ru AS city_name, c.name_en AS city_name_en,
+                co.name_ru AS country_name, co.name_en AS country_name_en
          FROM applications a
          JOIN events e ON e.id = a.event_id
          JOIN cities c ON c.id = e.city_id
@@ -691,8 +942,8 @@ export function registerApiRoutes(app: Express): void {
       const includeAll = req.query.include_all === '1' && owner;
 
       const rows = await dbAll<Record<string, unknown>>(
-        `SELECT e.*, co.name_ru AS country_name, co.iso AS country_iso,
-                ci.name_ru AS city_name, ci.lat, ci.lng,
+        `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
+                ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
                 u.full_name AS organizer_name,
                 (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
                 (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
@@ -724,7 +975,7 @@ export function registerApiRoutes(app: Express): void {
         if (cityId && Number(ev.city_id) !== cityId) continue;
         if (format && format !== 'all' && String(ev.format) !== format) continue;
         if (search) {
-          const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.country_name}`.toLowerCase();
+          const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
         if (req.query.mine === '1' && req.authUser) {
@@ -745,8 +996,8 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const event = await dbGet<Record<string, unknown>>(
-        `SELECT e.*, co.name_ru AS country_name, co.iso AS country_iso,
-                ci.name_ru AS city_name, ci.lat, ci.lng,
+        `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
+                ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
                 u.full_name AS organizer_name
          FROM events e
          JOIN countries co ON co.id = e.country_id
@@ -869,7 +1120,9 @@ export function registerApiRoutes(app: Express): void {
         String(endDate),
         String(applicationDeadline),
         autoAccept ? 1 : 0,
-        Math.max(1, Number(teamLimit || 4)),
+        teamLimit === undefined || teamLimit === null || teamLimit === '' || !Number.isFinite(Number(teamLimit))
+          ? 4
+          : Math.max(0, Math.floor(Number(teamLimit))),
         allowStaffParticipation ? 1 : 0,
         inviteOnly ? 1 : 0,
         defaultImages[String(format)] ?? defaultImages.sport,
@@ -939,7 +1192,12 @@ export function registerApiRoutes(app: Express): void {
         body.endDate !== undefined ? String(body.endDate) : existing.end_date,
         body.applicationDeadline !== undefined ? String(body.applicationDeadline) : existing.application_deadline,
         body.autoAccept !== undefined ? (body.autoAccept ? 1 : 0) : existing.auto_accept,
-        body.teamLimit !== undefined ? Math.max(1, Number(body.teamLimit)) : existing.team_limit,
+        body.teamLimit !== undefined &&
+        body.teamLimit !== null &&
+        body.teamLimit !== '' &&
+        Number.isFinite(Number(body.teamLimit))
+          ? Math.max(0, Math.floor(Number(body.teamLimit)))
+          : existing.team_limit,
         body.allowStaffParticipation !== undefined
           ? body.allowStaffParticipation
             ? 1
@@ -1118,6 +1376,24 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const existingFields = await dbAll<{id: number; field_order: number}>(
+        `SELECT id, field_order FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+        eventId,
+      );
+
+      const targetOrder =
+        fieldOrder !== undefined && Number(fieldOrder) >= 1
+          ? Math.min(Number(fieldOrder), existingFields.length + 1)
+          : existingFields.length + 1;
+
+      if (targetOrder <= existingFields.length) {
+        await dbRun(
+          `UPDATE form_fields SET field_order = field_order + 1 WHERE event_id = ? AND field_order >= ?`,
+          eventId,
+          targetOrder,
+        );
+      }
+
       const key =
         String(fieldKey || '')
           .trim()
@@ -1135,7 +1411,7 @@ export function registerApiRoutes(app: Express): void {
         required ? 1 : 0,
         validationRule ? JSON.stringify(validationRule) : null,
         Array.isArray(options) ? JSON.stringify(options) : null,
-        Number(fieldOrder || 10),
+        targetOrder,
         dependsOnKey ? String(dependsOnKey) : null,
         dependsOnValue !== undefined && dependsOnValue !== null ? String(dependsOnValue) : null,
       );
@@ -1144,8 +1420,8 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
-  app.delete(
-    `${apiPrefix}/events/:id/fields/:fieldId`,
+  app.patch(
+    `${apiPrefix}/events/:id/fields/reorder`,
     requireAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
@@ -1154,11 +1430,125 @@ export function registerApiRoutes(app: Express): void {
         res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
         return;
       }
-      await dbRun(
-        `DELETE FROM form_fields WHERE id = ? AND event_id = ?`,
-        Number(req.params.fieldId),
+      const {orderedIds} = req.body as {orderedIds?: number[]};
+      if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите порядок полей'});
+        return;
+      }
+      for (let i = 0; i < orderedIds.length; i++) {
+        await dbRun(
+          `UPDATE form_fields SET field_order = ? WHERE id = ? AND event_id = ?`,
+          i + 1,
+          Number(orderedIds[i]),
+          eventId,
+        );
+      }
+      res.json({ok: true});
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/events/:id/fields/:fieldId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const fieldId = Number(req.params.fieldId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      const existing = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM form_fields WHERE id = ? AND event_id = ?`,
+        fieldId,
         eventId,
       );
+      if (!existing) {
+        res.status(404).json({code: 'FIELD_NOT_FOUND', message: 'Поле не найдено'});
+        return;
+      }
+
+      const {
+        type,
+        label,
+        required,
+        options,
+        validationRule,
+        dependsOnKey,
+        dependsOnValue,
+        fieldOrder,
+      } = req.body as Record<string, unknown>;
+
+      await dbRun(
+        `UPDATE form_fields SET
+          type = ?,
+          label = ?,
+          required = ?,
+          options_json = ?,
+          validation_rule = ?,
+          depends_on_key = ?,
+          depends_on_value = ?,
+          field_order = ?
+         WHERE id = ? AND event_id = ?`,
+        type !== undefined ? String(type) : existing.type,
+        label !== undefined ? String(label).trim() : existing.label,
+        required !== undefined ? (required ? 1 : 0) : existing.required,
+        options !== undefined
+          ? Array.isArray(options)
+            ? JSON.stringify(options)
+            : null
+          : existing.options_json,
+        validationRule !== undefined
+          ? validationRule
+            ? JSON.stringify(validationRule)
+            : null
+          : existing.validation_rule,
+        dependsOnKey !== undefined
+          ? dependsOnKey
+            ? String(dependsOnKey)
+            : null
+          : existing.depends_on_key,
+        dependsOnValue !== undefined
+          ? dependsOnValue !== null && dependsOnValue !== ''
+            ? String(dependsOnValue)
+            : null
+          : existing.depends_on_value,
+        fieldOrder !== undefined ? Number(fieldOrder) : existing.field_order,
+        fieldId,
+        eventId,
+      );
+      res.json({ok: true});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/events/:id/fields/:fieldId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const fieldId = Number(req.params.fieldId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      const existing = await dbGet<{field_key: string}>(
+        `SELECT field_key FROM form_fields WHERE id = ? AND event_id = ?`,
+        fieldId,
+        eventId,
+      );
+      await dbRun(
+        `DELETE FROM form_fields WHERE id = ? AND event_id = ?`,
+        fieldId,
+        eventId,
+      );
+      if (existing?.field_key) {
+        await dbRun(
+          `UPDATE form_fields SET depends_on_key = NULL, depends_on_value = NULL WHERE event_id = ? AND depends_on_key = ?`,
+          eventId,
+          existing.field_key,
+        );
+      }
       res.json({ok: true});
     }),
   );
@@ -1391,7 +1781,8 @@ export function registerApiRoutes(app: Express): void {
             `SELECT COUNT(*) AS cnt FROM team_members WHERE team_id = ?`,
             existingTeam.id,
           );
-          if (Number(cntRow?.cnt ?? 0) >= Number(event.team_limit)) {
+          const teamLimitVal = Number(event.team_limit ?? 0);
+          if (teamLimitVal > 0 && Number(cntRow?.cnt ?? 0) >= teamLimitVal) {
             res.status(409).json({
               code: 'TEAM_LIMIT_EXCEEDED',
               message: `Лимит участников команды «${cleanTeam}» исчерпан (${event.team_limit} чел.)`,
@@ -2053,7 +2444,8 @@ export function registerApiRoutes(app: Express): void {
       const today = new Date().toISOString().slice(0, 10);
       const expired = today > String(invite.expires_at);
       const exhausted = Number(invite.used_count) >= Number(invite.usage_limit);
-      const teamFull = membersCount >= Number(invite.team_limit);
+      const inviteTeamLimit = Number(invite.team_limit ?? 0);
+      const teamFull = inviteTeamLimit > 0 && membersCount >= inviteTeamLimit;
 
       res.json({
         invite: {...invite, members_count: membersCount},
@@ -2668,10 +3060,13 @@ export function registerApiRoutes(app: Express): void {
         status: string;
         start_date: string;
         city_name: string;
+        city_name_en: string | null;
         country_name: string;
+        country_name_en: string | null;
       }>(
         `SELECT e.id, e.title, e.format, e.status, e.start_date,
-                ci.name_ru AS city_name, co.name_ru AS country_name
+                ci.name_ru AS city_name, ci.name_en AS city_name_en,
+                co.name_ru AS country_name, co.name_en AS country_name_en
          FROM events e
          JOIN cities ci ON ci.id = e.city_id
          JOIN countries co ON co.id = e.country_id`,
@@ -2934,4 +3329,296 @@ export function registerApiRoutes(app: Express): void {
       res.json({weather});
     }),
   );
+
+  // ---------------- IP GEOLOCATION LANGUAGE DETECTION ----------------
+  const POST_SOVIET_COUNTRIES = new Set([
+    'RU',
+    'BY',
+    'KZ',
+    'UA',
+    'UZ',
+    'TM',
+    'KG',
+    'TJ',
+    'AM',
+    'AZ',
+    'GE',
+    'MD',
+    'EE',
+    'LV',
+    'LT',
+  ]);
+  const ipCountryCache = new Map<string, {ts: number; countryCode: string | null}>();
+
+  const normalizeIp = (raw: string | undefined | null): string | null => {
+    if (!raw) return null;
+    let ip = raw.trim();
+    if (!ip) return null;
+    if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+    if (ip.startsWith('[') && ip.includes(']')) {
+      ip = ip.slice(1, ip.indexOf(']'));
+    }
+    if (ip.includes('.') && ip.includes(':')) {
+      // strip IPv4 port e.g. 1.2.3.4:12345
+      ip = ip.split(':')[0];
+    }
+    return ip || null;
+  };
+
+  const isPrivateOrLocalIp = (ip: string): boolean => {
+    const lower = ip.toLowerCase();
+    if (
+      lower === '::1' ||
+      lower === 'localhost' ||
+      lower.startsWith('127.') ||
+      lower.startsWith('10.') ||
+      lower.startsWith('192.168.') ||
+      lower.startsWith('169.254.') ||
+      lower.startsWith('fe80:') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd')
+    ) {
+      return true;
+    }
+    const m172 = /^172\.(\d+)\./.exec(lower);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return true;
+    }
+    const m100 = /^100\.(\d+)\./.exec(lower);
+    if (m100) {
+      const second = Number(m100[1]);
+      if (second >= 64 && second <= 127) return true;
+    }
+    return false;
+  };
+
+  const extractClientIp = (req: Request): string | null => {
+    const candidates: string[] = [];
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string') candidates.push(cfIp);
+    const xRealIp = req.headers['x-real-ip'];
+    if (typeof xRealIp === 'string') candidates.push(xRealIp);
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string') {
+      for (const part of xff.split(',')) {
+        candidates.push(part);
+      }
+    } else if (Array.isArray(xff)) {
+      for (const entry of xff) {
+        for (const part of entry.split(',')) candidates.push(part);
+      }
+    }
+    if (req.ip) candidates.push(req.ip);
+    if (req.socket?.remoteAddress) candidates.push(req.socket.remoteAddress);
+
+    const normalized = candidates
+      .map((c) => normalizeIp(c))
+      .filter((c): c is string => Boolean(c));
+
+    const firstPublic = normalized.find((ip) => !isPrivateOrLocalIp(ip));
+    return firstPublic || normalized[0] || null;
+  };
+
+  app.get(
+    `${apiPrefix}/geo/locale`,
+    ah(async (req, res) => {
+      const headerCandidates = [
+        req.headers['cf-ipcountry'],
+        req.headers['x-appengine-country'],
+        req.headers['x-vercel-ip-country'],
+        req.headers['x-country-code'],
+        req.headers['geoip-country-code'],
+      ];
+      for (const rawHeader of headerCandidates) {
+        if (typeof rawHeader === 'string') {
+          const code = rawHeader.trim().toUpperCase();
+          if (/^[A-Z]{2}$/.test(code) && code !== 'XX' && code !== 'ZZ' && code !== 'T1') {
+            const isFormerUssr = POST_SOVIET_COUNTRIES.has(code);
+            res.json({
+              lang: isFormerUssr ? 'ru' : 'en',
+              countryCode: code,
+              isFormerUssr,
+              source: 'header',
+            });
+            return;
+          }
+        }
+      }
+
+      const clientIp = extractClientIp(req);
+      const isPublic = Boolean(clientIp && !isPrivateOrLocalIp(clientIp));
+      const cacheKey = isPublic && clientIp ? clientIp : '__SELF__';
+      const now = Date.now();
+      const GEO_TTL = 12 * 60 * 60 * 1000;
+
+      let countryCode: string | null = null;
+      const cachedGeo = ipCountryCache.get(cacheKey);
+      if (cachedGeo && now - cachedGeo.ts < GEO_TTL) {
+        countryCode = cachedGeo.countryCode;
+      } else {
+        const lookupUrl = isPublic && clientIp
+          ? `https://api.country.is/${encodeURIComponent(clientIp)}`
+          : 'https://api.country.is/';
+        try {
+          const geoRes = await fetch(lookupUrl, {
+            signal: AbortSignal.timeout(2200),
+          });
+          if (geoRes.ok) {
+            const json = (await geoRes.json()) as {country?: string};
+            const code = (json.country || '').trim().toUpperCase();
+            if (/^[A-Z]{2}$/.test(code)) {
+              countryCode = code;
+            }
+          }
+        } catch {
+          // try fallback below
+        }
+
+        if (!countryCode) {
+          const fallbackUrl = isPublic && clientIp
+            ? `https://ipwho.is/${encodeURIComponent(clientIp)}`
+            : 'https://ipwho.is/';
+          try {
+            const fbRes = await fetch(fallbackUrl, {
+              signal: AbortSignal.timeout(2200),
+            });
+            if (fbRes.ok) {
+              const json = (await fbRes.json()) as {
+                success?: boolean;
+                country_code?: string;
+              };
+              const code = (json.country_code || '').trim().toUpperCase();
+              if (json.success !== false && /^[A-Z]{2}$/.test(code)) {
+                countryCode = code;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        if (countryCode) {
+          if (ipCountryCache.size > 2000) {
+            const firstKey = ipCountryCache.keys().next().value;
+            if (firstKey) ipCountryCache.delete(firstKey);
+          }
+          ipCountryCache.set(cacheKey, {ts: now, countryCode});
+        }
+      }
+
+      if (countryCode) {
+        const isFormerUssr = POST_SOVIET_COUNTRIES.has(countryCode);
+        res.json({
+          lang: isFormerUssr ? 'ru' : 'en',
+          countryCode,
+          isFormerUssr,
+          source: 'geoip',
+        });
+        return;
+      }
+
+      const acceptLang = String(req.headers['accept-language'] || '').toLowerCase();
+      const prefersRu = /\bru\b/.test(acceptLang);
+      res.json({
+        lang: prefersRu ? 'ru' : 'en',
+        countryCode: null,
+        isFormerUssr: prefersRu,
+        source: 'accept-language',
+      });
+    }),
+  );
+
+  // ---------------- YANDEX MAPS TILE PROXY ----------------
+  const tileCache = new Map<
+    string,
+    {ts: number; contentType: string; buf: Buffer}
+  >();
+
+  app.get(
+    `${apiPrefix}/map/yandex-tile`,
+    ah(async (req, res) => {
+      const layerRaw = String(req.query.l || 'map');
+      const layer =
+        layerRaw === 'sat' || layerRaw === 'skl' ? layerRaw : 'map';
+      const x = Number(req.query.x);
+      const y = Number(req.query.y);
+      const z = Number(req.query.z);
+      const langParam = String(req.query.lang || '') === 'en_US' ? 'en_US' : 'ru_RU';
+
+      if (
+        !Number.isInteger(x) ||
+        !Number.isInteger(y) ||
+        !Number.isInteger(z) ||
+        z < 0 ||
+        z > 21 ||
+        x < 0 ||
+        y < 0 ||
+        x >= 2 ** z ||
+        y >= 2 ** z
+      ) {
+        res.status(400).end();
+        return;
+      }
+
+      const cacheKey = `${layer}:${z}:${x}:${y}:${langParam}`;
+      const now = Date.now();
+      const TILE_TTL = 60 * 60 * 1000;
+      const hit = tileCache.get(cacheKey);
+      if (hit && now - hit.ts < TILE_TTL) {
+        res.setHeader('Content-Type', hit.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(hit.buf);
+        return;
+      }
+
+      const targetUrls =
+        layer === 'sat'
+          ? [
+              `https://sat01.maps.yandex.net/tiles?l=sat&x=${x}&y=${y}&z=${z}&lang=${langParam}`,
+              `https://sat02.maps.yandex.net/tiles?l=sat&x=${x}&y=${y}&z=${z}&lang=${langParam}`,
+            ]
+          : [
+              `https://core-renderer-tiles.maps.yandex.net/tiles?l=${layer}&x=${x}&y=${y}&z=${z}&scale=2&lang=${langParam}`,
+              `https://vec01.maps.yandex.net/tiles?l=${layer}&x=${x}&y=${y}&z=${z}&scale=2&lang=${langParam}`,
+            ];
+
+      for (const url of targetUrls) {
+        try {
+          const upstream = await fetch(url, {
+            headers: {
+              Referer: 'https://yandex.ru/',
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(4500),
+          });
+          if (upstream.ok) {
+            const arrayBuf = await upstream.arrayBuffer();
+            const buf = Buffer.from(arrayBuf);
+            if (buf.length > 0) {
+              const contentType =
+                upstream.headers.get('content-type') ||
+                (layer === 'sat' ? 'image/jpeg' : 'image/png');
+              if (tileCache.size > 600) {
+                const oldestKey = tileCache.keys().next().value;
+                if (oldestKey) tileCache.delete(oldestKey);
+              }
+              tileCache.set(cacheKey, {ts: now, contentType, buf});
+              res.setHeader('Content-Type', contentType);
+              res.setHeader('Cache-Control', 'public, max-age=3600');
+              res.send(buf);
+              return;
+            }
+          }
+        } catch {
+          // try next mirror
+        }
+      }
+
+      res.status(502).end();
+    }),
+  );
 }
+
+

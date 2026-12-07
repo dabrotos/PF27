@@ -1,6 +1,6 @@
 import {Download, FileSpreadsheet, FileText, Trophy} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
-import {FORMAT_LABELS, formatDateRu, METRIC_LABELS} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
 import {exportToCsv, exportToExcel, exportToPdf} from '../lib/exportUtils';
 import type {EventItem, StageItem} from '../types';
@@ -46,6 +46,7 @@ interface SeasonStandingRow {
 }
 
 export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) => {
+  const {t, lang, formatDate, getFormatLabel, getMetricLabel, getCityName} = useLanguage();
   const [events, setEvents] = useState<EventItem[]>([]);
   const [selectedEventId, setSelectedEventId] = useState<number>(initialEventId || 1);
   const [stages, setStages] = useState<StageItem[]>([]);
@@ -110,35 +111,56 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
   const currentEvent = events.find((e) => e.id === selectedEventId);
 
   const handleExport = (format: 'xlsx' | 'csv' | 'pdf') => {
-    const title = currentEvent?.title || `Мероприятие ${selectedEventId}`;
+    const title = currentEvent?.title || `Event ${selectedEventId}`;
     if (activeTab === 'season') {
-      const headers = ['Место', 'Участник', 'Команда', 'Итоговый балл', 'Примечание', 'Версия правила'];
+      const headers =
+        lang === 'en'
+          ? ['Place', 'Participant', 'Team', 'Final Score', 'Note', 'Rule Version']
+          : ['Место', 'Участник', 'Команда', 'Итоговый балл', 'Примечание', 'Версия правила'];
       const rows = seasonStandings.standings.map((r) => [
         r.place,
         r.participant_name,
-        r.team_name || 'Личный зачёт',
+        r.team_name || t.standings.personalEntry,
         r.score,
         r.tie_note || '',
         `v${r.rule_version}`,
       ]);
-      if (format === 'xlsx') exportToExcel(`Итог_сезона_${title}`, 'Итог сезона', headers, rows);
-      else if (format === 'csv') exportToCsv(`Итог_сезона_${title}`, headers, rows);
-      else exportToPdf(`Итог_сезона_${title}`, `Итоговая таблица сезона: ${title}`, 'Опубликованный зачёт', headers, rows);
+      const base = `${lang === 'en' ? 'Season' : 'Итог_сезона'}_${title}`;
+      if (format === 'xlsx') exportToExcel(base, t.standings.seasonTab, headers, rows);
+      else if (format === 'csv') exportToCsv(base, headers, rows);
+      else
+        exportToPdf(
+          base,
+          `${t.standings.seasonTab}: ${title}`,
+          t.standings.title,
+          headers,
+          rows,
+        );
     } else {
       const st = stageStandings.stage;
-      const headers = ['Место', 'Участник', 'Команда', 'Результат', 'Судей', 'Примечание'];
+      const headers =
+        lang === 'en'
+          ? ['Place', 'Participant', 'Team', 'Result', 'Judges', 'Note']
+          : ['Место', 'Участник', 'Команда', 'Результат', 'Судей', 'Примечание'];
       const rows = stageStandings.standings.map((r) => [
         r.judge_entries_count > 0 || r.manual_adjusted ? r.place : '—',
         r.participant_name,
-        r.team_name || 'Личный зачёт',
-        r.judge_entries_count > 0 || r.manual_adjusted ? r.score : 'Пропущен',
+        r.team_name || t.standings.personalEntry,
+        r.judge_entries_count > 0 || r.manual_adjusted ? r.score : t.standings.skipped,
         r.judge_entries_count,
-        r.is_tie ? 'Ничья' : r.note || '',
+        r.is_tie ? t.standings.tie : r.note || '',
       ]);
-      const base = `Этап_${st?.stage_order || activeTab}_${title}`;
-      if (format === 'xlsx') exportToExcel(base, 'Результаты этапа', headers, rows);
+      const base = `${t.standings.stagePrefix}_${st?.stage_order || activeTab}_${title}`;
+      if (format === 'xlsx') exportToExcel(base, t.standings.stagePrefix, headers, rows);
       else if (format === 'csv') exportToCsv(base, headers, rows);
-      else exportToPdf(base, `${title} — ${st?.title || ''}`, `Метрика: ${METRIC_LABELS[st?.metric_type || 'points']}`, headers, rows);
+      else
+        exportToPdf(
+          base,
+          `${title} — ${st?.title || ''}`,
+          getMetricLabel(st?.metric_type || 'points'),
+          headers,
+          rows,
+        );
     }
   };
 
@@ -149,9 +171,9 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
         id: r.application_id,
         place: r.place,
         name: r.participant_name,
-        team: r.team_name || 'Личный зачёт',
+        team: r.team_name || t.standings.personalEntry,
         score: r.score,
-        note: r.tie_note || `Правило v${r.rule_version}`,
+        note: r.tie_note || `${t.standings.rulePrefix}${r.rule_version}`,
       }));
     }
     if (!stageStandings.published) return [];
@@ -162,30 +184,28 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
         id: r.application_id,
         place: r.place,
         name: r.participant_name,
-        team: r.team_name || 'Личный зачёт',
+        team: r.team_name || t.standings.personalEntry,
         score: r.score,
-        note: r.is_tie ? 'Ничья' : METRIC_LABELS[stageStandings.stage?.metric_type || 'points'],
+        note: r.is_tie
+          ? t.standings.tie
+          : getMetricLabel(stageStandings.stage?.metric_type || 'points'),
       }));
-  }, [activeTab, seasonStandings, stageStandings]);
+  }, [activeTab, seasonStandings, stageStandings, t, getMetricLabel]);
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-border pb-6">
         <div>
-          <div className="font-mono text-xs text-brand">
-            PlaceFest · Протоколы
-          </div>
+          <div className="font-mono text-xs text-brand">{t.standings.badge}</div>
           <h1 className="mt-1 font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground">
-            Публичные сводные таблицы и итоги
+            {t.standings.title}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Официальные протоколы этапов и итоги сезона доступны для просмотра и экспорта без авторизации.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">{t.standings.subtitle}</p>
         </div>
 
         <div className="w-full md:w-80">
           <label className="block text-xs font-semibold text-muted-foreground mb-1">
-            Выберите мероприятие
+            {t.standings.selectEvent}
           </label>
           <Select
             value={selectedEventId}
@@ -194,7 +214,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
           >
             {events.map((ev) => (
               <option key={ev.id} value={ev.id}>
-                {ev.title} ({ev.city_name})
+                {ev.title} ({getCityName(ev)})
               </option>
             ))}
           </Select>
@@ -205,8 +225,8 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
         <Card variant="framed" className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
           <div className="min-w-0 text-xs text-muted-foreground">
             <span className="font-semibold text-foreground">{currentEvent.title}</span> ·{' '}
-            {FORMAT_LABELS[currentEvent.format]} · {currentEvent.city_name} ·{' '}
-            <span className="font-mono tabular-nums">{formatDateRu(currentEvent.start_date)}</span>
+            {getFormatLabel(currentEvent.format)} · {getCityName(currentEvent)} ·{' '}
+            <span className="font-mono tabular-nums">{formatDate(currentEvent.start_date)}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" size="sm" onClick={() => handleExport('xlsx')}>
@@ -228,7 +248,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
       <TabsList>
         <TabsTrigger active={activeTab === 'season'} onClick={() => setActiveTab('season')}>
           <Trophy className="h-3.5 w-3.5" />
-          Итог сезона
+          {t.standings.seasonTab}
         </TabsTrigger>
         {stages.map((st) => (
           <TabsTrigger
@@ -236,7 +256,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
             active={activeTab === st.id}
             onClick={() => setActiveTab(st.id)}
           >
-            Этап {st.stage_order}: {st.title}
+            {t.standings.stagePrefix} {st.stage_order}: {st.title}
           </TabsTrigger>
         ))}
       </TabsList>
@@ -296,21 +316,21 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
 
       <Card className="overflow-hidden">
         {loading ? (
-          <div className="p-8 text-sm text-muted-foreground">Загрузка протокола...</div>
+          <div className="p-8 text-sm text-muted-foreground">{t.standings.loading}</div>
         ) : activeTab === 'season' ? (
           !seasonStandings.published ? (
             <div className="p-10 text-center text-sm text-muted-foreground">
-              Итоговая таблица сезона ещё не опубликована организатором. Переключитесь на вкладку опубликованного этапа.
+              {t.standings.seasonUnpublished}
             </div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="w-20">Место</TableHead>
-                  <TableHead>Участник</TableHead>
-                  <TableHead>Команда</TableHead>
-                  <TableHead className="text-right">Баллы</TableHead>
-                  <TableHead>Статус</TableHead>
+                  <TableHead className="w-20">{t.standings.colPlace}</TableHead>
+                  <TableHead>{t.standings.colParticipant}</TableHead>
+                  <TableHead>{t.standings.colTeam}</TableHead>
+                  <TableHead className="text-right">{t.standings.colPoints}</TableHead>
+                  <TableHead>{t.standings.colStatus}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -323,7 +343,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
                       {row.participant_name}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {row.team_name || 'Личный зачёт'}
+                      {row.team_name || t.standings.personalEntry}
                     </TableCell>
                     <TableCell className="text-right font-mono font-bold text-brand tabular-nums">
                       {row.score}
@@ -332,7 +352,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
                       {row.tie_note ? (
                         <span className="font-semibold text-brand">{row.tie_note}</span>
                       ) : (
-                        `Правило v${row.rule_version}`
+                        `${t.standings.rulePrefix}${row.rule_version}`
                       )}
                     </TableCell>
                   </TableRow>
@@ -342,19 +362,19 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
           )
         ) : !stageStandings.published ? (
           <div className="p-10 text-center text-sm text-muted-foreground">
-            Промежуточные результаты этого этапа ещё не опубликованы организатором.
+            {t.standings.stageUnpublished}
           </div>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="w-20">Место</TableHead>
-                <TableHead>Участник</TableHead>
-                <TableHead>Команда</TableHead>
+                <TableHead className="w-20">{t.standings.colPlace}</TableHead>
+                <TableHead>{t.standings.colParticipant}</TableHead>
+                <TableHead>{t.standings.colTeam}</TableHead>
                 <TableHead className="text-right">
-                  Значение ({METRIC_LABELS[stageStandings.stage?.metric_type || 'points']})
+                  {t.standings.colValue} ({getMetricLabel(stageStandings.stage?.metric_type || 'points')})
                 </TableHead>
-                <TableHead>Примечание</TableHead>
+                <TableHead>{t.standings.colNote}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -369,18 +389,18 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
                       {row.participant_name}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {row.team_name || 'Личный зачёт'}
+                      {row.team_name || t.standings.personalEntry}
                     </TableCell>
                     <TableCell className="text-right font-mono font-bold text-brand tabular-nums">
-                      {participated ? row.score : 'Этап пропущен'}
+                      {participated ? row.score : t.standings.skipped}
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground">
                       {row.is_tie && (
-                        <span className="font-semibold text-brand mr-2">Ничья</span>
+                        <span className="font-semibold text-brand mr-2">{t.standings.tie}</span>
                       )}
                       {row.manual_adjusted && (
                         <span className="font-semibold text-foreground mr-2">
-                          Скорректировано
+                          {t.standings.adjusted}
                         </span>
                       )}
                       {row.note || ''}

@@ -5,19 +5,12 @@ import {
   Send,
   Shield,
   Sliders,
-  Trash2,
   Trophy,
   UserPlus,
   X,
 } from 'lucide-react';
 import React, {useEffect, useState} from 'react';
-import {
-  APP_STATUS_LABELS,
-  FIELD_TYPE_LABELS,
-  FORMAT_LABELS,
-  METRIC_LABELS,
-  ROLE_LABELS,
-} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
 import type {
   ApplicationRow,
@@ -28,6 +21,8 @@ import type {
   FormFieldItem,
   StageItem,
 } from '../types';
+import {CityAutocomplete} from './CityAutocomplete';
+import {FormBuilderWorkspace} from './FormBuilderWorkspace';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
@@ -45,6 +40,8 @@ import {TabsList, TabsTrigger} from './ui/tabs';
 interface OrganizerStudioViewProps {
   user: AuthUser | null;
   initialEventId?: number | null;
+  initialCreateMode?: boolean;
+  onConsumeCreateMode?: () => void;
   onOpenAuth: () => void;
   onOpenJudging: (eventId: number) => void;
   onOpenStandings: (eventId: number) => void;
@@ -59,15 +56,31 @@ interface StaffItem {
   full_name: string;
 }
 
+const EVENT_FORMATS = ['car_audio', 'tuning_expo', 'city_quest', 'quiz', 'sport'];
+const METRIC_TYPES = ['db', 'points', 'time', 'vote'];
+
 const labelCls = 'block text-xs font-semibold text-foreground/85 mb-1';
 
 export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
   user,
   initialEventId,
+  initialCreateMode,
+  onConsumeCreateMode,
   onOpenAuth,
   onOpenJudging,
   onOpenStandings,
 }) => {
+  const {
+    lang,
+    t,
+    getFormatLabel,
+    getMetricLabel,
+    getAppStatusLabel,
+    getRoleLabel,
+    getCountryName,
+    getCityName,
+  } = useLanguage();
+
   const [events, setEvents] = useState<EventItem[]>([]);
   const [selectedEventId, setSelectedEventId] = useState<number | null>(
     initialEventId || null,
@@ -75,7 +88,14 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<
     'settings' | 'fields' | 'stages' | 'applications' | 'staff' | 'season' | 'broadcast'
   >('settings');
-  const [creatingNew, setCreatingNew] = useState(false);
+  const [creatingNew, setCreatingNew] = useState(Boolean(initialCreateMode));
+
+  useEffect(() => {
+    if (initialCreateMode) {
+      setCreatingNew(true);
+      onConsumeCreateMode?.();
+    }
+  }, [initialCreateMode, onConsumeCreateMode]);
 
   const [countries, setCountries] = useState<DictionaryCountry[]>([]);
   const [cities, setCities] = useState<DictionaryCity[]>([]);
@@ -99,15 +119,6 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
   const [newAllowStaff, setNewAllowStaff] = useState(false);
   const [newInviteOnly, setNewInviteOnly] = useState(false);
 
-  const [fLabel, setFLabel] = useState('');
-  const [fType, setFType] = useState('text');
-  const [fRequired, setFRequired] = useState(true);
-  const [fOptions, setFOptions] = useState('');
-  const [fMin, setFMin] = useState('');
-  const [fMax, setFMax] = useState('');
-  const [fDependsKey, setFDependsKey] = useState('');
-  const [fDependsVal, setFDependsVal] = useState('');
-
   const [stTitle, setStTitle] = useState('');
   const [stMetric, setStMetric] = useState('points');
   const [stJudges, setStJudges] = useState(1);
@@ -115,7 +126,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
   const [staffEmail, setStaffEmail] = useState('');
   const [staffRole, setStaffRole] = useState<'event_admin' | 'judge' | 'observer'>('judge');
 
-  const [ruleName, setRuleName] = useState('Правило сезона v2');
+  const [ruleName, setRuleName] = useState('Season rule v2');
   const [ruleMode, setRuleMode] = useState<'sum' | 'average' | 'best_n' | 'drop_worst' | 'formula'>('sum');
   const [ruleBestN, setRuleBestN] = useState(2);
   const [ruleBonusAll, setRuleBonusAll] = useState(5);
@@ -142,9 +153,20 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       .then(([co, ci]) => {
         setCountries(co.items);
         setCities(ci.items);
+        if (co.items.length > 0 && !co.items.some((c) => c.id === newCountryId)) {
+          setNewCountryId(co.items[0].id);
+        }
+        if (ci.items.length > 0 && !ci.items.some((c) => c.id === newCityId)) {
+          setNewCityId(ci.items[0].id);
+        }
       })
       .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const mergeCityIntoState = (city: DictionaryCity) => {
+    setCities((prev) => (prev.some((c) => c.id === city.id) ? prev : [...prev, city]));
+  };
 
   const loadManagedEvents = () => {
     if (!user) return;
@@ -190,12 +212,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
   if (!user) {
     return (
       <Card className="mx-auto max-w-lg p-8 text-center">
-        <h1 className="text-xl font-bold text-foreground">Кабинет организатора</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Авторизуйтесь, чтобы создавать мероприятия, настраивать конструктор заявок, этапы и права доступа.
-        </p>
+        <h1 className="text-xl font-bold text-foreground">{t.organizer.title}</h1>
+        <p className="mt-2 text-sm text-muted-foreground">{t.organizer.guestDesc}</p>
         <Button type="button" size="lg" onClick={onOpenAuth} className="mt-5">
-          Войти в систему
+          {t.organizer.loginBtn}
         </Button>
       </Card>
     );
@@ -205,6 +225,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
     e.preventDefault();
     setError(null);
     setFeedback(null);
+    if (!newCityId) {
+      setError(t.organizer.errSelectCity);
+      return;
+    }
     try {
       const res = await apiRequest<{id: number}>('/events', {
         method: 'POST',
@@ -226,11 +250,11 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       setCreatingNew(false);
       setNewTitle('');
       setNewDesc('');
-      setFeedback('Мероприятие создано. Вы назначены администратором этого мероприятия.');
+      setFeedback(t.organizer.msgCreated);
       loadManagedEvents();
       setSelectedEventId(res.id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка создания мероприятия');
+      setError(err instanceof ApiError ? err.message : t.organizer.errCreate);
     }
   };
 
@@ -245,6 +269,8 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         body: JSON.stringify({
           title: eventDetail.title,
           description: eventDetail.description,
+          countryId: eventDetail.country_id,
+          cityId: eventDetail.city_id,
           teamLimit: eventDetail.team_limit,
           autoAccept: Boolean(eventDetail.auto_accept),
           allowStaffParticipation: Boolean(eventDetail.allow_staff_participation),
@@ -252,51 +278,12 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           applicationDeadline: eventDetail.application_deadline,
         }),
       });
-      setFeedback('Настройки мероприятия сохранены');
+      setFeedback(t.organizer.msgSettingsSaved);
       loadManagedEvents();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка сохранения');
-    }
-  };
-
-  const handleAddField = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!eventDetail) return;
-    setError(null);
-    try {
-      const validationRule: Record<string, unknown> = {};
-      if (fMin) validationRule.min = Number(fMin);
-      if (fMax) validationRule.max = Number(fMax);
-      await apiRequest(`/events/${eventDetail.id}/fields`, {
-        method: 'POST',
-        body: JSON.stringify({
-          label: fLabel,
-          type: fType,
-          required: fRequired,
-          options: fOptions
-            ? fOptions.split(',').map((s) => s.trim()).filter(Boolean)
-            : undefined,
-          validationRule: Object.keys(validationRule).length > 0 ? validationRule : undefined,
-          fieldOrder: fields.length + 1,
-          dependsOnKey: fDependsKey || undefined,
-          dependsOnValue: fDependsVal || undefined,
-        }),
-      });
-      setFLabel('');
-      setFOptions('');
-      setFMin('');
-      setFMax('');
-      setFeedback('Поле добавлено в конструктор заявки');
       loadSelectedEvent(eventDetail.id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка добавления поля');
+      setError(err instanceof ApiError ? err.message : t.organizer.errSave);
     }
-  };
-
-  const handleDeleteField = async (fieldId: number) => {
-    if (!eventDetail) return;
-    await apiRequest(`/events/${eventDetail.id}/fields/${fieldId}`, {method: 'DELETE'});
-    loadSelectedEvent(eventDetail.id);
   };
 
   const handleAddStage = async (e: React.FormEvent) => {
@@ -313,10 +300,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         }),
       });
       setStTitle('');
-      setFeedback('Этап добавлен');
+      setFeedback(t.organizer.msgStageAdded);
       loadSelectedEvent(eventDetail.id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка создания этапа');
+      setError(err instanceof ApiError ? err.message : t.organizer.errStage);
     }
   };
 
@@ -328,13 +315,18 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         method: 'POST',
         body: JSON.stringify({
           status,
-          rejectionReason: status === 'rejected' ? 'Отклонено организатором' : undefined,
+          rejectionReason:
+            status === 'rejected'
+              ? lang === 'en'
+                ? 'Rejected by organizer'
+                : 'Отклонено организатором'
+              : undefined,
         }),
       });
-      setFeedback(status === 'accepted' ? 'Заявка принята' : 'Заявка отклонена');
+      setFeedback(status === 'accepted' ? t.organizer.msgAppAccepted : t.organizer.msgAppRejected);
       loadSelectedEvent(eventDetail.id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка модерации заявки');
+      setError(err instanceof ApiError ? err.message : t.organizer.errReview);
     }
   };
 
@@ -348,10 +340,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         body: JSON.stringify({email: staffEmail, roleCode: staffRole}),
       });
       setStaffEmail('');
-      setFeedback('Доступ выдан. Пользователю отправлено уведомление.');
+      setFeedback(t.organizer.msgStaffGranted);
       loadSelectedEvent(eventDetail.id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка выдачи доступа');
+      setError(err instanceof ApiError ? err.message : t.organizer.errStaff);
     }
   };
 
@@ -390,10 +382,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       });
       setRulePreview(res.standings);
       if (!previewOnly) {
-        setFeedback(`Сохранена версия правила сезона v${res.version}`);
+        setFeedback(`${t.organizer.msgSeasonSaved}${res.version}`);
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка расчёта правила');
+      setError(err instanceof ApiError ? err.message : t.organizer.errRule);
     }
   };
 
@@ -405,9 +397,11 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         `/events/${eventDetail.id}/standings/publish`,
         {method: 'POST'},
       );
-      setFeedback(`Итог сезона опубликован (правило v${res.ruleVersion}). Участники уведомлены.`);
+      setFeedback(
+        t.organizer.msgSeasonPublished.replace('{v}', String(res.ruleVersion)),
+      );
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка публикации сезона');
+      setError(err instanceof ApiError ? err.message : t.organizer.errPublish);
     }
   };
 
@@ -425,9 +419,9 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       );
       setMailSubject('');
       setMailBody('');
-      setFeedback(`Рассылка отправлена участникам: ${res.sentCount} писем`);
+      setFeedback(t.organizer.msgBroadcastSent.replace('{n}', String(res.sentCount)));
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка рассылки');
+      setError(err instanceof ApiError ? err.message : t.organizer.errBroadcast);
     }
   };
 
@@ -436,16 +430,14 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-6">
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight text-foreground">
-            Кабинет организатора
+            {t.organizer.title}
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Создание мероприятий, конструктор полей заявки, этапы, доступы команды, расчёт и публикация сезона.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">{t.organizer.subtitle}</p>
         </div>
 
         <Button type="button" onClick={() => setCreatingNew(!creatingNew)}>
           <Plus className="h-4 w-4" />
-          {creatingNew ? 'К моим мероприятиям' : 'Новое мероприятие'}
+          {creatingNew ? t.organizer.backToEvents : t.organizer.newEventBtn}
         </Button>
       </div>
 
@@ -463,20 +455,20 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       {creatingNew ? (
         <Card className="p-6">
           <form onSubmit={handleCreateEvent} className="space-y-5">
-            <h2 className="text-lg font-bold text-foreground">Новое мероприятие</h2>
+            <h2 className="text-lg font-bold text-foreground">{t.organizer.newEventTitle}</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="md:col-span-2">
-                <label className={labelCls}>Название мероприятия *</label>
+                <label className={labelCls}>{t.organizer.eventTitleLabel}</label>
                 <Input
                   type="text"
                   required
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="Например: Кубок Урала по автозвуку"
+                  placeholder={t.organizer.eventTitlePlaceholder}
                 />
               </div>
               <div className="md:col-span-2">
-                <label className={labelCls}>Описание</label>
+                <label className={labelCls}>{t.organizer.descLabel}</label>
                 <Textarea
                   rows={3}
                   value={newDesc}
@@ -484,64 +476,73 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 />
               </div>
               <div>
-                <label className={labelCls}>Формат</label>
+                <label className={labelCls}>{t.organizer.formatLabel}</label>
                 <Select
                   value={newFormat}
                   onChange={(e) => setNewFormat(e.target.value)}
                 >
-                  {Object.entries(FORMAT_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
+                  {EVENT_FORMATS.map((fmt) => (
+                    <option key={fmt} value={fmt}>
+                      {getFormatLabel(fmt)}
                     </option>
                   ))}
                 </Select>
               </div>
               <div>
-                <label className={labelCls}>Лимит человек в команде</label>
+                <label className={labelCls}>
+                  {t.organizer.teamLimitLabel}{' '}
+                  <span className="font-normal text-muted-foreground">
+                    ({t.organizer.teamLimitHint})
+                  </span>
+                </label>
                 <Input
                   type="number"
-                  min={1}
-                  max={20}
+                  min={0}
                   value={newTeamLimit}
-                  onChange={(e) => setNewTeamLimit(Number(e.target.value))}
+                  onChange={(e) =>
+                    setNewTeamLimit(
+                      e.target.value === ''
+                        ? 0
+                        : Math.max(0, Math.floor(Number(e.target.value))),
+                    )
+                  }
                   className="font-mono"
                 />
               </div>
               <div>
-                <label className={labelCls}>Страна</label>
+                <label className={labelCls}>{t.organizer.countryLabel}</label>
                 <Select
                   value={newCountryId}
                   onChange={(e) => {
                     const cid = Number(e.target.value);
                     setNewCountryId(cid);
                     const firstCity = cities.find((c) => c.country_id === cid);
-                    if (firstCity) setNewCityId(firstCity.id);
+                    setNewCityId(firstCity ? firstCity.id : 0);
                   }}
                 >
                   {countries.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name_ru}
+                      {getCountryName(c)} ({c.iso})
                     </option>
                   ))}
                 </Select>
               </div>
               <div>
-                <label className={labelCls}>Город</label>
-                <Select
-                  value={newCityId}
-                  onChange={(e) => setNewCityId(Number(e.target.value))}
-                >
-                  {cities
-                    .filter((c) => c.country_id === newCountryId)
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name_ru}
-                      </option>
-                    ))}
-                </Select>
+                <label className={labelCls}>{t.organizer.cityLabel}</label>
+                <CityAutocomplete
+                  mode="picker"
+                  countryId={newCountryId}
+                  selectedCityId={newCityId}
+                  cities={cities}
+                  onSelectCity={(city) => {
+                    mergeCityIntoState(city);
+                    setNewCountryId(city.country_id);
+                    setNewCityId(city.id);
+                  }}
+                />
               </div>
               <div>
-                <label className={labelCls}>Дата начала</label>
+                <label className={labelCls}>{t.organizer.startDateLabel}</label>
                 <Input
                   type="date"
                   value={newStart}
@@ -550,7 +551,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 />
               </div>
               <div>
-                <label className={labelCls}>Дата окончания</label>
+                <label className={labelCls}>{t.organizer.endDateLabel}</label>
                 <Input
                   type="date"
                   value={newEnd}
@@ -559,7 +560,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 />
               </div>
               <div>
-                <label className={labelCls}>Дедлайн приёма заявок</label>
+                <label className={labelCls}>{t.organizer.deadlineLabel}</label>
                 <Input
                   type="date"
                   value={newDeadline}
@@ -577,7 +578,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   onChange={(e) => setNewAutoAccept(e.target.checked)}
                   className="accent-primary"
                 />
-                Автопринятие заявок
+                {t.organizer.autoAcceptCheck}
               </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -586,7 +587,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   onChange={(e) => setNewAllowStaff(e.target.checked)}
                   className="accent-primary"
                 />
-                Разрешить участие персонала (allow_staff_participation)
+                {t.organizer.allowStaffCheck}
               </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -595,25 +596,23 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   onChange={(e) => setNewInviteOnly(e.target.checked)}
                   className="accent-primary"
                 />
-                Только по приглашениям (invite-only)
+                {t.organizer.inviteOnlyCheck}
               </label>
             </div>
 
             <Button type="submit" size="lg">
-              Создать и опубликовать в каталоге
+              {t.organizer.createAndPublishBtn}
             </Button>
           </form>
         </Card>
       ) : events.length === 0 ? (
         <Card className="p-10 text-center">
           <p className="text-base font-semibold text-foreground">
-            У вас пока нет мероприятий в управлении
+            {t.organizer.noEventsTitle}
           </p>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Создайте первое мероприятие или попросите организатора выдать вам доступ администратора.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">{t.organizer.noEventsDesc}</p>
           <Button type="button" className="mt-4" onClick={() => setCreatingNew(true)}>
-            Создать мероприятие
+            {t.organizer.createFirstBtn}
           </Button>
         </Card>
       ) : (
@@ -621,7 +620,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           <Card className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4">
             <div className="flex-1 min-w-0">
               <label className="block text-xs font-semibold text-muted-foreground mb-1">
-                Управляемое мероприятие
+                {t.organizer.managedEventLabel}
               </label>
               <Select
                 value={selectedEventId || ''}
@@ -630,7 +629,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               >
                 {events.map((ev) => (
                   <option key={ev.id} value={ev.id}>
-                    {ev.title} ({ev.city_name})
+                    {ev.title} ({getCityName(ev)})
                   </option>
                 ))}
               </Select>
@@ -642,14 +641,14 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   variant="outline"
                   onClick={() => onOpenJudging(eventDetail.id)}
                 >
-                  Внесение результатов
+                  {t.organizer.judgingBtn}
                 </Button>
                 <Button
                   type="button"
                   variant="outline"
                   onClick={() => onOpenStandings(eventDetail.id)}
                 >
-                  Публичные таблицы
+                  {t.organizer.standingsBtn}
                 </Button>
               </div>
             )}
@@ -657,20 +656,20 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
 
           <TabsList className="w-full justify-start">
             {[
-              {id: 'settings', label: 'Параметры'},
-              {id: 'fields', label: `Конструктор полей (${fields.length})`},
-              {id: 'stages', label: `Этапы (${stages.length})`},
-              {id: 'applications', label: `Заявки (${applications.length})`},
-              {id: 'staff', label: `Доступы (${staff.length})`},
-              {id: 'season', label: 'Итог сезона и правила'},
-              {id: 'broadcast', label: 'Рассылка'},
-            ].map((t) => (
+              {id: 'settings', label: t.organizer.tabSettings},
+              {id: 'fields', label: `${t.organizer.tabFields} (${fields.length})`},
+              {id: 'stages', label: `${t.organizer.tabStages} (${stages.length})`},
+              {id: 'applications', label: `${t.organizer.tabApps} (${applications.length})`},
+              {id: 'staff', label: `${t.organizer.tabStaff} (${staff.length})`},
+              {id: 'season', label: t.organizer.tabSeason},
+              {id: 'broadcast', label: t.organizer.tabBroadcast},
+            ].map((tab) => (
               <TabsTrigger
-                key={t.id}
-                active={activeSubTab === t.id}
-                onClick={() => setActiveSubTab(t.id as typeof activeSubTab)}
+                key={tab.id}
+                active={activeSubTab === tab.id}
+                onClick={() => setActiveSubTab(tab.id as typeof activeSubTab)}
               >
-                {t.label}
+                {tab.label}
               </TabsTrigger>
             ))}
           </TabsList>
@@ -680,11 +679,11 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               <form onSubmit={handleUpdateSettings} className="space-y-4">
                 <h2 className="text-base font-bold text-foreground flex items-center gap-2">
                   <Sliders className="h-4 w-4 text-brand" />
-                  Настройки мероприятия
+                  {t.organizer.settingsTitle}
                 </h2>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
-                    <label className={labelCls}>Название</label>
+                    <label className={labelCls}>{t.organizer.nameLabel}</label>
                     <Input
                       type="text"
                       value={eventDetail.title}
@@ -694,19 +693,70 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className={labelCls}>Лимит команды (чел.)</label>
+                    <label className={labelCls}>
+                      {t.organizer.teamLimitShort}{' '}
+                      <span className="font-normal text-muted-foreground">
+                        ({t.organizer.teamLimitHint})
+                      </span>
+                    </label>
                     <Input
                       type="number"
-                      min={1}
+                      min={0}
                       value={eventDetail.team_limit}
                       onChange={(e) =>
-                        setEventDetail({...eventDetail, team_limit: Number(e.target.value)})
+                        setEventDetail({
+                          ...eventDetail,
+                          team_limit:
+                            e.target.value === ''
+                              ? 0
+                              : Math.max(0, Math.floor(Number(e.target.value))),
+                        })
                       }
                       className="font-mono"
                     />
                   </div>
                   <div>
-                    <label className={labelCls}>Срок приёма заявок</label>
+                    <label className={labelCls}>{t.organizer.countryLabel}</label>
+                    <Select
+                      value={eventDetail.country_id}
+                      onChange={(e) => {
+                        const cid = Number(e.target.value);
+                        const firstCity = cities.find((c) => c.country_id === cid);
+                        setEventDetail({
+                          ...eventDetail,
+                          country_id: cid,
+                          city_id: firstCity ? firstCity.id : 0,
+                        });
+                      }}
+                    >
+                      {countries.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {getCountryName(c)} ({c.iso})
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                  <div>
+                    <label className={labelCls}>{t.organizer.cityLabel}</label>
+                    <CityAutocomplete
+                      mode="picker"
+                      countryId={eventDetail.country_id}
+                      selectedCityId={eventDetail.city_id}
+                      cities={cities}
+                      onSelectCity={(city) => {
+                        mergeCityIntoState(city);
+                        setEventDetail({
+                          ...eventDetail,
+                          country_id: city.country_id,
+                          city_id: city.id,
+                          city_name: city.name_ru,
+                          city_name_en: city.name_en,
+                        });
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelCls}>{t.organizer.appDeadlineShort}</label>
                     <Input
                       type="date"
                       value={eventDetail.application_deadline}
@@ -734,7 +784,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       }
                       className="accent-primary"
                     />
-                    Автопринятие заявок
+                    {t.organizer.autoAcceptCheck}
                   </label>
                   <label className="inline-flex items-center gap-2 cursor-pointer">
                     <input
@@ -748,7 +798,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       }
                       className="accent-primary"
                     />
-                    Разрешить участие персонала (`allow_staff_participation`)
+                    {t.organizer.allowStaffCheck}
                   </label>
                   <label className="inline-flex items-center gap-2 cursor-pointer">
                     <input
@@ -762,143 +812,31 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       }
                       className="accent-primary"
                     />
-                    Только по приглашениям
+                    {t.organizer.inviteOnlyCheck}
                   </label>
                 </div>
 
-                <Button type="submit">Сохранить параметры</Button>
+                <Button type="submit">{t.organizer.saveSettingsBtn}</Button>
               </form>
             </Card>
           )}
 
           {eventDetail && activeSubTab === 'fields' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <Card className="lg:col-span-7 p-6">
-                <h2 className="text-base font-bold text-foreground">
-                  Текущие поля формы заявки
-                </h2>
-                <div className="mt-4 divide-y divide-border">
-                  {fields.map((f) => (
-                    <div
-                      key={f.id}
-                      className="flex flex-wrap items-start justify-between gap-3 py-3 text-sm"
-                    >
-                      <div className="min-w-0 flex-1 break-words">
-                        <div className="font-semibold text-foreground">
-                          {f.label}{' '}
-                          {f.required ? <span className="text-brand">*</span> : null}
-                        </div>
-                        <div className="text-xs text-muted-foreground">
-                          {FIELD_TYPE_LABELS[f.type] || f.type} · ключ:{' '}
-                          <span className="font-mono">{f.field_key}</span>
-                          {f.depends_on_key
-                            ? ` · условие: ${f.depends_on_key}=${f.depends_on_value}`
-                            : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteField(f.id)}
-                        className="shrink-0 text-xs text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Удалить
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </Card>
-
-              <Card className="lg:col-span-5 p-6">
-                <form onSubmit={handleAddField} className="space-y-3.5">
-                  <h3 className="text-sm font-bold text-foreground">
-                    Добавить поле в заявку
-                  </h3>
-                  <div>
-                    <label className={labelCls}>Название поля *</label>
-                    <Input
-                      type="text"
-                      required
-                      value={fLabel}
-                      onChange={(e) => setFLabel(e.target.value)}
-                      placeholder="Например: Мощность двигателя (л.с.)"
-                    />
-                  </div>
-                  <div>
-                    <label className={labelCls}>Тип поля</label>
-                    <Select value={fType} onChange={(e) => setFType(e.target.value)}>
-                      {Object.entries(FIELD_TYPE_LABELS).map(([k, v]) => (
-                        <option key={k} value={k}>
-                          {v}
-                        </option>
-                      ))}
-                    </Select>
-                  </div>
-                  {(fType === 'select' || fType === 'multiselect' || fType === 'radio') && (
-                    <div>
-                      <label className={labelCls}>Варианты (через запятую)</label>
-                      <Input
-                        type="text"
-                        value={fOptions}
-                        onChange={(e) => setFOptions(e.target.value)}
-                        placeholder="Сток, Стрит, Профи"
-                      />
-                    </div>
-                  )}
-                  {fType === 'number' && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <Input
-                        type="number"
-                        value={fMin}
-                        onChange={(e) => setFMin(e.target.value)}
-                        placeholder="Мин"
-                      />
-                      <Input
-                        type="number"
-                        value={fMax}
-                        onChange={(e) => setFMax(e.target.value)}
-                        placeholder="Макс"
-                      />
-                    </div>
-                  )}
-                  <div className="grid grid-cols-2 gap-2">
-                    <Input
-                      type="text"
-                      value={fDependsKey}
-                      onChange={(e) => setFDependsKey(e.target.value)}
-                      placeholder="Зависит от ключа"
-                      className="text-xs"
-                    />
-                    <Input
-                      type="text"
-                      value={fDependsVal}
-                      onChange={(e) => setFDependsVal(e.target.value)}
-                      placeholder="Если равно"
-                      className="text-xs"
-                    />
-                  </div>
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground/85 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={fRequired}
-                      onChange={(e) => setFRequired(e.target.checked)}
-                      className="accent-primary"
-                    />
-                    Обязательное поле
-                  </label>
-                  <Button type="submit" className="w-full">
-                    Добавить поле
-                  </Button>
-                </form>
-              </Card>
-            </div>
+            <FormBuilderWorkspace
+              eventDetail={eventDetail}
+              fields={fields}
+              onReloadEvent={() => loadSelectedEvent(eventDetail.id)}
+              onFieldsLocalUpdate={setFields}
+              onFeedback={(msg) => setFeedback(msg || null)}
+              onError={(msg) => setError(msg || null)}
+            />
           )}
 
           {eventDetail && activeSubTab === 'stages' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <Card className="lg:col-span-7 p-6">
                 <h2 className="text-base font-bold text-foreground">
-                  Последовательность этапов
+                  {t.organizer.stagesTitle}
                 </h2>
                 <div className="mt-4 divide-y divide-border">
                   {stages.map((st) => (
@@ -909,11 +847,14 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                         </span>
                         <span className="font-semibold text-foreground">{st.title}</span>
                         <div className="text-xs text-muted-foreground">
-                          {METRIC_LABELS[st.metric_type]} · Судей: {st.judges_count}
+                          {getMetricLabel(st.metric_type)} · {t.organizer.judgesCount}{' '}
+                          {st.judges_count}
                         </div>
                       </div>
                       <span className="shrink-0 text-xs font-semibold text-muted-foreground">
-                        {st.status === 'published' ? 'Опубликован' : 'Активен'}
+                        {st.status === 'published'
+                          ? t.organizer.statusPublished
+                          : t.organizer.statusActive}
                       </span>
                     </div>
                   ))}
@@ -922,32 +863,34 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
 
               <Card className="lg:col-span-5 p-6">
                 <form onSubmit={handleAddStage} className="space-y-3.5">
-                  <h3 className="text-sm font-bold text-foreground">Добавить этап</h3>
+                  <h3 className="text-sm font-bold text-foreground">
+                    {t.organizer.addStageTitle}
+                  </h3>
                   <div>
-                    <label className={labelCls}>Название этапа *</label>
+                    <label className={labelCls}>{t.organizer.stageTitleLabel}</label>
                     <Input
                       type="text"
                       required
                       value={stTitle}
                       onChange={(e) => setStTitle(e.target.value)}
-                      placeholder="Например: Финальный заезд"
+                      placeholder={t.organizer.stageTitlePlaceholder}
                     />
                   </div>
                   <div>
-                    <label className={labelCls}>Тип метрики</label>
+                    <label className={labelCls}>{t.organizer.metricTypeLabel}</label>
                     <Select
                       value={stMetric}
                       onChange={(e) => setStMetric(e.target.value)}
                     >
-                      {Object.entries(METRIC_LABELS).map(([k, v]) => (
+                      {METRIC_TYPES.map((k) => (
                         <option key={k} value={k}>
-                          {v}
+                          {getMetricLabel(k)}
                         </option>
                       ))}
                     </Select>
                   </div>
                   <div>
-                    <label className={labelCls}>Количество судей</label>
+                    <label className={labelCls}>{t.organizer.judgesCountLabel}</label>
                     <Input
                       type="number"
                       min={1}
@@ -958,7 +901,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     />
                   </div>
                   <Button type="submit" className="w-full">
-                    Добавить этап
+                    {t.organizer.addStageBtn}
                   </Button>
                 </form>
               </Card>
@@ -968,7 +911,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           {eventDetail && activeSubTab === 'applications' && (
             <Card className="p-6">
               <h2 className="text-base font-bold text-foreground">
-                Поступившие заявки ({applications.length})
+                {t.organizer.appsTitle} ({applications.length})
               </h2>
               <div className="mt-4 divide-y divide-border">
                 {applications.map((app) => (
@@ -984,12 +927,12 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                         </span>
                       </div>
                       <div className="mt-0.5 text-xs text-muted-foreground">
-                        Статус:{' '}
+                        {t.organizer.statusPrefix}{' '}
                         <strong className="text-foreground">
-                          {APP_STATUS_LABELS[app.status]}
+                          {getAppStatusLabel(app.status)}
                         </strong>
-                        {app.team_name ? ` · Команда «${app.team_name}»` : ''}
-                        {app.is_captain ? ' (Капитан)' : ''}
+                        {app.team_name ? ` · ${t.organizer.teamPrefix} «${app.team_name}»` : ''}
+                        {app.is_captain ? ` ${t.organizer.captainTag}` : ''}
                       </div>
                       {app.values && app.values.length > 0 && (
                         <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
@@ -1011,7 +954,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                           onClick={() => handleReviewApp(app.id, 'accepted')}
                         >
                           <Check className="h-3.5 w-3.5" />
-                          Принять
+                          {t.organizer.acceptBtn}
                         </Button>
                       )}
                       {app.status !== 'rejected' && (
@@ -1022,7 +965,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                           onClick={() => handleReviewApp(app.id, 'rejected')}
                         >
                           <X className="h-3.5 w-3.5" />
-                          Отклонить
+                          {t.organizer.rejectBtn}
                         </Button>
                       )}
                     </div>
@@ -1037,7 +980,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               <Card className="lg:col-span-7 p-6">
                 <h2 className="text-base font-bold text-foreground flex items-center gap-2">
                   <Shield className="h-4 w-4 text-brand" />
-                  Роли в рамках мероприятия
+                  {t.organizer.staffTitle}
                 </h2>
                 <div className="mt-4 divide-y divide-border">
                   {staff.map((st) => (
@@ -1050,7 +993,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                           {st.full_name} ({st.email})
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {ROLE_LABELS[st.role_code] || st.name_ru}
+                          {getRoleLabel(st.role_code, st.name_ru)}
                         </div>
                       </div>
                       {st.user_id !== user.id && (
@@ -1059,7 +1002,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                           onClick={() => handleRemoveStaff(st.id)}
                           className="shrink-0 text-xs font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
                         >
-                          Отозвать
+                          {t.organizer.revokeBtn}
                         </button>
                       )}
                     </div>
@@ -1071,10 +1014,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 <form onSubmit={handleAddStaff} className="space-y-3.5">
                   <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
                     <UserPlus className="h-4 w-4 text-brand" />
-                    Выдать доступ по email
+                    {t.organizer.grantTitle}
                   </h3>
                   <div>
-                    <label className={labelCls}>Email пользователя</label>
+                    <label className={labelCls}>{t.organizer.userEmailLabel}</label>
                     <Input
                       type="email"
                       required
@@ -1084,18 +1027,18 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className={labelCls}>Роль на мероприятие</label>
+                    <label className={labelCls}>{t.organizer.eventRoleLabel}</label>
                     <Select
                       value={staffRole}
                       onChange={(e) => setStaffRole(e.target.value as typeof staffRole)}
                     >
-                      <option value="judge">Судья / секретарь</option>
-                      <option value="event_admin">Администратор мероприятия</option>
-                      <option value="observer">Наблюдатель (только просмотр)</option>
+                      <option value="judge">{t.organizer.roleJudgeOpt}</option>
+                      <option value="event_admin">{t.organizer.roleAdminOpt}</option>
+                      <option value="observer">{t.organizer.roleObserverOpt}</option>
                     </Select>
                   </div>
                   <Button type="submit" className="w-full">
-                    Выдать доступ
+                    {t.organizer.grantBtn}
                   </Button>
                 </form>
               </Card>
@@ -1107,10 +1050,10 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               <Card className="lg:col-span-6 p-6 space-y-4">
                 <h2 className="text-base font-bold text-foreground flex items-center gap-2">
                   <Trophy className="h-4 w-4 text-brand" />
-                  Настраиваемые правила подсчёта сезона
+                  {t.organizer.seasonTitle}
                 </h2>
                 <div>
-                  <label className={labelCls}>Название версии правила</label>
+                  <label className={labelCls}>{t.organizer.ruleNameLabel}</label>
                   <Input
                     type="text"
                     value={ruleName}
@@ -1118,21 +1061,21 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Режим подсчёта</label>
+                  <label className={labelCls}>{t.organizer.ruleModeLabel}</label>
                   <Select
                     value={ruleMode}
                     onChange={(e) => setRuleMode(e.target.value as typeof ruleMode)}
                   >
-                    <option value="sum">Сумма всех этапов</option>
-                    <option value="average">Средний балл по пройденным этапам</option>
-                    <option value="best_n">Лучшие N этапов</option>
-                    <option value="drop_worst">Вычет худшего этапа</option>
-                    <option value="formula">Пользовательская формула (Sandbox DSL)</option>
+                    <option value="sum">{t.organizer.modeSum}</option>
+                    <option value="average">{t.organizer.modeAvg}</option>
+                    <option value="best_n">{t.organizer.modeBestN}</option>
+                    <option value="drop_worst">{t.organizer.modeDropWorst}</option>
+                    <option value="formula">{t.organizer.modeFormula}</option>
                   </Select>
                 </div>
                 {ruleMode === 'best_n' && (
                   <div>
-                    <label className={labelCls}>Количество лучших этапов (N)</label>
+                    <label className={labelCls}>{t.organizer.bestNLabel}</label>
                     <Input
                       type="number"
                       min={1}
@@ -1143,7 +1086,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   </div>
                 )}
                 <div>
-                  <label className={labelCls}>Бонус за прохождение всех этапов</label>
+                  <label className={labelCls}>{t.organizer.bonusAllLabel}</label>
                   <Input
                     type="number"
                     value={ruleBonusAll}
@@ -1153,9 +1096,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 </div>
                 {ruleMode === 'formula' && (
                   <div>
-                    <label className={labelCls}>
-                      Формула (переменные: s1, s2, sum, avg, best_n, drop_worst, count, bonus)
-                    </label>
+                    <label className={labelCls}>{t.organizer.formulaLabel}</label>
                     <Input
                       type="text"
                       value={ruleFormula}
@@ -1171,41 +1112,41 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     variant="outline"
                     onClick={() => handleSeasonRule(true)}
                   >
-                    Предпросмотр расчёта
+                    {t.organizer.previewCalcBtn}
                   </Button>
                   <Button
                     type="button"
                     variant="secondary"
                     onClick={() => handleSeasonRule(false)}
                   >
-                    Сохранить версию
+                    {t.organizer.saveVersionBtn}
                   </Button>
                   <Button
                     type="button"
                     variant="success"
                     onClick={handlePublishSeason}
                   >
-                    Опубликовать итог сезона
+                    {t.organizer.publishSeasonBtn}
                   </Button>
                 </div>
               </Card>
 
               <Card className="lg:col-span-6 p-6">
                 <h3 className="text-sm font-bold text-foreground">
-                  Предпросмотр итоговой таблицы
+                  {t.organizer.previewTitle}
                 </h3>
                 {!rulePreview ? (
                   <p className="mt-3 text-xs text-muted-foreground">
-                    Нажмите «Предпросмотр расчёта», чтобы проверить формулу на текущих результатах этапов до публикации.
+                    {t.organizer.previewEmpty}
                   </p>
                 ) : (
                   <div className="mt-4">
                     <Table>
                       <TableHeader>
                         <TableRow>
-                          <TableHead className="px-0 pr-3">Место</TableHead>
-                          <TableHead className="px-0 pr-3">Участник</TableHead>
-                          <TableHead className="px-0 text-right">Баллы</TableHead>
+                          <TableHead className="px-0 pr-3">{t.organizer.colPlace}</TableHead>
+                          <TableHead className="px-0 pr-3">{t.organizer.colParticipant}</TableHead>
+                          <TableHead className="px-0 text-right">{t.organizer.colPoints}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -1216,7 +1157,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                             </TableCell>
                             <TableCell className="px-0 py-2.5 pr-3 text-foreground">
                               {r.participant_name}
-                              {r.is_tie ? ' (Ничья)' : ''}
+                              {r.is_tie ? ` ${t.organizer.tieTag}` : ''}
                             </TableCell>
                             <TableCell className="px-0 py-2.5 text-right font-mono font-bold text-brand tabular-nums">
                               {r.score}
@@ -1236,20 +1177,20 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               <form onSubmit={handleBroadcast} className="space-y-4">
                 <h2 className="text-base font-bold text-foreground flex items-center gap-2">
                   <Mail className="h-4 w-4 text-brand" />
-                  Рассылка участникам мероприятия
+                  {t.organizer.broadcastTitle}
                 </h2>
                 <div>
-                  <label className={labelCls}>Тема письма</label>
+                  <label className={labelCls}>{t.organizer.mailSubjectLabel}</label>
                   <Input
                     type="text"
                     required
                     value={mailSubject}
                     onChange={(e) => setMailSubject(e.target.value)}
-                    placeholder="Изменение расписания заездов"
+                    placeholder={t.organizer.mailSubjectPlaceholder}
                   />
                 </div>
                 <div>
-                  <label className={labelCls}>Текст сообщения</label>
+                  <label className={labelCls}>{t.organizer.mailBodyLabel}</label>
                   <Textarea
                     rows={4}
                     required
@@ -1259,7 +1200,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 </div>
                 <Button type="submit">
                   <Send className="h-3.5 w-3.5" />
-                  Отправить участникам
+                  {t.organizer.sendBroadcastBtn}
                 </Button>
               </form>
             </Card>

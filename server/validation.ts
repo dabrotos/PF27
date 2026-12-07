@@ -39,6 +39,40 @@ export interface FieldValidationError {
   message: string;
 }
 
+function matchesConditionValue(parentVal: string, expected: string, parentType?: string): boolean {
+  const allowed = expected
+    .split('||')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (allowed.length === 0) return parentVal === expected;
+  if (parentType === 'multiselect') {
+    const selected = parentVal.split(',').map((s) => s.trim()).filter(Boolean);
+    return allowed.some((a) => selected.includes(a));
+  }
+  return allowed.includes(parentVal);
+}
+
+function isFormFieldVisible(
+  field: FormFieldRow,
+  fieldByKey: Map<string, FormFieldRow>,
+  valueByKey: Record<string, string>,
+  visited = new Set<string>(),
+): boolean {
+  if (!field.depends_on_key) return true;
+  if (visited.has(field.field_key)) return false;
+  visited.add(field.field_key);
+
+  const parent = fieldByKey.get(field.depends_on_key);
+  if (parent && !isFormFieldVisible(parent, fieldByKey, valueByKey, visited)) {
+    return false;
+  }
+  const parentVal = valueByKey[field.depends_on_key] ?? '';
+  if (field.depends_on_value !== null && field.depends_on_value !== '') {
+    return matchesConditionValue(parentVal, field.depends_on_value, parent?.type);
+  }
+  return parentVal !== '';
+}
+
 export async function validateApplicationValues(
   eventId: number,
   valuesByFieldId: Record<string, string>,
@@ -50,8 +84,10 @@ export async function validateApplicationValues(
   );
 
   const valueByKey: Record<string, string> = {};
+  const fieldByKey = new Map<string, FormFieldRow>();
   for (const field of fields) {
     valueByKey[field.field_key] = (valuesByFieldId[String(field.id)] ?? '').trim();
+    fieldByKey.set(field.field_key, field);
   }
 
   let cachedPhoneCodes: Array<{code: string; min_digits: number; max_digits: number}> | null = null;
@@ -60,14 +96,8 @@ export async function validateApplicationValues(
   const errors: FieldValidationError[] = [];
 
   for (const field of fields) {
-    if (field.depends_on_key) {
-      const parentVal = valueByKey[field.depends_on_key] ?? '';
-      if (
-        field.depends_on_value !== null &&
-        parentVal !== field.depends_on_value
-      ) {
-        continue;
-      }
+    if (!isFormFieldVisible(field, fieldByKey, valueByKey)) {
+      continue;
     }
 
     const raw = (valuesByFieldId[String(field.id)] ?? '').trim();

@@ -18,9 +18,11 @@ import {
 } from 'lucide-react';
 import {motion} from 'motion/react';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {FORMAT_LABELS, formatDateRu} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
 import type {DictionaryCity, DictionaryCountry, EventItem} from '../types';
+import {CityAutocomplete} from './CityAutocomplete';
+import {YandexCityMap} from './YandexCityMap';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
@@ -42,19 +44,19 @@ interface WeatherData {
   weatherCode: number;
 }
 
-function describeWeatherCode(
+function getWeatherKind(
   code: number,
-): {label: string; kind: 'sun' | 'cloud' | 'rain' | 'snow' | 'fog'} {
-  if (code === 0 || code === 1) return {label: 'Ясно', kind: 'sun'};
-  if (code === 2 || code === 3) return {label: 'Облачно', kind: 'cloud'};
-  if (code === 45 || code === 48) return {label: 'Туман', kind: 'fog'};
+): 'sun' | 'cloud' | 'rain' | 'snow' | 'fog' | 'variable' {
+  if (code === 0 || code === 1) return 'sun';
+  if (code === 2 || code === 3) return 'cloud';
+  if (code === 45 || code === 48) return 'fog';
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95) {
-    return {label: 'Осадки', kind: 'rain'};
+    return 'rain';
   }
   if ((code >= 71 && code <= 77) || code === 85 || code === 86) {
-    return {label: 'Снег', kind: 'snow'};
+    return 'snow';
   }
-  return {label: 'Переменно', kind: 'cloud'};
+  return 'variable';
 }
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
@@ -65,6 +67,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onSearchChange,
   isDark = true,
 }) => {
+  const {t, formatDate, getFormatLabel, getCountryName, getCityName} = useLanguage();
   const [events, setEvents] = useState<EventItem[]>([]);
   const [allEvents, setAllEvents] = useState<EventItem[]>([]);
   const [countries, setCountries] = useState<DictionaryCountry[]>([]);
@@ -106,14 +109,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
     apiRequest<{items: EventItem[]}>(`/events?${params.toString()}`)
       .then((res) => setEvents(res.items))
-      .catch((err) => setError(err.message || 'Не удалось загрузить каталог'))
+      .catch((err) => setError(err.message || t.catalog.loadError))
       .finally(() => setLoading(false));
-  }, [countryId, cityId, format, searchQuery]);
-
-  const filteredCities = useMemo(() => {
-    if (!countryId) return cities;
-    return cities.filter((c) => String(c.country_id) === countryId);
-  }, [cities, countryId]);
+  }, [countryId, cityId, format, searchQuery, t.catalog.loadError]);
 
   const liveMetrics = useMemo(() => {
     const uniqueCities = new Set(events.map((e) => e.city_name)).size;
@@ -169,27 +167,34 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   }, [activeWeatherEvent]);
 
   const formatButtons = [
-    {id: 'all', label: 'Все форматы'},
-    {id: 'car_audio', label: 'Автозвук'},
-    {id: 'sport', label: 'Автоспорт'},
-    {id: 'city_quest', label: 'Квесты'},
-    {id: 'tuning_expo', label: 'Выставки'},
-    {id: 'quiz', label: 'Квизы'},
+    {id: 'all', label: t.catalog.allFormats},
+    {id: 'car_audio', label: t.catalog.formatAudio},
+    {id: 'sport', label: t.catalog.formatSport},
+    {id: 'city_quest', label: t.catalog.formatQuest},
+    {id: 'tuning_expo', label: t.catalog.formatExpo},
+    {id: 'quiz', label: t.catalog.formatQuiz},
   ];
 
-  const projectCoord = (lat: number, lng: number) => {
-    const x = Math.max(8, Math.min(90, ((lng - 24) / (82 - 24)) * 82 + 8));
-    const y = Math.max(12, Math.min(86, ((62 - lat) / (62 - 38)) * 74 + 12));
-    return {x, y};
-  };
-
-  const weatherMeta = weather ? describeWeatherCode(weather.weatherCode) : null;
+  const weatherKind = weather ? getWeatherKind(weather.weatherCode) : null;
+  const weatherLabel =
+    weatherKind === 'sun'
+      ? t.catalog.weatherClear
+      : weatherKind === 'cloud'
+        ? t.catalog.weatherCloudy
+        : weatherKind === 'fog'
+          ? t.catalog.weatherFog
+          : weatherKind === 'rain'
+            ? t.catalog.weatherPrecip
+            : weatherKind === 'snow'
+              ? t.catalog.weatherSnow
+              : weatherKind === 'variable'
+                ? t.catalog.weatherVariable
+                : t.catalog.weatherLoading;
 
   return (
     <div className="space-y-8">
       {/* Asymmetric Bento Grid Hero */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        {/* Left 8 cols: PlaceFest Header + Most Popular Upcoming Event Banner */}
         <Card
           variant="matte"
           interactive
@@ -202,19 +207,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
             <div className="flex flex-wrap items-center gap-4 sm:gap-5 text-xs">
               <div>
-                <div className="text-muted-foreground">Событий</div>
+                <div className="text-muted-foreground">{t.catalog.eventsStat}</div>
                 <div className="font-mono text-lg font-bold text-foreground tabular-nums">
                   {loading ? '—' : liveMetrics.eventsCount}
                 </div>
               </div>
               <div className="border-l border-slate-900/12 dark:border-white/20 pl-4 sm:pl-5">
-                <div className="text-muted-foreground">Городов</div>
+                <div className="text-muted-foreground">{t.catalog.citiesStat}</div>
                 <div className="font-mono text-lg font-bold text-foreground tabular-nums">
                   {loading ? '—' : liveMetrics.citiesCount}
                 </div>
               </div>
               <div className="border-l border-slate-900/12 dark:border-white/20 pl-4 sm:pl-5">
-                <div className="text-muted-foreground">Заявок</div>
+                <div className="text-muted-foreground">{t.catalog.appsStat}</div>
                 <div className="font-mono text-lg font-bold text-brand tabular-nums">
                   {loading ? '—' : liveMetrics.appsCount}
                 </div>
@@ -242,10 +247,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               <div className="relative z-10 p-5 sm:p-6 flex flex-col gap-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200">
                   <span className="font-medium">
-                    Популярное грядущее · {FORMAT_LABELS[spotlight.format]} · {spotlight.city_name}
+                    {t.catalog.popularUpcoming} · {getFormatLabel(spotlight.format)} ·{' '}
+                    {getCityName(spotlight)}
                   </span>
                   <span className="font-mono font-semibold text-[#FF6E1A] tabular-nums">
-                    Заявок: {spotlight.applications_count ?? 0} · {formatDateRu(spotlight.start_date)}
+                    {t.catalog.appsCount}: {spotlight.applications_count ?? 0} ·{' '}
+                    {formatDate(spotlight.start_date)}
                   </span>
                 </div>
 
@@ -259,7 +266,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     variant="default"
                     onClick={() => onSelectEvent(spotlight.id)}
                   >
-                    Подать заявку
+                    {t.catalog.applyBtn}
                     <ArrowUpRight className="h-3.5 w-3.5" />
                   </Button>
                   <Button
@@ -269,29 +276,28 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     className="border-white/35 bg-white/15 text-white hover:bg-white/25 hover:border-white/60"
                   >
                     <Trophy className="h-3.5 w-3.5 text-[#FF5F00]" />
-                    Таблица итогов
+                    {t.catalog.standingsBtn}
                   </Button>
                 </div>
               </div>
             </div>
           ) : (
             <div className="rounded-[20px] border border-white/40 dark:border-white/20 bg-white/30 dark:bg-white/8 p-8 text-sm text-muted-foreground">
-              Загрузка главного события...
+              {t.catalog.loadingSpotlight}
             </div>
           )}
         </Card>
 
-        {/* Right 4 cols: Bento Widgets Column (Live Event Weather + Quick Links) */}
         <div className="lg:col-span-4 flex flex-col gap-5">
           {/* Weather Widget for Selected / Hovered Event */}
           <Card interactive className="p-6 flex flex-col justify-between gap-4">
             <div className="flex items-start justify-between gap-4">
               <div className="min-w-0">
                 <div className="text-xs font-medium text-muted-foreground">
-                  Погода на площадке
+                  {t.catalog.weatherAtVenue}
                 </div>
                 <div className="mt-1 font-display text-lg font-bold text-foreground truncate">
-                  {activeWeatherEvent?.city_name || 'Казань'}
+                  {activeWeatherEvent ? getCityName(activeWeatherEvent) : '—'}
                 </div>
                 {activeWeatherEvent && (
                   <div className="mt-0.5 text-xs text-muted-foreground truncate">
@@ -301,13 +307,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               </div>
 
               <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-white/60 dark:border-white/25 bg-white/55 dark:bg-white/12">
-                {weatherMeta?.kind === 'sun' ? (
+                {weatherKind === 'sun' ? (
                   <Sun className="h-6 w-6 text-[#FF5F00]" />
-                ) : weatherMeta?.kind === 'rain' ? (
+                ) : weatherKind === 'rain' ? (
                   <CloudRain className="h-6 w-6 text-brand" />
-                ) : weatherMeta?.kind === 'snow' ? (
+                ) : weatherKind === 'snow' ? (
                   <CloudSnow className="h-6 w-6 text-foreground" />
-                ) : weatherMeta?.kind === 'fog' ? (
+                ) : weatherKind === 'fog' ? (
                   <CloudFog className="h-6 w-6 text-muted-foreground" />
                 ) : (
                   <Cloud className="h-6 w-6 text-brand" />
@@ -321,14 +327,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   {weather ? `${weather.temp > 0 ? '+' : ''}${weather.temp}°` : '—'}
                 </span>
                 <span className="text-xs font-medium text-muted-foreground">
-                  {weatherMeta ? weatherMeta.label : 'Загрузка...'}
+                  {weatherLabel}
                 </span>
               </div>
 
               {weather && (
                 <div className="inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground tabular-nums">
                   <Wind className="h-3.5 w-3.5 text-brand" />
-                  {weather.windSpeed} м/с
+                  {weather.windSpeed} {t.catalog.windUnit}
                 </div>
               )}
             </div>
@@ -337,7 +343,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           {/* Quick Links Widget */}
           <Card interactive className="p-6 flex-1 flex flex-col justify-between gap-4">
             <div className="text-xs font-semibold text-foreground">
-              Быстрые ссылки
+              {t.catalog.quickLinks}
             </div>
             <div className="grid grid-cols-1 gap-2.5">
               <button
@@ -347,7 +353,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               >
                 <span className="inline-flex min-w-0 items-center gap-2.5">
                   <Trophy className="h-4 w-4 shrink-0 text-brand" />
-                  <span className="truncate">Сводные таблицы и итоги</span>
+                  <span className="truncate">{t.catalog.allStandingsLink}</span>
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               </button>
@@ -359,7 +365,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 <span className="inline-flex min-w-0 items-center gap-2.5">
                   <Compass className="h-4 w-4 shrink-0 text-brand" />
                   <span className="truncate">
-                    {displayMode === 'map' ? 'Показать ленту событий' : 'Открыть карту городов'}
+                    {displayMode === 'map'
+                      ? t.catalog.showFeedLink
+                      : t.catalog.showMapLink}
                   </span>
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -371,7 +379,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               >
                 <span className="inline-flex min-w-0 items-center gap-2.5">
                   <User className="h-4 w-4 shrink-0 text-brand" />
-                  <span className="truncate">Личный кабинет и заявки</span>
+                  <span className="truncate">{t.catalog.cabinetLink}</span>
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               </button>
@@ -390,13 +398,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => onSearchChange(e.target.value)}
-                placeholder="Поиск по названию, городу или формату..."
+                placeholder={t.catalog.searchPlaceholder}
                 className="min-h-[42px] pl-10"
               />
             </div>
             <div className="md:col-span-3">
               <Select
-                aria-label="Фильтр по стране"
+                aria-label={t.catalog.countryFilterAria}
                 value={countryId}
                 onChange={(e) => {
                   setCountryId(e.target.value);
@@ -404,28 +412,28 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 }}
                 className="min-h-[42px]"
               >
-                <option value="">Все страны</option>
+                <option value="">{t.catalog.allCountries}</option>
                 {countries.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name_ru}
+                    {getCountryName(c)}
                   </option>
                 ))}
               </Select>
             </div>
             <div className="md:col-span-4">
-              <Select
-                aria-label="Фильтр по городу"
-                value={cityId}
-                onChange={(e) => setCityId(e.target.value)}
-                className="min-h-[42px]"
-              >
-                <option value="">Все города</option>
-                {filteredCities.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name_ru}
-                  </option>
-                ))}
-              </Select>
+              <CityAutocomplete
+                mode="filter"
+                countryId={countryId}
+                selectedCityId={cityId}
+                cities={cities}
+                placeholder={t.catalog.citySearchPlaceholder}
+                onFilterChange={({cityId: nextCityId, queryFallback}) => {
+                  setCityId(nextCityId);
+                  if (queryFallback !== undefined) {
+                    onSearchChange(queryFallback);
+                  }
+                }}
+              />
             </div>
           </div>
 
@@ -436,7 +444,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               className="rounded-full"
             >
               <List className="h-4 w-4" />
-              Лента
+              {t.catalog.feedTab}
             </TabsTrigger>
             <TabsTrigger
               active={displayMode === 'map'}
@@ -444,7 +452,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               className="rounded-full"
             >
               <MapIcon className="h-4 w-4" />
-              Карта городов
+              {t.catalog.mapTab}
             </TabsTrigger>
           </TabsList>
         </div>
@@ -474,7 +482,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               }}
               className="text-xs font-semibold text-brand hover:underline cursor-pointer whitespace-nowrap"
             >
-              Сбросить фильтры
+              {t.catalog.resetFilters}
             </button>
           )}
         </div>
@@ -498,11 +506,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       ) : events.length === 0 ? (
         <Card className="p-12 text-center">
           <p className="text-base font-semibold text-foreground">
-            По заданным фильтрам мероприятий не найдено
+            {t.catalog.emptyTitle}
           </p>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Попробуйте сбросить фильтр города или выбрать другой формат.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">{t.catalog.emptyDesc}</p>
           <Button
             type="button"
             variant="outline"
@@ -514,7 +520,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               onSearchChange('');
             }}
           >
-            Сбросить фильтры
+            {t.catalog.resetFilters}
           </Button>
         </Card>
       ) : displayMode === 'map' ? (
@@ -523,93 +529,29 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h2 className="text-sm font-bold text-foreground">
-                  География проведения мероприятий
+                  {t.catalog.mapTitle}
                 </h2>
                 <p className="text-xs text-muted-foreground">
-                  Нажмите на координатную метку города, чтобы открыть карточку
+                  {t.catalog.mapSubtitle}
                 </p>
               </div>
               <span className="text-xs font-mono text-brand tabular-nums">
-                Точек: {events.length}
+                {t.catalog.mapPoints}: {events.length}
               </span>
             </div>
-            <div className="relative aspect-[16/9] w-full overflow-hidden rounded-[20px] border border-white/50 dark:border-white/20 bg-slate-900/5 dark:bg-white/5">
-              <svg viewBox="0 0 100 60" className="h-full w-full">
-                {[15, 30, 45].map((y) => (
-                  <line
-                    key={`h-${y}`}
-                    x1="0"
-                    y1={y}
-                    x2="100"
-                    y2={y}
-                    stroke={isDark ? 'rgba(255,255,255,0.14)' : 'rgba(20,21,23,0.14)'}
-                    strokeDasharray="1.2 1.2"
-                    strokeWidth="0.22"
-                  />
-                ))}
-                {[20, 40, 60, 80].map((x) => (
-                  <line
-                    key={`v-${x}`}
-                    x1={x}
-                    y1="0"
-                    x2={x}
-                    y2="60"
-                    stroke={isDark ? 'rgba(255,255,255,0.14)' : 'rgba(20,21,23,0.14)'}
-                    strokeDasharray="1.2 1.2"
-                    strokeWidth="0.22"
-                  />
-                ))}
-
-                {events.map((ev, idx) => {
-                  const pt = projectCoord(ev.lat, ev.lng);
-                  const yScaled = (pt.y / 100) * 60;
-                  const active = hoveredMapEventId === ev.id;
-                  return (
-                    <g
-                      key={ev.id}
-                      className="cursor-pointer"
-                      onMouseEnter={() => {
-                        setHoveredMapEventId(ev.id);
-                        setSelectedWeatherEvent(ev);
-                      }}
-                      onMouseLeave={() => setHoveredMapEventId(null)}
-                      onClick={() => onSelectEvent(ev.id)}
-                    >
-                      <circle
-                        cx={pt.x}
-                        cy={yScaled}
-                        r={active ? 5.2 : 3.8}
-                        fill="#FF5F00"
-                        fillOpacity={active ? 0.2 : 0.08}
-                        stroke="#FF5F00"
-                        strokeOpacity={active ? 0.9 : 0.45}
-                        strokeWidth="0.35"
-                      />
-                      <circle
-                        cx={pt.x}
-                        cy={yScaled}
-                        r={active ? 2.3 : 1.9}
-                        fill="#FF5F00"
-                        stroke={isDark ? '#121316' : '#FFFFFF'}
-                        strokeWidth="0.55"
-                      />
-                      <text
-                        x={pt.x + 3.2}
-                        y={yScaled + 0.9}
-                        fontSize="2.4"
-                        fontWeight="700"
-                        fill={active ? (isDark ? '#FF6E1A' : '#C94900') : isDark ? '#F1F3F5' : '#141517'}
-                      >
-                        {String(idx + 1).padStart(2, '0')} · {ev.city_name}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
+            <YandexCityMap
+              events={events}
+              hoveredEventId={hoveredMapEventId}
+              onHoverEvent={(ev) => {
+                setHoveredMapEventId(ev ? ev.id : null);
+                if (ev) setSelectedWeatherEvent(ev);
+              }}
+              onSelectEvent={onSelectEvent}
+              isDark={isDark}
+            />
           </Card>
 
-          <div className="lg:col-span-4 space-y-3">
+          <div className="lg:col-span-4 space-y-3 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1">
             {events.map((ev, idx) => {
               const active = hoveredMapEventId === ev.id;
               return (
@@ -630,7 +572,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 >
                   <div className="flex items-center justify-between text-xs text-muted-foreground">
                     <span>
-                      {ev.city_name} · {FORMAT_LABELS[ev.format]}
+                      {getCityName(ev)} · {getFormatLabel(ev.format)}
                     </span>
                     <span className="font-mono font-semibold text-brand">
                       {String(idx + 1).padStart(2, '0')}
@@ -638,7 +580,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </div>
                   <div className="mt-1 text-sm font-bold text-foreground">{ev.title}</div>
                   <div className="mt-1.5 text-xs font-mono text-muted-foreground tabular-nums">
-                    {formatDateRu(ev.start_date)} · Заявок до {formatDateRu(ev.application_deadline)}
+                    {formatDate(ev.start_date)} · {t.catalog.deadlineUntil}{' '}
+                    {formatDate(ev.application_deadline)}
                   </div>
                 </button>
               );
@@ -676,18 +619,23 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     </>
                   ) : (
                     <div className="flex h-full w-full items-center justify-center text-xs font-mono text-slate-300">
-                      {FORMAT_LABELS[ev.format]}
+                      {getFormatLabel(ev.format)}
                     </div>
                   )}
                 </div>
 
                 <div className="flex flex-1 flex-col p-5 sm:p-6">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                    <span>{FORMAT_LABELS[ev.format] || ev.format}</span>
+                    <span>{getFormatLabel(ev.format)}</span>
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1 text-foreground">
                       <MapPin className="h-3 w-3 text-brand" />
-                      {ev.city_name}, {ev.country_name}
+                      {getCityName(ev)},{' '}
+                      {getCountryName({
+                        iso: ev.country_iso,
+                        name_ru: ev.country_name,
+                        name_en: ev.country_name_en,
+                      })}
                     </span>
                   </div>
 
@@ -703,11 +651,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/10 dark:border-white/15 pt-3.5 text-xs text-muted-foreground tabular-nums">
                       <span className="inline-flex items-center gap-1.5 font-mono">
                         <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-                        {formatDateRu(ev.start_date)}
+                        {formatDate(ev.start_date)}
                       </span>
                       <span className="inline-flex items-center gap-1.5">
                         <Users className="h-3.5 w-3.5 text-muted-foreground" />
-                        До {ev.team_limit} · Заявок: {ev.applications_count ?? 0}
+                        {ev.team_limit === 0
+                          ? t.catalog.teamUnlimited
+                          : `${t.catalog.teamUpTo} ${ev.team_limit}`}{' '}
+                        · {t.catalog.appsCount}: {ev.applications_count ?? 0}
                       </span>
                     </div>
 
@@ -718,7 +669,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         onClick={() => onSelectEvent(ev.id)}
                         className="flex-1 min-h-[40px]"
                       >
-                        Открыть и подать
+                        {t.catalog.openAndApply}
                       </Button>
                       <Button
                         type="button"
@@ -726,7 +677,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         onClick={() => onOpenStandings(ev.id)}
                         className="min-h-[40px]"
                       >
-                        Таблица
+                        {t.catalog.tableShort}
                       </Button>
                     </div>
                   </div>

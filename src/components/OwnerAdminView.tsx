@@ -1,6 +1,6 @@
 import {Ban, CheckCircle2, Eye, EyeOff, FileClock, ShieldCheck} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
-import {FORMAT_LABELS} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
 import type {AuthUser, EventItem} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
@@ -43,6 +43,7 @@ export const OwnerAdminView: React.FC<{
   isOwner: boolean;
   onOpenOwnerClaim: () => void;
 }> = ({user, isOwner, onOpenOwnerClaim}) => {
+  const {t, lang, getFormatLabel, getCityName} = useLanguage();
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
@@ -62,7 +63,7 @@ export const OwnerAdminView: React.FC<{
         setEvents(e.items);
         setAuditLogs(a.items);
       })
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Ошибка загрузки'));
+      .catch((err) => setError(err instanceof ApiError ? err.message : t.organizer.errSave));
   };
 
   useEffect(() => {
@@ -74,14 +75,10 @@ export const OwnerAdminView: React.FC<{
     return (
       <Card className="mx-auto max-w-lg p-8 text-center">
         <ShieldCheck className="mx-auto h-8 w-8 text-brand" />
-        <h1 className="mt-3 text-xl font-bold text-foreground">
-          Панель владельца портала
-        </h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Доступно только владельцу портала (бан пользователей, модерация каталога и аудит изменений результатов).
-        </p>
+        <h1 className="mt-3 text-xl font-bold text-foreground">{t.admin.guestTitle}</h1>
+        <p className="mt-2 text-sm text-muted-foreground">{t.admin.guestDesc}</p>
         <Button type="button" size="lg" onClick={onOpenOwnerClaim} className="mt-5">
-          Войти / назначить владельца портала
+          {t.admin.claimBtn}
         </Button>
       </Card>
     );
@@ -96,12 +93,12 @@ export const OwnerAdminView: React.FC<{
       );
       setFeedback(
         targetUser.banned
-          ? `Пользователь ${targetUser.email} разблокирован`
-          : `Пользователь ${targetUser.email} заблокирован`,
+          ? `${targetUser.email} — ${t.admin.active}`
+          : `${targetUser.email} — ${t.admin.banned}`,
       );
       loadAdmin();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка');
+      setError(err instanceof ApiError ? err.message : t.organizer.errSave);
     }
   };
 
@@ -112,12 +109,12 @@ export const OwnerAdminView: React.FC<{
       await apiRequest(`/events/${ev.id}/${action}`, {method: 'POST'});
       setFeedback(
         action === 'hide'
-          ? `Мероприятие «${ev.title}» скрыто из каталога`
-          : `Мероприятие «${ev.title}» возвращено в каталог`,
+          ? `${ev.title} (${t.admin.hidden})`
+          : `${ev.title} (${t.admin.published})`,
       );
       loadAdmin();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка модерации');
+      setError(err instanceof ApiError ? err.message : lang === 'en' ? 'Moderation error' : 'Ошибка модерации');
     }
   };
 
@@ -125,11 +122,9 @@ export const OwnerAdminView: React.FC<{
     <div className="space-y-6">
       <div className="border-b border-border pb-6">
         <h1 className="text-2xl font-extrabold tracking-tight text-foreground">
-          Администрирование портала
+          {t.admin.title}
         </h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Управление пользователями, модерация публичного каталога и сквозной аудит изменений результатов.
-        </p>
+        <p className="mt-1 text-sm text-muted-foreground">{t.admin.subtitle}</p>
       </div>
 
       {feedback && (
@@ -145,16 +140,16 @@ export const OwnerAdminView: React.FC<{
 
       <TabsList>
         {[
-          {id: 'users', label: `Пользователи (${users.length})`},
-          {id: 'catalog', label: `Модерация каталога (${events.length})`},
-          {id: 'audit', label: `Аудит результатов (${auditLogs.length})`},
-        ].map((t) => (
+          {id: 'users', label: `${t.admin.tabUsers} (${users.length})`},
+          {id: 'catalog', label: `${t.admin.tabCatalog} (${events.length})`},
+          {id: 'audit', label: `${t.admin.tabAudit} (${auditLogs.length})`},
+        ].map((item) => (
           <TabsTrigger
-            key={t.id}
-            active={tab === t.id}
-            onClick={() => setTab(t.id as typeof tab)}
+            key={item.id}
+            active={tab === item.id}
+            onClick={() => setTab(item.id as typeof tab)}
           >
-            {t.label}
+            {item.label}
           </TabsTrigger>
         ))}
       </TabsList>
@@ -165,10 +160,10 @@ export const OwnerAdminView: React.FC<{
             <TableHeader>
               <TableRow>
                 <TableHead>ID</TableHead>
-                <TableHead>Пользователь</TableHead>
+                <TableHead>{t.admin.colUser}</TableHead>
                 <TableHead>Email</TableHead>
-                <TableHead>Статус</TableHead>
-                <TableHead className="text-right">Действие</TableHead>
+                <TableHead>{t.admin.colStatus}</TableHead>
+                <TableHead className="text-right">{t.admin.colAction}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -183,9 +178,9 @@ export const OwnerAdminView: React.FC<{
                   <TableCell className="text-muted-foreground">{u.email}</TableCell>
                   <TableCell className="text-xs font-semibold">
                     {u.banned ? (
-                      <span className="text-red-700 dark:text-red-400">Заблокирован</span>
+                      <span className="text-red-700 dark:text-red-400">{t.admin.banned}</span>
                     ) : (
-                      <span className="text-emerald-700 dark:text-emerald-400">Активен</span>
+                      <span className="text-emerald-700 dark:text-emerald-400">{t.admin.active}</span>
                     )}
                   </TableCell>
                   <TableCell className="text-right">
@@ -198,11 +193,11 @@ export const OwnerAdminView: React.FC<{
                       >
                         {u.banned ? (
                           <>
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Разбанить
+                            <CheckCircle2 className="h-3.5 w-3.5" /> {t.admin.unbanBtn}
                           </>
                         ) : (
                           <>
-                            <Ban className="h-3.5 w-3.5" /> Забанить
+                            <Ban className="h-3.5 w-3.5" /> {t.admin.banBtn}
                           </>
                         )}
                       </Button>
@@ -220,10 +215,10 @@ export const OwnerAdminView: React.FC<{
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Мероприятие</TableHead>
-                <TableHead>Формат · Город</TableHead>
-                <TableHead>Статус в каталоге</TableHead>
-                <TableHead className="text-right">Модерация</TableHead>
+                <TableHead>{t.admin.colEvent}</TableHead>
+                <TableHead>{t.admin.colFormatCity}</TableHead>
+                <TableHead>{t.admin.colCatalogStatus}</TableHead>
+                <TableHead className="text-right">{t.admin.colModeration}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -231,15 +226,15 @@ export const OwnerAdminView: React.FC<{
                 <TableRow key={ev.id}>
                   <TableCell className="font-semibold text-foreground">{ev.title}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">
-                    {FORMAT_LABELS[ev.format]} · {ev.city_name}
+                    {getFormatLabel(ev.format)} · {getCityName(ev)}
                   </TableCell>
                   <TableCell className="text-xs font-semibold">
                     {ev.status === 'published' ? (
                       <span className="text-emerald-700 dark:text-emerald-400">
-                        Опубликовано
+                        {t.admin.published}
                       </span>
                     ) : (
-                      <span className="text-brand">Скрыто</span>
+                      <span className="text-brand">{t.admin.hidden}</span>
                     )}
                   </TableCell>
                   <TableCell className="text-right">
@@ -251,11 +246,11 @@ export const OwnerAdminView: React.FC<{
                     >
                       {ev.status === 'hidden' ? (
                         <>
-                          <Eye className="h-3.5 w-3.5" /> Показать в каталоге
+                          <Eye className="h-3.5 w-3.5" /> {t.admin.showInCatalog}
                         </>
                       ) : (
                         <>
-                          <EyeOff className="h-3.5 w-3.5" /> Скрыть из каталога
+                          <EyeOff className="h-3.5 w-3.5" /> {t.admin.hideFromCatalog}
                         </>
                       )}
                     </Button>
@@ -272,11 +267,11 @@ export const OwnerAdminView: React.FC<{
           <Table className="text-xs">
             <TableHeader>
               <TableRow>
-                <TableHead className="px-4">Время</TableHead>
-                <TableHead className="px-4">Мероприятие</TableHead>
-                <TableHead className="px-4">Кто изменил</TableHead>
-                <TableHead className="px-4">Действие</TableHead>
-                <TableHead className="px-4">Было → Стало</TableHead>
+                <TableHead className="px-4">{t.admin.colTime}</TableHead>
+                <TableHead className="px-4">{t.admin.colEvent}</TableHead>
+                <TableHead className="px-4">{t.admin.colActor}</TableHead>
+                <TableHead className="px-4">{t.admin.colAction}</TableHead>
+                <TableHead className="px-4">{t.admin.colDiff}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

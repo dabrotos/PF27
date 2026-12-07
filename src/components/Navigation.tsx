@@ -3,6 +3,7 @@ import {
   ClipboardList,
   Compass,
   Gavel,
+  Globe,
   Moon,
   Search,
   ShieldCheck,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import React from 'react';
 import type {ThemeMode} from '../hooks/useTheme';
+import {useLanguage} from '../i18n/LanguageContext';
 import type {AppView, AuthUser} from '../types';
 import {Button} from './ui/button';
 
@@ -40,17 +42,19 @@ export const TopBar: React.FC<TopBarProps> = ({
   searchQuery,
   onSearchChange,
 }) => {
+  const {lang, toggleLang, t} = useLanguage();
+
   const navItems: Array<{id: AppView; label: string}> = [
-    {id: 'catalog', label: 'Каталог'},
-    {id: 'standings', label: 'Таблицы'},
-    {id: 'cabinet', label: 'Кабинет'},
+    {id: 'catalog', label: t.nav.catalog},
+    {id: 'standings', label: t.nav.standings},
+    {id: 'cabinet', label: t.nav.cabinet},
     ...(hasStaffAccess || isOwner || user
-      ? [{id: 'organizer' as AppView, label: 'Организация'}]
+      ? [{id: 'organizer' as AppView, label: t.nav.organizer}]
       : []),
     ...(hasStaffAccess || isOwner
-      ? [{id: 'analytics' as AppView, label: 'Аналитика'}]
+      ? [{id: 'analytics' as AppView, label: t.nav.analytics}]
       : []),
-    ...(isOwner ? [{id: 'admin' as AppView, label: 'Портал'}] : []),
+    ...(isOwner ? [{id: 'admin' as AppView, label: t.nav.admin}] : []),
   ].slice(0, 5) as Array<{id: AppView; label: string}>;
 
   return (
@@ -71,7 +75,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         {/* Section Links */}
-        <nav className="hidden md:flex items-center gap-3 lg:gap-5 text-xs lg:text-[13px] font-medium text-muted-foreground min-w-0">
+        <nav className="hidden md:flex items-center gap-3 lg:gap-4 text-xs lg:text-[13px] font-medium text-muted-foreground min-w-0">
           {navItems.map((item) => {
             const active =
               currentView === item.id ||
@@ -94,7 +98,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           })}
         </nav>
 
-        {/* Search + Theme + Profile */}
+        {/* Search + Lang + Theme + Profile */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
           <div className="relative hidden sm:flex md:hidden lg:flex items-center">
             <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-muted-foreground" />
@@ -107,19 +111,32 @@ export const TopBar: React.FC<TopBarProps> = ({
                   onNavigate('catalog');
                 }
               }}
-              placeholder="Поиск событий..."
-              aria-label="Поиск по порталу"
-              className="h-9 w-36 lg:w-44 xl:w-48 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all focus:w-44 xl:focus:w-56 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
+              placeholder={t.nav.searchPlaceholder}
+              aria-label={t.nav.searchAria}
+              className="h-9 w-32 lg:w-40 xl:w-44 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all focus:w-40 xl:focus:w-48 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
             />
           </div>
 
           <Button
             type="button"
             variant="outline"
+            size="sm"
+            onClick={toggleLang}
+            aria-label={lang === 'ru' ? 'Switch to English' : 'Переключить на русский'}
+            title={lang === 'ru' ? 'Switch to English (EN)' : 'Переключить на русский (RU)'}
+            className="h-9 min-h-[36px] px-2.5 shrink-0 font-mono text-[11px] font-bold uppercase tracking-wider"
+          >
+            <Globe className="h-3.5 w-3.5 text-brand" />
+            <span>{lang.toUpperCase()}</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
             size="icon"
             onClick={onToggleTheme}
-            aria-label={theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'}
-            title={theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}
+            aria-label={theme === 'dark' ? t.nav.switchToLight : t.nav.switchToDark}
+            title={theme === 'dark' ? t.nav.lightTheme : t.nav.darkTheme}
             className="h-9 w-9 shrink-0"
           >
             {theme === 'dark' ? (
@@ -133,11 +150,11 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             variant="default"
             onClick={user ? () => onNavigate('cabinet') : onOpenAuth}
-            className="h-9 min-h-[36px] max-w-[118px] sm:max-w-[150px] px-3 sm:px-3.5"
+            className="h-9 min-h-[36px] max-w-[105px] sm:max-w-[140px] px-3 sm:px-3.5"
           >
             <User className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              {user ? user.full_name.split(' ')[0] : 'Профиль'}
+              {user ? user.full_name.split(' ')[0] : t.nav.profile}
             </span>
           </Button>
         </div>
@@ -159,21 +176,23 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   hasStaffAccess,
   isOwner,
 }) => {
+  const {t} = useLanguage();
+
   const tabs: Array<{id: AppView; label: string; icon: React.ReactNode}> = [
-    {id: 'catalog', label: 'Каталог', icon: <Compass className="h-4 w-4" />},
-    {id: 'standings', label: 'Таблицы', icon: <Trophy className="h-4 w-4" />},
-    {id: 'cabinet', label: 'Кабинет', icon: <ClipboardList className="h-4 w-4" />},
+    {id: 'catalog', label: t.nav.catalog, icon: <Compass className="h-4 w-4" />},
+    {id: 'standings', label: t.nav.standings, icon: <Trophy className="h-4 w-4" />},
+    {id: 'cabinet', label: t.nav.cabinet, icon: <ClipboardList className="h-4 w-4" />},
     isOwner
-      ? {id: 'admin', label: 'Портал', icon: <ShieldCheck className="h-4 w-4" />}
+      ? {id: 'admin', label: t.nav.admin, icon: <ShieldCheck className="h-4 w-4" />}
       : hasStaffAccess
-        ? {id: 'judging', label: 'Судейство', icon: <Gavel className="h-4 w-4" />}
-        : {id: 'organizer', label: 'События', icon: <BarChart3 className="h-4 w-4" />},
+        ? {id: 'judging', label: t.nav.judging, icon: <Gavel className="h-4 w-4" />}
+        : {id: 'organizer', label: t.nav.eventsMobile, icon: <BarChart3 className="h-4 w-4" />},
   ];
 
   return (
     <div className="pointer-events-none fixed bottom-3 inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 md:hidden">
       <nav
-        aria-label="Мобильная навигация"
+        aria-label={t.nav.mobileNavAria}
         className="pointer-events-auto liquid-glass grid h-14 w-full grid-cols-4 rounded-full border border-white/65 dark:border-white/30 bg-white/70 dark:bg-white/15 px-1.5 backdrop-blur-2xl"
       >
         {tabs.map((tab) => {

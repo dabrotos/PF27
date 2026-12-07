@@ -234,3 +234,103 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Yandex Maps (Leaflet EPSG:3395) integration styling */
+.yandex-map-host {
+  isolation: isolate;
+}
+
+.yandex-map-host .leaflet-container {
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-sans);
+  background: #e7eaee;
+  z-index: 1;
+}
+
+.yandex-map-host .leaflet-container img.leaflet-tile {
+  mix-blend-mode: normal !important;
+}
+
+.dark .yandex-map-host .leaflet-container {
+  background: #14171c;
+}
+
+.yandex-map-host.yandex-dark-tiles .leaflet-tile-pane {
+  filter: invert(90%) hue-rotate(180deg) brightness(94%) contrast(92%);
+}
+
+.yandex-map-host .leaflet-control-attribution {
+  font-size: 10px;
+  background: rgba(255, 255, 255, 0.82);
+  color: #141517;
+  backdrop-filter: blur(8px);
+  border-top-left-radius: 10px;
+  padding: 2px 8px;
+}
+
+.dark .yandex-map-host .leaflet-control-attribution {
+  background: rgba(18, 19, 22, 0.82);
+  color: #d0d5dd;
+}
+
+.yandex-map-host .leaflet-control-attribution a {
+  color: #ff5f00;
+}
+
+.yandex-map-host .leaflet-control-zoom {
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 12px 24px -10px rgba(0, 0, 0, 0.3);
+}
+
+.dark .yandex-map-host .leaflet-control-zoom {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.yandex-map-host .leaflet-control-zoom a {
+  background: rgba(255, 255, 255, 0.9);
+  color: #141517;
+  border-bottom-color: rgba(20, 21, 23, 0.12);
+}
+
+.dark .yandex-map-host .leaflet-control-zoom a {
+  background: rgba(20, 22, 26, 0.9);
+  color: #f1f3f5;
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+}
+
+.yandex-map-host .leaflet-popup-content-wrapper {
+  border-radius: 16px;
+  border: 1px solid rgba(20, 21, 23, 0.12);
+  background: rgba(255, 255, 255, 0.96);
+  color: #141517;
+  box-shadow: 0 20px 44px -14px rgba(0, 0, 0, 0.35);
+  padding: 0;
+  overflow: hidden;
+}
+
+.dark .yandex-map-host .leaflet-popup-content-wrapper,
+.dark .yandex-map-host .leaflet-popup-tip {
+  background: #1a1d22;
+  color: #f1f3f5;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.yandex-map-host .leaflet-popup-content {
+  margin: 0;
+  min-width: 210px;
+}
+
+.yandex-map-host .leaflet-popup-close-button {
+  color: inherit;
+  top: 6px;
+  right: 8px;
+}
+
+.yandex-placefest-pin {
+  background: transparent;
+  border: none;
+}
+

@@ -15,12 +15,7 @@ import {
 } from 'lucide-react';
 import {motion} from 'motion/react';
 import React, {useEffect, useState} from 'react';
-import {
-  APP_STATUS_LABELS,
-  FORMAT_LABELS,
-  formatDateRu,
-  METRIC_LABELS,
-} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
 import type {
   AuthUser,
@@ -62,6 +57,16 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
   onAuthenticated,
   onOpenAuth,
 }) => {
+  const {
+    t,
+    formatDate,
+    getFormatLabel,
+    getMetricLabel,
+    getAppStatusLabel,
+    getCountryName,
+    getCityName,
+  } = useLanguage();
+
   const [event, setEvent] = useState<EventItem | null>(null);
   const [stages, setStages] = useState<StageItem[]>([]);
   const [fields, setFields] = useState<FormFieldItem[]>([]);
@@ -92,7 +97,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         setTeams(detail.teams);
         setAccess(myAccess);
       })
-      .catch((err) => setError(err.message || 'Не удалось загрузить мероприятие'))
+      .catch((err) => setError(err.message || t.detail.loadError))
       .finally(() => setLoading(false));
   };
 
@@ -122,10 +127,17 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
   if (error || !event) {
     return (
       <Alert variant="destructive">
-        <AlertDescription>{error || 'Мероприятие не найдено'}</AlertDescription>
+        <AlertDescription>{error || t.detail.notFound}</AlertDescription>
       </Alert>
     );
   }
+
+  const cityLabel = getCityName(event);
+  const countryLabel = getCountryName({
+    iso: event.country_iso,
+    name_ru: event.country_name,
+    name_en: event.country_name_en,
+  });
 
   return (
     <motion.div
@@ -140,7 +152,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         className="inline-flex min-h-[40px] items-center gap-2 text-sm font-semibold text-muted-foreground hover:text-brand transition-colors cursor-pointer"
       >
         <ArrowLeft className="h-4 w-4" />
-        Вернуться в каталог
+        {t.detail.backToCatalog}
       </button>
 
       {/* Hero Split */}
@@ -158,7 +170,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
             </>
           ) : (
             <div className="flex h-full min-h-[260px] w-full items-center justify-center font-mono text-xs text-slate-300">
-              {FORMAT_LABELS[event.format]}
+              {getFormatLabel(event.format)}
             </div>
           )}
 
@@ -182,7 +194,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
               </span>
               <span className="text-slate-300 inline-flex items-center gap-1 font-mono tabular-nums">
                 <Wind className="h-3 w-3 text-[#FF6E1A]" />
-                {weather.windSpeed} м/с
+                {weather.windSpeed} {t.detail.windUnit}
               </span>
             </div>
           )}
@@ -190,18 +202,20 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
           <div className="pointer-events-none absolute bottom-5 left-5 right-5 flex flex-wrap items-end justify-between gap-3">
             <div className="min-w-0 text-xs text-slate-100">
               <div className="font-semibold text-[#FF6E1A]">
-                {FORMAT_LABELS[event.format]}
+                {getFormatLabel(event.format)}
               </div>
               <div className="mt-0.5 font-medium">
-                {event.city_name}, {event.country_name}
+                {cityLabel}, {countryLabel}
               </div>
             </div>
             <div className="text-left sm:text-right font-mono text-xs text-white tabular-nums">
               <div>
-                {formatDateRu(event.start_date)} — {formatDateRu(event.end_date)}
+                {formatDate(event.start_date)} — {formatDate(event.end_date)}
               </div>
               <div className="mt-0.5 text-slate-300">
-                Команды до {event.team_limit} чел.
+                {event.team_limit === 0
+                  ? t.detail.teamsUnlimited
+                  : `${t.detail.teamsUpTo} ${event.team_limit} ${t.detail.pplUnit}`}
               </div>
             </div>
           </div>
@@ -210,7 +224,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         <Card variant="matte" className="lg:col-span-5 flex flex-col justify-between p-6 sm:p-7">
           <div>
             <div className="font-mono text-xs text-brand">
-              {FORMAT_LABELS[event.format]} · {event.city_name}, {event.country_name}
+              {getFormatLabel(event.format)} · {cityLabel}, {countryLabel}
             </div>
             <h1 className="mt-2 font-display text-2xl sm:text-[1.65rem] font-extrabold leading-tight tracking-tight text-foreground [text-wrap:balance]">
               {event.title}
@@ -221,37 +235,39 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
 
             <dl className="mt-6 grid grid-cols-2 gap-y-3.5 gap-x-4 border-t border-border pt-4 text-xs">
               <div>
-                <dt className="text-muted-foreground">Даты проведения</dt>
+                <dt className="text-muted-foreground">{t.detail.datesLabel}</dt>
                 <dd className="mt-0.5 font-semibold font-mono text-foreground tabular-nums">
-                  {formatDateRu(event.start_date)} — {formatDateRu(event.end_date)}
+                  {formatDate(event.start_date)} — {formatDate(event.end_date)}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Приём заявок до</dt>
+                <dt className="text-muted-foreground">{t.detail.deadlineLabel}</dt>
                 <dd className="mt-0.5 font-semibold font-mono text-foreground tabular-nums">
-                  {formatDateRu(event.application_deadline)}
+                  {formatDate(event.application_deadline)}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Лимит команды</dt>
+                <dt className="text-muted-foreground">{t.detail.teamLimitLabel}</dt>
                 <dd className="mt-0.5 font-semibold font-mono text-foreground tabular-nums">
-                  До {event.team_limit} чел.
+                  {event.team_limit === 0
+                    ? t.detail.unlimited
+                    : `${t.detail.upTo} ${event.team_limit} ${t.detail.pplUnit}`}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Принятие заявок</dt>
+                <dt className="text-muted-foreground">{t.detail.autoAcceptLabel}</dt>
                 <dd className="mt-0.5 font-semibold text-foreground">
-                  {event.auto_accept ? 'Автоматическое' : 'Модерация организатора'}
+                  {event.auto_accept ? t.detail.autoAcceptYes : t.detail.autoAcceptNo}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Участие персонала</dt>
+                <dt className="text-muted-foreground">{t.detail.staffPartLabel}</dt>
                 <dd className="mt-0.5 font-semibold text-foreground">
-                  {event.allow_staff_participation ? 'Разрешено' : 'Запрещено'}
+                  {event.allow_staff_participation ? t.detail.allowed : t.detail.forbidden}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Организатор</dt>
+                <dt className="text-muted-foreground">{t.detail.organizerLabel}</dt>
                 <dd className="mt-0.5 font-semibold text-foreground truncate">
                   {event.organizer_name}
                 </dd>
@@ -264,7 +280,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
               <Alert variant="warning" className="text-xs p-3">
                 <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-brand" />
                 <AlertDescription>
-                  У вас есть staff-роль в этом мероприятии ({access.staffRoles.join(', ')}). Подача заявки заблокирована настройкой мероприятия (allow_staff_participation = false).
+                  {t.detail.staffConflict.replace('{roles}', access.staffRoles.join(', '))}
                 </AlertDescription>
               </Alert>
             )}
@@ -273,15 +289,15 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
               <div className="rounded-2xl border border-white/60 dark:border-white/25 bg-white/50 dark:bg-white/10 p-4 text-xs text-foreground backdrop-blur-xl">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-muted-foreground">
-                    Заявка #{access.myApplication.id}
+                    {t.detail.applicationNum}{access.myApplication.id}
                   </span>
                   <span className="font-semibold text-brand">
-                    {APP_STATUS_LABELS[access.myApplication.status]}
+                    {getAppStatusLabel(access.myApplication.status)}
                   </span>
                 </div>
                 {access.myApplication.team_name && (
                   <div className="mt-1 font-medium text-foreground">
-                    Команда: «{access.myApplication.team_name}»
+                    {t.detail.teamPrefix} «{access.myApplication.team_name}»
                   </div>
                 )}
               </div>
@@ -293,7 +309,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                 onClick={() => setApplyOpen(true)}
                 className="w-full"
               >
-                Подать заявку на участие
+                {t.detail.applyCta}
               </Button>
             )}
 
@@ -305,7 +321,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                 className="flex-1 min-h-[42px]"
               >
                 <Trophy className="h-4 w-4 text-brand" />
-                Таблицы и итоги
+                {t.detail.standingsCta}
               </Button>
               {access?.canJudge && (
                 <Button
@@ -315,7 +331,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   className="min-h-[42px]"
                 >
                   <Gavel className="h-4 w-4" />
-                  Судейство
+                  {t.detail.judgingCta}
                 </Button>
               )}
               {access?.canManageEvent && (
@@ -326,7 +342,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   className="min-h-[42px]"
                 >
                   <Settings className="h-4 w-4" />
-                  Управление
+                  {t.detail.manageCta}
                 </Button>
               )}
             </div>
@@ -339,10 +355,10 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         <Card className="lg:col-span-7 p-6">
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-foreground">
-              Этапы мероприятия
+              {t.detail.stagesTitle}
             </h2>
             <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              Всего: {stages.length}
+              {t.detail.totalStages}: {stages.length}
             </span>
           </div>
           <div className="mt-4 divide-y divide-border">
@@ -366,7 +382,8 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                       <span className="font-semibold text-foreground">{st.title}</span>
                     </div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      Метрика: {METRIC_LABELS[st.metric_type]} · Судей: {st.judges_count}
+                      {t.detail.metricPrefix}: {getMetricLabel(st.metric_type)} ·{' '}
+                      {t.detail.judgesPrefix}: {st.judges_count}
                     </div>
                   </div>
                 </div>
@@ -380,10 +397,10 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   }`}
                 >
                   {st.status === 'published'
-                    ? 'Таблица опубликована'
+                    ? t.detail.stagePublished
                     : st.status === 'active'
-                      ? 'Идёт этап'
-                      : 'Запланирован'}
+                      ? t.detail.stageActive
+                      : t.detail.stagePending}
                 </span>
               </div>
             ))}
@@ -393,17 +410,15 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         <Card variant="framed" className="lg:col-span-5 p-6">
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-foreground">
-              Команды ({teams.length})
+              {t.detail.teamsTitle} ({teams.length})
             </h2>
             <span className="text-xs text-muted-foreground inline-flex items-center gap-1 shrink-0">
               <MapPin className="h-3.5 w-3.5 text-brand" />
-              {event.city_name}
+              {cityLabel}
             </span>
           </div>
           {teams.length === 0 ? (
-            <p className="mt-4 text-sm text-muted-foreground">
-              Пока нет сформированных команд. Укажите название команды при подаче заявки.
-            </p>
+            <p className="mt-4 text-sm text-muted-foreground">{t.detail.noTeams}</p>
           ) : (
             <div className="mt-4 divide-y divide-border">
               {teams.map((tm) => (
@@ -414,12 +429,14 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   <div className="min-w-0 break-words">
                     <div className="font-semibold text-foreground">{tm.name}</div>
                     <div className="text-xs text-muted-foreground">
-                      Капитан: {tm.captain_name}
+                      {t.detail.captainLabel}: {tm.captain_name}
                     </div>
                   </div>
                   <div className="shrink-0 text-xs font-mono text-foreground/80 tabular-nums inline-flex items-center gap-1">
                     <Users className="h-3.5 w-3.5 text-muted-foreground" />
-                    {tm.members_count}/{event.team_limit}
+                    {event.team_limit > 0
+                      ? `${tm.members_count}/${event.team_limit}`
+                      : tm.members_count}
                   </div>
                 </div>
               ))}

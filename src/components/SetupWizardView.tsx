@@ -11,10 +11,11 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import React, {useState} from 'react';
-import {Button} from './ui/button';
-import {Input} from './ui/input';
+import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
 import type {AuthUser} from '../types';
+import {Button} from './ui/button';
+import {Input} from './ui/input';
 
 export interface SetupStatusPayload {
   setupRequired: boolean;
@@ -34,6 +35,7 @@ export function SetupWizardView({
   onInstalled,
   onBackToPortal,
 }: SetupWizardViewProps) {
+  const {t, lang} = useLanguage();
   const [host, setHost] = useState('localhost');
   const [port, setPort] = useState('5432');
   const [database, setDatabase] = useState('');
@@ -42,7 +44,7 @@ export function SetupWizardView({
   const [ssl, setSsl] = useState(false);
   const [showDbPassword, setShowDbPassword] = useState(false);
 
-  const [ownerName, setOwnerName] = useState('Администратор PlaceFest');
+  const [ownerName, setOwnerName] = useState('PlaceFest Admin');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerPassword, setOwnerPassword] = useState('');
   const [showOwnerPassword, setShowOwnerPassword] = useState(false);
@@ -67,15 +69,15 @@ export function SetupWizardView({
           </div>
           <div className="space-y-2">
             <h1 className="text-2xl font-bold tracking-tight">
-              База данных PostgreSQL уже подключена
+              {t.setup.lockedTitle}
             </h1>
             <p className="text-sm text-muted-foreground leading-relaxed">
-              Мастер установки автоматически заблокирован для безопасности. Настройки подключения хранятся в файле <code className="px-1.5 py-0.5 rounded bg-black/10 dark:bg-white/10">.env</code> на сервере.
+              {t.setup.lockedDesc}
             </p>
           </div>
           {onBackToPortal && (
             <Button onClick={onBackToPortal} className="rounded-full px-6">
-              Перейти на портал PlaceFest
+              {t.setup.backToPortal}
             </Button>
           )}
         </div>
@@ -108,13 +110,17 @@ export function SetupWizardView({
       setTestResult({
         ok: true,
         hasExistingTables: res.hasExistingTables,
-        message: `Успешное подключение: ${shortVersion} · БД «${res.databaseName}»`,
+        message: `${shortVersion} · DB «${res.databaseName}»`,
       });
     } catch (err) {
       setTestResult({
         ok: false,
         message:
-          err instanceof Error ? err.message : 'Не удалось подключиться к базе данных',
+          err instanceof Error
+            ? err.message
+            : lang === 'en'
+              ? 'Database connection failed'
+              : 'Не удалось подключиться к базе данных',
       });
     } finally {
       setTesting(false);
@@ -148,7 +154,11 @@ export function SetupWizardView({
       onInstalled(res.token, res.user);
     } catch (err) {
       setInstallError(
-        err instanceof Error ? err.message : 'Ошибка во время установки базы данных',
+        err instanceof Error
+          ? err.message
+          : lang === 'en'
+            ? 'Database installation failed'
+            : 'Ошибка во время установки базы данных',
       );
     } finally {
       setInstalling(false);
@@ -157,7 +167,6 @@ export function SetupWizardView({
 
   return (
     <div className="mx-auto max-w-3xl py-4 sm:py-8 space-y-6">
-      {/* Header Banner */}
       <div className="liquid-glass rounded-[28px] border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 p-6 sm:p-8 backdrop-blur-2xl">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
@@ -169,15 +178,13 @@ export function SetupWizardView({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
-                  Установка PlaceFest
+                  {t.setup.title}
                 </h1>
                 <span className="rounded-md bg-[#FF5F00]/15 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wider text-[#FF5F00]">
                   PostgreSQL 14.15
                 </span>
               </div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Укажите параметры базы данных Sprinthost.ru — таблицы и справочники создадутся автоматически.
-              </p>
+              <p className="mt-1 text-sm text-muted-foreground">{t.setup.subtitle}</p>
             </div>
           </div>
 
@@ -189,24 +196,21 @@ export function SetupWizardView({
               className="rounded-full"
               onClick={onBackToPortal}
             >
-              Вернуться в портал
+              {t.setup.returnPortal}
             </Button>
           )}
         </div>
       </div>
 
       <form onSubmit={handleInstall} className="space-y-6">
-        {/* Step 1: PostgreSQL Connection */}
         <div className="liquid-glass rounded-[28px] border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 p-6 sm:p-8 backdrop-blur-2xl space-y-5">
           <div className="flex items-center gap-3 border-b border-black/10 dark:border-white/15 pb-4">
             <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[#FF5F00]/15 text-[#FF5F00]">
               <Database className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold">1. Подключение к PostgreSQL 14.15</h2>
-              <p className="text-xs text-muted-foreground">
-                Возьмите данные из панели Sprinthost → Раздел «Базы данных» → PostgreSQL
-              </p>
+              <h2 className="text-lg font-bold">{t.setup.step1Title}</h2>
+              <p className="text-xs text-muted-foreground">{t.setup.step1Desc}</p>
             </div>
           </div>
 
@@ -214,7 +218,7 @@ export function SetupWizardView({
             <div className="sm:col-span-3 space-y-1.5">
               <label className="text-xs font-semibold text-foreground/85 flex items-center gap-1.5">
                 <Server className="h-3.5 w-3.5 text-[#FF5F00]" />
-                Адрес сервера БД (Хост)
+                {t.setup.hostLabel}
               </label>
               <Input
                 value={host}
@@ -222,13 +226,11 @@ export function SetupWizardView({
                 placeholder="localhost"
                 required
               />
-              <p className="text-[11px] text-muted-foreground">
-                На Sprinthost при размещении сайта и БД на одном аккаунте обычно используется <code className="font-mono">localhost</code>
-              </p>
+              <p className="text-[11px] text-muted-foreground">{t.setup.hostHint}</p>
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-foreground/85">Порт</label>
+              <label className="text-xs font-semibold text-foreground/85">{t.setup.portLabel}</label>
               <Input
                 type="number"
                 min={1}
@@ -244,7 +246,7 @@ export function SetupWizardView({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-foreground/85">
-                Имя базы данных
+                {t.setup.dbLabel}
               </label>
               <Input
                 value={database}
@@ -256,7 +258,7 @@ export function SetupWizardView({
 
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-foreground/85">
-                Логин пользователя БД
+                {t.setup.userLabel}
               </label>
               <Input
                 value={user}
@@ -270,27 +272,22 @@ export function SetupWizardView({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-foreground/85">
-                Пароль пользователя БД
+                {t.setup.passLabel}
               </label>
               <div className="relative">
                 <Input
                   type={showDbPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Пароль от базы PostgreSQL"
+                  placeholder={t.setup.passPlaceholder}
                   className="pr-10"
                 />
                 <button
                   type="button"
                   onClick={() => setShowDbPassword((v) => !v)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-                  aria-label="Показать пароль БД"
                 >
-                  {showDbPassword ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
+                  {showDbPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
             </div>
@@ -302,7 +299,7 @@ export function SetupWizardView({
                 onChange={(e) => setSsl(e.target.checked)}
                 className="h-4 w-4 accent-[#FF5F00]"
               />
-              <span>Использовать SSL (только для внешних серверов БД)</span>
+              <span>{t.setup.sslLabel}</span>
             </label>
           </div>
 
@@ -317,10 +314,10 @@ export function SetupWizardView({
               {testing ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Проверка подключения...
+                  {t.setup.testingBtn}
                 </>
               ) : (
-                'Проверить подключение к БД'
+                t.setup.testBtn
               )}
             </Button>
 
@@ -333,45 +330,36 @@ export function SetupWizardView({
                 }`}
               >
                 {testResult.ok && <CheckCircle2 className="h-4 w-4 shrink-0" />}
-                <span>
-                  {testResult.message}
-                  {testResult.hasExistingTables
-                    ? ' (обнаружены существующие таблицы — будут сохранены)'
-                    : ''}
-                </span>
+                <span>{testResult.message}</span>
               </div>
             )}
           </div>
         </div>
 
-        {/* Step 2: Portal Owner & Initial Seed */}
         <div className="liquid-glass rounded-[28px] border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 p-6 sm:p-8 backdrop-blur-2xl space-y-5">
           <div className="flex items-center gap-3 border-b border-black/10 dark:border-white/15 pb-4">
             <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[#FF5F00]/15 text-[#FF5F00]">
               <ShieldCheck className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold">2. Учётная запись владельца портала</h2>
-              <p className="text-xs text-muted-foreground">
-                Этот аккаунт получит полные права управления мероприятиями, ролями и аналитикой
-              </p>
+              <h2 className="text-lg font-bold">{t.setup.step2Title}</h2>
+              <p className="text-xs text-muted-foreground">{t.setup.step2Desc}</p>
             </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-foreground/85">Имя</label>
+              <label className="text-xs font-semibold text-foreground/85">{t.setup.ownerName}</label>
               <Input
                 value={ownerName}
                 onChange={(e) => setOwnerName(e.target.value)}
-                placeholder="Алексей Соколов"
                 required
               />
             </div>
 
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-foreground/85">
-                Email для входа
+                {t.setup.ownerEmail}
               </label>
               <Input
                 type="email"
@@ -385,7 +373,7 @@ export function SetupWizardView({
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-foreground/85 flex items-center gap-1.5">
                 <KeyRound className="h-3.5 w-3.5 text-[#FF5F00]" />
-                Пароль (от 6 символов)
+                {t.setup.ownerPass}
               </label>
               <div className="relative">
                 <Input
@@ -393,7 +381,6 @@ export function SetupWizardView({
                   minLength={6}
                   value={ownerPassword}
                   onChange={(e) => setOwnerPassword(e.target.value)}
-                  placeholder="Надёжный пароль"
                   className="pr-10"
                   required
                 />
@@ -401,13 +388,8 @@ export function SetupWizardView({
                   type="button"
                   onClick={() => setShowOwnerPassword((v) => !v)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-                  aria-label="Показать пароль владельца"
                 >
-                  {showOwnerPassword ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
+                  {showOwnerPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
             </div>
@@ -421,12 +403,8 @@ export function SetupWizardView({
               className="mt-0.5 h-4 w-4 accent-[#FF5F00]"
             />
             <div>
-              <div className="font-semibold text-foreground">
-                Загрузить демо-мероприятия и тестовые профили
-              </div>
-              <div className="text-muted-foreground mt-0.5">
-                Создаст 5 готовых мероприятий (автозвук, спринт, квест, выставка, квиз) для проверки. Снимите галочку, если нужна полностью чистая база только со справочниками стран и форматов номеров.
-              </div>
+              <div className="font-semibold text-foreground">{t.setup.includeDemoTitle}</div>
+              <div className="text-muted-foreground mt-0.5">{t.setup.includeDemoDesc}</div>
             </div>
           </label>
 
@@ -437,9 +415,7 @@ export function SetupWizardView({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-            <p className="text-[11px] text-muted-foreground max-w-md">
-              После нажатия данные сохранятся в <code className="font-mono">.env</code> на сервере, создадутся все таблицы PostgreSQL, а мастер установки автоматически заблокируется.
-            </p>
+            <p className="text-[11px] text-muted-foreground max-w-md">{t.setup.footerHint}</p>
             <Button
               type="submit"
               disabled={installing}
@@ -448,12 +424,12 @@ export function SetupWizardView({
               {installing ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Создаём таблицы и настраиваем...
+                  {t.setup.installingBtn}
                 </>
               ) : (
                 <>
                   <Rocket className="mr-2 h-4 w-4" />
-                  Установить и запустить PlaceFest
+                  {t.setup.installBtn}
                 </>
               )}
             </Button>

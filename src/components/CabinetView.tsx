@@ -4,18 +4,14 @@ import {
   Link2,
   LogOut,
   Mail,
+  Plus,
   Send,
   Shield,
   Trash2,
   Users,
 } from 'lucide-react';
 import React, {useEffect, useState} from 'react';
-import {
-  APP_STATUS_LABELS,
-  FORMAT_LABELS,
-  formatDateRu,
-  ROLE_LABELS,
-} from '../i18n/ru';
+import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
 import type {ApplicationRow, AuthUser, UserRolesPayload} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
@@ -37,6 +33,7 @@ interface CabinetViewProps {
   onLogout: () => void;
   onSelectEvent: (eventId: number) => void;
   onOpenOrganizer: (eventId: number) => void;
+  onCreateEvent: () => void;
   onOpenJudging: (eventId: number) => void;
   onUserUpdated: () => void;
 }
@@ -73,9 +70,19 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   onLogout,
   onSelectEvent,
   onOpenOrganizer,
+  onCreateEvent,
   onOpenJudging,
   onUserUpdated,
 }) => {
+  const {
+    t,
+    formatDate,
+    getFormatLabel,
+    getAppStatusLabel,
+    getRoleLabel,
+    getCityName,
+  } = useLanguage();
+
   const [roles, setRoles] = useState<UserRolesPayload | null>(null);
   const [applications, setApplications] = useState<ApplicationRow[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -108,21 +115,21 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
             items: Array<{id: number; name: string}>;
           }>(`/events/${app.event_id}/teams`);
           const matched = evTeams.items.find(
-            (t) => t.name.toLowerCase() === app.team_name!.toLowerCase(),
+            (tm) => tm.name.toLowerCase() === app.team_name!.toLowerCase(),
           );
           if (matched) {
             try {
               const td = await apiRequest<TeamDetail>(`/teams/${matched.id}/members`);
               teamsByEvent[matched.id] = td;
             } catch {
-              // ignore if not yet accepted into team_members
+              // ignore
             }
           }
         }
       }
       setTeamDetails(teamsByEvent);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка загрузки профиля');
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
     }
   };
 
@@ -134,12 +141,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   if (!user) {
     return (
       <Card className="mx-auto max-w-lg p-8 text-center">
-        <h1 className="text-xl font-bold text-foreground">Личный кабинет</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Войдите или зарегистрируйтесь, чтобы видеть свои заявки, роли по мероприятиям, состав команды и приглашения.
-        </p>
+        <h1 className="text-xl font-bold text-foreground">{t.cabinet.title}</h1>
+        <p className="mt-2 text-sm text-muted-foreground">{t.cabinet.guestDesc}</p>
         <Button type="button" size="lg" onClick={onOpenAuth} className="mt-5">
-          Войти или зарегистрироваться
+          {t.cabinet.guestBtn}
         </Button>
       </Card>
     );
@@ -150,10 +155,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     setFeedback(null);
     try {
       await apiRequest(`/applications/${appId}/submit`, {method: 'POST'});
-      setFeedback('Заявка успешно подана');
+      setFeedback(t.cabinet.msgDraftSubmitted);
       loadCabinet();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка подачи заявки');
+      setError(err instanceof ApiError ? err.message : t.cabinet.errSubmit);
     }
   };
 
@@ -167,10 +172,12 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           body: JSON.stringify({usageLimit: inviteLimit}),
         },
       );
-      setFeedback(`Инвайт создан: ${res.token} (действует до ${formatDateRu(res.expiresAt)})`);
+      setFeedback(
+        `${t.cabinet.msgInviteCreated} ${res.token} (${t.cabinet.msgValidUntil} ${formatDate(res.expiresAt)})`,
+      );
       loadCabinet();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Не удалось создать инвайт');
+      setError(err instanceof ApiError ? err.message : t.cabinet.errInvite);
     }
   };
 
@@ -180,10 +187,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       await apiRequest(`/teams/${teamId}/members/${memberUserId}`, {
         method: 'DELETE',
       });
-      setFeedback('Участник исключён из команды');
+      setFeedback(t.cabinet.msgKicked);
       loadCabinet();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Ошибка исключения участника');
+      setError(err instanceof ApiError ? err.message : t.cabinet.errKick);
     }
   };
 
@@ -194,10 +201,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         method: 'POST',
         body: JSON.stringify({newTeamName: newName || undefined}),
       });
-      setFeedback(newName ? `Вы перешли в команду «${newName}»` : 'Вы вышли из команды');
+      setFeedback(newName ? `${t.cabinet.msgSwitched} «${newName}»` : t.cabinet.msgLeft);
       loadCabinet();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Не удалось сменить команду');
+      setError(err instanceof ApiError ? err.message : t.cabinet.errSwitch);
     }
   };
 
@@ -209,13 +216,23 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         method: 'POST',
         body: JSON.stringify({code: verifyCode}),
       });
-      setFeedback('Email успешно подтверждён');
+      setFeedback(t.cabinet.msgEmailOk);
       setVerifyCode('');
       onUserUpdated();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Неверный код подтверждения');
+      setError(err instanceof ApiError ? err.message : t.cabinet.errVerify);
     }
   };
+
+  const canCreateEvent = Boolean(
+    roles &&
+      (roles.globalRoles.some(
+        (r) => r.role_code === 'owner' || r.role_code === 'organizer',
+      ) ||
+        roles.eventRoles.some(
+          (er) => er.role_code === 'event_admin' || er.role_code === 'organizer',
+        )),
+  );
 
   return (
     <div className="space-y-8">
@@ -226,7 +243,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       >
         <div>
           <div className="font-mono text-xs font-semibold text-brand">
-            PlaceFest · Личный кабинет
+            {t.cabinet.badge}
           </div>
           <h1 className="mt-1.5 font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground">
             {user.full_name}
@@ -241,29 +258,39 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                   : 'text-brand font-semibold'
               }
             >
-              {user.email_verified ? 'Email подтверждён' : 'Email не подтверждён'}
+              {user.email_verified ? t.cabinet.emailVerified : t.cabinet.emailNotVerified}
             </span>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
           <div className="flex items-center gap-4 border-r border-slate-900/12 dark:border-white/20 pr-4 text-right">
             <div>
-              <div className="font-mono text-[11px] text-muted-foreground">Заявок</div>
+              <div className="font-mono text-[11px] text-muted-foreground">
+                {t.cabinet.appsStat}
+              </div>
               <div className="font-display text-xl font-extrabold text-foreground tabular-nums">
                 {applications.length}
               </div>
             </div>
             <div>
-              <div className="font-mono text-[11px] text-muted-foreground">Команд</div>
+              <div className="font-mono text-[11px] text-muted-foreground">
+                {t.cabinet.teamsStat}
+              </div>
               <div className="font-display text-xl font-extrabold text-brand tabular-nums">
                 {Object.keys(teamDetails).length}
               </div>
             </div>
           </div>
+          {canCreateEvent && (
+            <Button type="button" onClick={onCreateEvent}>
+              <Plus className="h-4 w-4" />
+              {t.cabinet.createEventBtn}
+            </Button>
+          )}
           <Button type="button" variant="outline" onClick={onLogout}>
             <LogOut className="h-4 w-4" />
-            Выйти
+            {t.cabinet.logout}
           </Button>
         </div>
       </Card>
@@ -285,18 +312,18 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-primary/45 bg-primary/10 p-4"
         >
           <div className="text-xs text-foreground">
-            <strong>Подтвердите email:</strong> введите код из уведомления ниже.
+            <strong>{t.cabinet.verifyBannerTitle}</strong> {t.cabinet.verifyBannerDesc}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Input
               type="text"
               value={verifyCode}
               onChange={(e) => setVerifyCode(e.target.value)}
-              placeholder="Код подтверждения"
+              placeholder={t.cabinet.verifyCodePlaceholder}
               className="min-h-[36px] min-w-[140px] flex-1 sm:flex-none sm:w-44 py-1 text-xs font-mono"
             />
             <Button type="submit" size="sm">
-              Подтвердить
+              {t.cabinet.verifyBtn}
             </Button>
           </div>
         </form>
@@ -306,47 +333,45 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         <div className="flex items-center gap-2">
           <Shield className="h-4 w-4 text-brand" />
           <h2 className="font-display text-base font-bold text-foreground">
-            Мои роли с привязкой к мероприятиям
+            {t.cabinet.rolesTitle}
           </h2>
         </div>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Права действуют изолированно по каждому мероприятию: роль персонала в одном событии не мешает участвовать или быть капитаном в другом.
-        </p>
+        <p className="mt-1 text-xs text-muted-foreground">{t.cabinet.rolesDesc}</p>
 
         <div className="mt-4">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="px-0 pr-4">Область</TableHead>
-                <TableHead className="px-0 pr-4">Роль</TableHead>
-                <TableHead className="px-0 pr-4">Мероприятие</TableHead>
-                <TableHead className="px-0 text-right">Действие</TableHead>
+                <TableHead className="px-0 pr-4">{t.cabinet.colScope}</TableHead>
+                <TableHead className="px-0 pr-4">{t.cabinet.colRole}</TableHead>
+                <TableHead className="px-0 pr-4">{t.cabinet.colEvent}</TableHead>
+                <TableHead className="px-0 text-right">{t.cabinet.colAction}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {roles?.globalRoles.map((gr, idx) => (
                 <TableRow key={`g-${idx}`}>
                   <TableCell className="px-0 pr-4 text-xs font-mono text-muted-foreground">
-                    Портал
+                    {t.cabinet.scopePortal}
                   </TableCell>
                   <TableCell className="px-0 pr-4 font-semibold text-foreground">
-                    {gr.name_ru}
+                    {getRoleLabel(gr.role_code, gr.name_ru)}
                   </TableCell>
                   <TableCell className="px-0 pr-4 text-muted-foreground">
-                    Все мероприятия
+                    {t.cabinet.allEvents}
                   </TableCell>
                   <TableCell className="px-0 text-right text-xs text-muted-foreground">
-                    Глобально
+                    {t.cabinet.global}
                   </TableCell>
                 </TableRow>
               ))}
               {roles?.eventRoles.map((er, idx) => (
                 <TableRow key={`e-${idx}`}>
                   <TableCell className="px-0 pr-4 text-xs font-mono text-muted-foreground">
-                    Персонал
+                    {t.cabinet.scopeStaff}
                   </TableCell>
                   <TableCell className="px-0 pr-4 font-semibold text-brand">
-                    {er.name_ru}
+                    {getRoleLabel(er.role_code, er.name_ru)}
                   </TableCell>
                   <TableCell className="px-0 pr-4 text-foreground">
                     {er.event_title}
@@ -358,7 +383,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                         onClick={() => onOpenOrganizer(er.event_id)}
                         className="text-xs font-semibold text-brand hover:underline cursor-pointer"
                       >
-                        Кабинет организатора
+                        {t.cabinet.openOrganizer}
                       </button>
                     ) : er.role_code === 'judge' ? (
                       <button
@@ -366,7 +391,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                         onClick={() => onOpenJudging(er.event_id)}
                         className="text-xs font-semibold text-brand hover:underline cursor-pointer"
                       >
-                        Внесение результатов
+                        {t.cabinet.openJudging}
                       </button>
                     ) : (
                       <button
@@ -374,7 +399,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                         onClick={() => onSelectEvent(er.event_id)}
                         className="text-xs font-semibold text-muted-foreground hover:underline cursor-pointer"
                       >
-                        Просмотр
+                        {t.cabinet.viewEvent}
                       </button>
                     )}
                   </TableCell>
@@ -383,14 +408,14 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
               {roles?.participationRoles.map((pr, idx) => (
                 <TableRow key={`p-${idx}`}>
                   <TableCell className="px-0 pr-4 text-xs font-mono text-muted-foreground">
-                    Участие
+                    {t.cabinet.scopePart}
                   </TableCell>
                   <TableCell className="px-0 pr-4 font-semibold text-emerald-700 dark:text-emerald-400">
-                    {ROLE_LABELS[pr.role_code] || pr.name_ru}
+                    {getRoleLabel(pr.role_code, pr.name_ru)}
                   </TableCell>
                   <TableCell className="px-0 pr-4 text-foreground">
                     {pr.event_title}
-                    {pr.team_name ? ` · команда «${pr.team_name}»` : ''}
+                    {pr.team_name ? ` · ${t.cabinet.teamQuote} «${pr.team_name}»` : ''}
                   </TableCell>
                   <TableCell className="px-0 text-right">
                     <button
@@ -398,7 +423,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                       onClick={() => onSelectEvent(pr.event_id)}
                       className="text-xs font-semibold text-brand hover:underline cursor-pointer"
                     >
-                      Карточка
+                      {t.cabinet.eventCard}
                     </button>
                   </TableCell>
                 </TableRow>
@@ -410,12 +435,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
 
       <Card className="p-6">
         <h2 className="font-display text-base font-bold text-foreground">
-          Мои заявки ({applications.length})
+          {t.cabinet.myAppsTitle} ({applications.length})
         </h2>
         {applications.length === 0 ? (
-          <p className="mt-3 text-sm text-muted-foreground">
-            У вас пока нет заявок. Выберите мероприятие в каталоге для участия.
-          </p>
+          <p className="mt-3 text-sm text-muted-foreground">{t.cabinet.noApps}</p>
         ) : (
           <div className="mt-4 divide-y divide-border">
             {applications.map((app) => (
@@ -425,8 +448,9 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
               >
                 <div>
                   <div className="text-xs text-muted-foreground">
-                    {FORMAT_LABELS[app.event_format || ''] || app.event_format} ·{' '}
-                    {app.city_name} · {formatDateRu(app.start_date)}
+                    {getFormatLabel(app.event_format || '')} ·{' '}
+                    {getCityName({city_name: app.city_name, city_name_en: app.city_name_en})} ·{' '}
+                    {formatDate(app.start_date)}
                   </div>
                   <button
                     type="button"
@@ -436,13 +460,13 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                     {app.event_title}
                   </button>
                   <div className="mt-1 text-xs text-muted-foreground">
-                    Заявка #{app.id}
-                    {app.team_name ? ` · Команда «${app.team_name}»` : ''}
-                    {app.is_captain ? ' · Капитан' : ''}
+                    {t.cabinet.appNum}{app.id}
+                    {app.team_name ? ` · ${t.cabinet.teamLabel} «${app.team_name}»` : ''}
+                    {app.is_captain ? ` · ${t.cabinet.captainBadge}` : ''}
                   </div>
                   {app.rejection_reason && (
                     <div className="mt-1 text-xs text-red-700 dark:text-red-400">
-                      Причина отклонения: {app.rejection_reason}
+                      {t.cabinet.rejectionReason} {app.rejection_reason}
                     </div>
                   )}
                 </div>
@@ -459,7 +483,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                             : 'text-muted-foreground'
                     }`}
                   >
-                    {APP_STATUS_LABELS[app.status]}
+                    {getAppStatusLabel(app.status)}
                   </span>
                   {app.status === 'draft' && (
                     <Button
@@ -468,7 +492,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                       onClick={() => handleSubmitDraft(app.id)}
                     >
                       <Send className="h-3.5 w-3.5" />
-                      Подать
+                      {t.cabinet.submitDraftBtn}
                     </Button>
                   )}
                 </div>
@@ -482,7 +506,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         <section className="space-y-4">
           <h2 className="font-display text-base font-bold text-foreground flex items-center gap-2">
             <Users className="h-4 w-4 text-brand" />
-            Мои команды и инвайты капитана
+            {t.cabinet.teamsSection}
           </h2>
           {Object.values(teamDetails).map((td) => {
             const isCaptain = td.team.captain_user_id === user.id;
@@ -491,7 +515,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border pb-4">
                   <div>
                     <div className="font-mono text-xs text-brand">
-                      {isCaptain ? 'Вы капитан команды' : 'Участник команды'}
+                      {isCaptain ? t.cabinet.youAreCaptain : t.cabinet.teamMember}
                     </div>
                     <h3 className="mt-0.5 font-display text-lg font-bold text-foreground">
                       {td.team.name}
@@ -500,7 +524,9 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
 
                   {isCaptain ? (
                     <div className="flex flex-wrap items-center gap-2">
-                      <label className="text-xs text-muted-foreground">Лимит инвайта:</label>
+                      <label className="text-xs text-muted-foreground">
+                        {t.cabinet.inviteLimitLabel}
+                      </label>
                       <Input
                         type="number"
                         min={1}
@@ -515,7 +541,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                         onClick={() => handleCreateInvite(td.team.event_id)}
                       >
                         <Link2 className="h-3.5 w-3.5" />
-                        Создать инвайт-ссылку
+                        {t.cabinet.createInviteBtn}
                       </Button>
                     </div>
                   ) : (
@@ -526,7 +552,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                         onChange={(e) =>
                           setNewTeamInput({...newTeamInput, [td.team.id]: e.target.value})
                         }
-                        placeholder="Новая команда..."
+                        placeholder={t.cabinet.newTeamPlaceholder}
                         className="w-44 min-h-[36px] px-3 py-1 text-xs"
                       />
                       <Button
@@ -537,7 +563,9 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                           handleLeaveOrSwitchTeam(td.team.id, newTeamInput[td.team.id])
                         }
                       >
-                        {newTeamInput[td.team.id] ? 'Сменить команду' : 'Выйти из команды'}
+                        {newTeamInput[td.team.id]
+                          ? t.cabinet.switchTeamBtn
+                          : t.cabinet.leaveTeamBtn}
                       </Button>
                     </div>
                   )}
@@ -553,10 +581,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                         <span className="font-semibold text-foreground">{m.full_name}</span>
                         <span className="ml-2 text-xs text-muted-foreground">
                           {m.user_id === td.team.captain_user_id
-                            ? 'Капитан'
+                            ? t.cabinet.roleCaptain
                             : m.source === 'invite'
-                              ? 'По инвайту'
-                              : 'Прямая заявка'}
+                              ? t.cabinet.roleByInvite
+                              : t.cabinet.roleDirect}
                         </span>
                       </div>
                       {isCaptain && m.user_id !== user.id && (
@@ -566,7 +594,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                           className="inline-flex items-center gap-1 text-xs font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
-                          Исключить
+                          {t.cabinet.kickBtn}
                         </button>
                       )}
                     </div>
@@ -576,7 +604,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                 {isCaptain && td.invites.length > 0 && (
                   <div className="border-t border-border pt-4 space-y-2">
                     <div className="text-xs font-semibold text-foreground/85">
-                      Инвайт-ссылки команды
+                      {t.cabinet.inviteLinksTitle}
                     </div>
                     {td.invites.map((inv) => {
                       const url = `${window.location.origin}/?invite=${inv.token}`;
@@ -586,19 +614,19 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs"
                         >
                           <div className="min-w-0 break-all font-mono text-foreground">
-                            {inv.token} · Использовано: {inv.used_count}/{inv.usage_limit} · до{' '}
-                            {formatDateRu(inv.expires_at)}
+                            {inv.token} · {t.cabinet.usedCount} {inv.used_count}/{inv.usage_limit} ·{' '}
+                            {t.cabinet.until} {formatDate(inv.expires_at)}
                           </div>
                           <button
                             type="button"
                             onClick={() => {
                               navigator.clipboard?.writeText(url);
-                              setFeedback(`Ссылка скопирована: ${url}`);
+                              setFeedback(`${t.cabinet.msgLinkCopied} ${url}`);
                             }}
                             className="shrink-0 inline-flex items-center gap-1 font-semibold text-brand hover:underline cursor-pointer"
                           >
                             <Copy className="h-3.5 w-3.5" />
-                            Копировать ссылку
+                            {t.cabinet.copyLink}
                           </button>
                         </div>
                       );
@@ -615,11 +643,11 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         <div className="flex items-center gap-2">
           <Mail className="h-4 w-4 text-brand" />
           <h2 className="font-display text-base font-bold text-foreground">
-            Журнал email-уведомлений
+            {t.cabinet.emailLogTitle}
           </h2>
         </div>
         {notifications.length === 0 ? (
-          <p className="mt-3 text-sm text-muted-foreground">Уведомлений пока нет.</p>
+          <p className="mt-3 text-sm text-muted-foreground">{t.cabinet.noNotifications}</p>
         ) : (
           <div className="mt-4 divide-y divide-border">
             {notifications.map((n) => (

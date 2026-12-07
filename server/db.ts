@@ -274,13 +274,15 @@ const POSTGRES_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS countries (
     id SERIAL PRIMARY KEY,
     iso TEXT NOT NULL UNIQUE,
-    name_ru TEXT NOT NULL
+    name_ru TEXT NOT NULL,
+    name_en TEXT
   );
 
   CREATE TABLE IF NOT EXISTS cities (
     id SERIAL PRIMARY KEY,
     country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
     name_ru TEXT NOT NULL,
+    name_en TEXT,
     lat DOUBLE PRECISION NOT NULL,
     lng DOUBLE PRECISION NOT NULL,
     UNIQUE(country_id, name_ru)
@@ -519,13 +521,15 @@ const SQLITE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS countries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     iso TEXT NOT NULL UNIQUE,
-    name_ru TEXT NOT NULL
+    name_ru TEXT NOT NULL,
+    name_en TEXT
   );
 
   CREATE TABLE IF NOT EXISTS cities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     country_id INTEGER NOT NULL REFERENCES countries(id) ON DELETE CASCADE,
     name_ru TEXT NOT NULL,
+    name_en TEXT,
     lat REAL NOT NULL,
     lng REAL NOT NULL,
     UNIQUE(country_id, name_ru)
@@ -734,10 +738,20 @@ const SQLITE_SCHEMA_SQL = `
 export async function initSchema(): Promise<void> {
   if (currentMode === 'postgres' && pgPool) {
     await pgPool.query(POSTGRES_SCHEMA_SQL);
+    await pgPool.query(`
+      ALTER TABLE countries ADD COLUMN IF NOT EXISTS name_en TEXT;
+      ALTER TABLE cities ADD COLUMN IF NOT EXISTS name_en TEXT;
+    `);
     return;
   }
   if (currentMode === 'sqlite' && sqliteDb) {
     sqliteDb.exec(SQLITE_SCHEMA_SQL);
+    for (const table of ['countries', 'cities']) {
+      const cols = sqliteDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{name: string}>;
+      if (!cols.some((c) => c.name === 'name_en')) {
+        sqliteDb.exec(`ALTER TABLE ${table} ADD COLUMN name_en TEXT;`);
+      }
+    }
   }
 }
 
@@ -838,6 +852,10 @@ export async function activatePostgresAndWriteEnv(
   try {
     await nextPool.query('SELECT 1');
     await nextPool.query(POSTGRES_SCHEMA_SQL);
+    await nextPool.query(`
+      ALTER TABLE countries ADD COLUMN IF NOT EXISTS name_en TEXT;
+      ALTER TABLE cities ADD COLUMN IF NOT EXISTS name_en TEXT;
+    `);
   } catch (err) {
     await nextPool.end().catch(() => undefined);
     throw err;
