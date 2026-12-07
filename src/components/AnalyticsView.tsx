@@ -140,7 +140,7 @@ export const AnalyticsView: React.FC<{
               aria-label="Фильтр по мероприятию"
               value={selectedEventId}
               onChange={(e) => setSelectedEventId(e.target.value)}
-              className="w-auto min-h-[36px] text-xs font-medium"
+              className="w-full sm:w-auto sm:max-w-xs min-w-0 min-h-[36px] text-xs font-medium"
             >
               <option value="">Все доступные мероприятия</option>
               {data.events.map((ev) => (

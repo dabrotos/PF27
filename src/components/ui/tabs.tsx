@@ -7,7 +7,7 @@ const TabsList = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivEl
       ref={ref}
       role="tablist"
       className={cn(
-        'inline-flex flex-wrap items-center gap-1 rounded-full border border-white/60 dark:border-white/30 bg-white/50 dark:bg-white/12 backdrop-blur-2xl p-1 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45)]',
+        'flex w-full max-w-full flex-wrap items-center gap-1.5 rounded-[22px] sm:rounded-[26px] border border-white/60 dark:border-white/30 bg-white/50 dark:bg-white/12 backdrop-blur-2xl p-1.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45)] overflow-hidden',
         className,
       )}
       {...props}
@@ -29,7 +29,7 @@ const TabsTrigger = React.forwardRef<HTMLButtonElement, TabsTriggerProps>(
       aria-selected={active}
       data-state={active ? 'active' : 'inactive'}
       className={cn(
-        'inline-flex min-h-[36px] items-center justify-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold whitespace-nowrap transition-all duration-200 cursor-pointer',
+        'inline-flex min-h-[38px] max-w-full min-w-0 items-center justify-center gap-1.5 rounded-[16px] sm:rounded-full px-3 sm:px-4 py-1.5 text-xs font-semibold text-center whitespace-normal break-words leading-snug transition-all duration-200 cursor-pointer [&_svg]:shrink-0',
         active
           ? 'bg-primary text-primary-foreground shadow-[inset_0_1px_1px_rgba(255,255,255,0.45),0_6px_16px_-4px_rgba(255,95,0,0.4)]'
           : 'text-muted-foreground hover:text-foreground hover:bg-white/45 dark:hover:bg-white/12',

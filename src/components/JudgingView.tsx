@@ -237,7 +237,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
       ) : (
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
+            <div className="min-w-0">
               <label className="block text-xs font-semibold text-muted-foreground mb-1">
                 Мероприятие
               </label>
@@ -253,7 +253,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                 ))}
               </Select>
             </div>
-            <div>
+            <div className="min-w-0">
               <label className="block text-xs font-semibold text-muted-foreground mb-1">
                 Этап ({currentStage ? METRIC_LABELS[currentStage.metric_type] : ''})
               </label>

@@ -175,7 +175,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
         <div className="mt-6 space-y-5">
           {!user && (
             <div className="rounded-xl border border-border bg-muted/50 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-foreground">
                   Данные для автоматического создания личного кабинета
                 </span>
@@ -255,7 +255,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
 
                 {field.type === 'phone' && (
                   <div className="space-y-1.5">
-                    <div className="flex gap-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
                       <Select
                         aria-label="Код страны"
                         onChange={(e) => {
@@ -264,7 +264,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                             setValues({...values, [field.id]: `${code} `});
                           }
                         }}
-                        className="w-36 shrink-0 text-xs font-mono"
+                        className="w-full sm:w-40 shrink-0 text-xs font-mono"
                       >
                         <option value="">Код страны</option>
                         {phoneCodes.map((pc) => (
@@ -278,7 +278,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                         value={val}
                         onChange={(e) => setValues({...values, [field.id]: e.target.value})}
                         placeholder="+7 (999) 123-45-67"
-                        className="font-mono"
+                        className="font-mono min-w-0 flex-1"
                       />
                     </div>
                   </div>
@@ -345,20 +345,20 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                 )}
 
                 {field.type === 'radio' && (
-                  <div className="flex flex-wrap gap-3">
+                  <div className="flex flex-wrap gap-2.5">
                     {options.map((opt) => (
                       <label
                         key={opt}
-                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-card dark:bg-secondary/60 px-3 py-2 text-xs font-medium text-foreground cursor-pointer"
+                        className="inline-flex max-w-full min-w-0 items-center gap-2 rounded-lg border border-border bg-card dark:bg-secondary/60 px-3 py-2 text-xs font-medium text-foreground cursor-pointer break-words"
                       >
                         <input
                           type="radio"
                           name={`field-${field.id}`}
                           checked={val === opt}
                           onChange={() => setValues({...values, [field.id]: opt})}
-                          className="accent-primary"
+                          className="accent-primary shrink-0"
                         />
-                        {opt}
+                        <span className="min-w-0 break-words">{opt}</span>
                       </label>
                     ))}
                   </div>
@@ -375,6 +375,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
                           type="button"
                           size="sm"
                           variant={isOn ? 'default' : 'outline'}
+                          className="max-w-full whitespace-normal text-left h-auto py-1.5"
                           onClick={() => {
                             const next = isOn
                               ? selected.filter((s) => s !== opt)
@@ -434,12 +435,12 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
               </div>
             )}
             {!teamLookup.found && teamName.trim() && !inviteContext && (
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground/90 cursor-pointer">
+              <label className="flex items-start gap-2.5 text-xs font-medium text-foreground/90 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={isCaptain}
                   onChange={(e) => setIsCaptain(e.target.checked)}
-                  className="h-4 w-4 rounded border-border accent-primary"
+                  className="mt-0.5 h-4 w-4 shrink-0 rounded border-border accent-primary"
                 />
                 <span>Я капитан этой команды (смогу генерировать инвайт-ссылки и управлять составом)</span>
               </label>

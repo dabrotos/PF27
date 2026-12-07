@@ -28,11 +28,11 @@ const DialogContent = React.forwardRef<
 >(({className, children, ...props}, ref) => (
   <DialogPortal>
     <DialogOverlay />
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
-          'relative w-full max-w-lg rounded-[28px] border border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/75 backdrop-blur-2xl liquid-glass p-6 sm:p-8 text-card-foreground my-auto max-h-[92vh] overflow-y-auto focus:outline-none',
+          'relative w-full max-w-lg rounded-[28px] border border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/75 backdrop-blur-2xl liquid-glass p-5 sm:p-8 text-card-foreground my-auto max-h-[92vh] overflow-y-auto overflow-x-hidden focus:outline-none',
           className,
         )}
         {...props}

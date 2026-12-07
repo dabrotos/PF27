@@ -203,7 +203,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
 
       {currentEvent && (
         <Card variant="framed" className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-          <div className="text-xs text-muted-foreground">
+          <div className="min-w-0 text-xs text-muted-foreground">
             <span className="font-semibold text-foreground">{currentEvent.title}</span> ·{' '}
             {FORMAT_LABELS[currentEvent.format]} · {currentEvent.city_name} ·{' '}
             <span className="font-mono tabular-nums">{formatDateRu(currentEvent.start_date)}</span>

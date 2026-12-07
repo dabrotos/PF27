@@ -2,7 +2,7 @@ import * as React from 'react';
 import {cn} from '../../lib/utils';
 
 const inputBaseClass =
-  'flex w-full rounded-2xl border border-slate-900/15 dark:border-white/25 bg-white/70 dark:bg-white/12 backdrop-blur-xl px-4 py-2 text-sm text-foreground placeholder:text-muted-foreground/75 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4)] transition-all duration-200 focus:border-primary focus:bg-white/85 dark:focus:bg-white/18 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60';
+  'flex w-full min-w-0 max-w-full rounded-2xl border border-slate-900/15 dark:border-white/25 bg-white/70 dark:bg-white/12 backdrop-blur-xl px-4 py-2 text-sm text-foreground placeholder:text-muted-foreground/75 shadow-[inset_0_1px_1px_rgba(255,255,255,0.4)] transition-all duration-200 focus:border-primary focus:bg-white/85 dark:focus:bg-white/18 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60';
 
 const Input = React.forwardRef<
   HTMLInputElement,

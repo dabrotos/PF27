@@ -619,7 +619,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       ) : (
         <>
           <Card className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4">
-            <div className="flex-1">
+            <div className="flex-1 min-w-0">
               <label className="block text-xs font-semibold text-muted-foreground mb-1">
                 Управляемое мероприятие
               </label>
@@ -636,7 +636,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               </Select>
             </div>
             {eventDetail && (
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <Button
                   type="button"
                   variant="outline"
@@ -781,9 +781,9 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   {fields.map((f) => (
                     <div
                       key={f.id}
-                      className="flex items-center justify-between gap-3 py-3 text-sm"
+                      className="flex flex-wrap items-start justify-between gap-3 py-3 text-sm"
                     >
-                      <div>
+                      <div className="min-w-0 flex-1 break-words">
                         <div className="font-semibold text-foreground">
                           {f.label}{' '}
                           {f.required ? <span className="text-brand">*</span> : null}
@@ -799,7 +799,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeleteField(f.id)}
-                        className="text-xs text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                        className="shrink-0 text-xs text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         Удалить
@@ -902,8 +902,8 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 </h2>
                 <div className="mt-4 divide-y divide-border">
                   {stages.map((st) => (
-                    <div key={st.id} className="flex items-center justify-between py-3 text-sm">
-                      <div>
+                    <div key={st.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+                      <div className="min-w-0 flex-1 break-words">
                         <span className="font-mono text-xs text-muted-foreground mr-2">
                           0{st.stage_order}.
                         </span>
@@ -912,7 +912,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                           {METRIC_LABELS[st.metric_type]} · Судей: {st.judges_count}
                         </div>
                       </div>
-                      <span className="text-xs font-semibold text-muted-foreground">
+                      <span className="shrink-0 text-xs font-semibold text-muted-foreground">
                         {st.status === 'published' ? 'Опубликован' : 'Активен'}
                       </span>
                     </div>
@@ -1002,7 +1002,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {app.status !== 'accepted' && (
                         <Button
                           type="button"
@@ -1043,9 +1043,9 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   {staff.map((st) => (
                     <div
                       key={st.id}
-                      className="flex items-center justify-between py-3 text-sm"
+                      className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
                     >
-                      <div>
+                      <div className="min-w-0 flex-1 break-words">
                         <div className="font-semibold text-foreground">
                           {st.full_name} ({st.email})
                         </div>
@@ -1057,7 +1057,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                         <button
                           type="button"
                           onClick={() => handleRemoveStaff(st.id)}
-                          className="text-xs font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                          className="shrink-0 text-xs font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
                         >
                           Отозвать
                         </button>

@@ -55,12 +55,12 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="sticky top-4 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6">
-      <div className="liquid-glass flex h-14 items-center justify-between gap-2 sm:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-3 sm:px-4 backdrop-blur-2xl">
+      <div className="liquid-glass flex h-14 items-center justify-between gap-2 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-3 sm:px-4 backdrop-blur-2xl">
         {/* Logo */}
         <button
           type="button"
           onClick={() => onNavigate('catalog')}
-          className="inline-flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-1"
+          className="inline-flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-1"
         >
           <img
             src="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
@@ -71,7 +71,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         {/* Section Links */}
-        <nav className="hidden md:flex items-center gap-4 lg:gap-5 text-[13px] font-medium text-muted-foreground">
+        <nav className="hidden md:flex items-center gap-3 lg:gap-5 text-xs lg:text-[13px] font-medium text-muted-foreground min-w-0">
           {navItems.map((item) => {
             const active =
               currentView === item.id ||
@@ -95,8 +95,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         </nav>
 
         {/* Search + Theme + Profile */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="relative hidden sm:flex items-center">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
+          <div className="relative hidden sm:flex md:hidden lg:flex items-center">
             <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-muted-foreground" />
             <input
               type="search"
@@ -109,7 +109,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               }}
               placeholder="Поиск событий..."
               aria-label="Поиск по порталу"
-              className="h-9 w-36 lg:w-48 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all focus:w-48 lg:focus:w-56 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
+              className="h-9 w-36 lg:w-44 xl:w-48 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all focus:w-44 xl:focus:w-56 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
             />
           </div>
 
@@ -120,7 +120,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'}
             title={theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}
-            className="h-9 w-9"
+            className="h-9 w-9 shrink-0"
           >
             {theme === 'dark' ? (
               <Sun className="h-4 w-4 text-primary" />
@@ -133,7 +133,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             variant="default"
             onClick={user ? () => onNavigate('cabinet') : onOpenAuth}
-            className="h-9 min-h-[36px] max-w-[150px] px-3.5"
+            className="h-9 min-h-[36px] max-w-[118px] sm:max-w-[150px] px-3 sm:px-3.5"
           >
             <User className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
@@ -171,26 +171,28 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   ];
 
   return (
-    <nav
-      aria-label="Мобильная навигация"
-      className="liquid-glass fixed bottom-3 left-4 right-4 z-40 grid h-14 grid-cols-4 rounded-full border border-white/65 dark:border-white/30 bg-white/70 dark:bg-white/15 px-2 backdrop-blur-2xl md:hidden"
-    >
-      {tabs.map((tab) => {
-        const active = currentView === tab.id;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => onNavigate(tab.id)}
-            className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer rounded-full ${
-              active ? 'text-brand font-semibold' : 'text-muted-foreground'
-            }`}
-          >
-            {tab.icon}
-            <span className="whitespace-nowrap">{tab.label}</span>
-          </button>
-        );
-      })}
-    </nav>
+    <div className="pointer-events-none fixed bottom-3 inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 md:hidden">
+      <nav
+        aria-label="Мобильная навигация"
+        className="pointer-events-auto liquid-glass grid h-14 w-full grid-cols-4 rounded-full border border-white/65 dark:border-white/30 bg-white/70 dark:bg-white/15 px-1.5 backdrop-blur-2xl"
+      >
+        {tabs.map((tab) => {
+          const active = currentView === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => onNavigate(tab.id)}
+              className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-[10px] sm:text-[11px] font-medium transition-colors cursor-pointer rounded-full ${
+                active ? 'text-brand font-semibold' : 'text-muted-foreground'
+              }`}
+            >
+              {tab.icon}
+              <span className="max-w-full truncate">{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
   );
 };

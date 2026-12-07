@@ -166,8 +166,8 @@ export function SetupWizardView({
               alt="PlaceFest"
               className="h-12 w-12 rounded-2xl object-cover bg-white shadow-sm"
             />
-            <div>
-              <div className="flex items-center gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
                   Установка PlaceFest
                 </h1>

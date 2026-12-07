@@ -287,13 +287,13 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           <div className="text-xs text-foreground">
             <strong>Подтвердите email:</strong> введите код из уведомления ниже.
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               type="text"
               value={verifyCode}
               onChange={(e) => setVerifyCode(e.target.value)}
               placeholder="Код подтверждения"
-              className="min-h-[34px] w-44 py-1 text-xs font-mono"
+              className="min-h-[36px] min-w-[140px] flex-1 sm:flex-none sm:w-44 py-1 text-xs font-mono"
             />
             <Button type="submit" size="sm">
               Подтвердить
@@ -585,7 +585,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                           key={inv.id}
                           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs"
                         >
-                          <div className="font-mono text-foreground">
+                          <div className="min-w-0 break-all font-mono text-foreground">
                             {inv.token} · Использовано: {inv.used_count}/{inv.usage_limit} · до{' '}
                             {formatDateRu(inv.expires_at)}
                           </div>
@@ -595,7 +595,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                               navigator.clipboard?.writeText(url);
                               setFeedback(`Ссылка скопирована: ${url}`);
                             }}
-                            className="inline-flex items-center gap-1 font-semibold text-brand hover:underline cursor-pointer"
+                            className="shrink-0 inline-flex items-center gap-1 font-semibold text-brand hover:underline cursor-pointer"
                           >
                             <Copy className="h-3.5 w-3.5" />
                             Копировать ссылку
@@ -624,12 +624,12 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           <div className="mt-4 divide-y divide-border">
             {notifications.map((n) => (
               <div key={n.id} className="py-3 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-foreground flex items-center gap-1.5">
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground flex items-center gap-1.5 min-w-0 break-words">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                     {n.subject}
                   </span>
-                  <span className="text-xs font-mono text-muted-foreground tabular-nums">
+                  <span className="shrink-0 text-xs font-mono text-muted-foreground tabular-nums">
                     {n.sent_at.slice(0, 16).replace('T', ' ')}
                   </span>
                 </div>

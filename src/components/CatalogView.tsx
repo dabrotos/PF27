@@ -200,20 +200,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               Place<span className="text-brand">Fest</span>
             </h1>
 
-            <div className="flex items-center gap-5 text-xs">
+            <div className="flex flex-wrap items-center gap-4 sm:gap-5 text-xs">
               <div>
                 <div className="text-muted-foreground">Событий</div>
                 <div className="font-mono text-lg font-bold text-foreground tabular-nums">
                   {loading ? '—' : liveMetrics.eventsCount}
                 </div>
               </div>
-              <div className="border-l border-slate-900/12 dark:border-white/20 pl-5">
+              <div className="border-l border-slate-900/12 dark:border-white/20 pl-4 sm:pl-5">
                 <div className="text-muted-foreground">Городов</div>
                 <div className="font-mono text-lg font-bold text-foreground tabular-nums">
                   {loading ? '—' : liveMetrics.citiesCount}
                 </div>
               </div>
-              <div className="border-l border-slate-900/12 dark:border-white/20 pl-5">
+              <div className="border-l border-slate-900/12 dark:border-white/20 pl-4 sm:pl-5">
                 <div className="text-muted-foreground">Заявок</div>
                 <div className="font-mono text-lg font-bold text-brand tabular-nums">
                   {loading ? '—' : liveMetrics.appsCount}
@@ -343,35 +343,37 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenStandings(spotlight?.id || 1)}
-                className="flex items-center justify-between rounded-2xl border border-white/60 dark:border-white/20 bg-white/45 dark:bg-white/10 px-4 py-3 text-xs font-medium text-foreground transition-colors hover:bg-white/75 dark:hover:bg-white/20 cursor-pointer"
+                className="flex items-center justify-between gap-2 rounded-2xl border border-white/60 dark:border-white/20 bg-white/45 dark:bg-white/10 px-4 py-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-white/75 dark:hover:bg-white/20 cursor-pointer"
               >
-                <span className="inline-flex items-center gap-2.5">
-                  <Trophy className="h-4 w-4 text-brand" />
-                  Сводные таблицы и итоги
+                <span className="inline-flex min-w-0 items-center gap-2.5">
+                  <Trophy className="h-4 w-4 shrink-0 text-brand" />
+                  <span className="truncate">Сводные таблицы и итоги</span>
                 </span>
-                <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" />
+                <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               </button>
               <button
                 type="button"
                 onClick={() => setDisplayMode(displayMode === 'map' ? 'list' : 'map')}
-                className="flex items-center justify-between rounded-2xl border border-white/60 dark:border-white/20 bg-white/45 dark:bg-white/10 px-4 py-3 text-xs font-medium text-foreground transition-colors hover:bg-white/75 dark:hover:bg-white/20 cursor-pointer"
+                className="flex items-center justify-between gap-2 rounded-2xl border border-white/60 dark:border-white/20 bg-white/45 dark:bg-white/10 px-4 py-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-white/75 dark:hover:bg-white/20 cursor-pointer"
               >
-                <span className="inline-flex items-center gap-2.5">
-                  <Compass className="h-4 w-4 text-brand" />
-                  {displayMode === 'map' ? 'Показать ленту событий' : 'Открыть карту городов'}
+                <span className="inline-flex min-w-0 items-center gap-2.5">
+                  <Compass className="h-4 w-4 shrink-0 text-brand" />
+                  <span className="truncate">
+                    {displayMode === 'map' ? 'Показать ленту событий' : 'Открыть карту городов'}
+                  </span>
                 </span>
-                <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" />
+                <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               </button>
               <button
                 type="button"
                 onClick={onOpenCabinet}
-                className="flex items-center justify-between rounded-2xl border border-white/60 dark:border-white/20 bg-white/45 dark:bg-white/10 px-4 py-3 text-xs font-medium text-foreground transition-colors hover:bg-white/75 dark:hover:bg-white/20 cursor-pointer"
+                className="flex items-center justify-between gap-2 rounded-2xl border border-white/60 dark:border-white/20 bg-white/45 dark:bg-white/10 px-4 py-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-white/75 dark:hover:bg-white/20 cursor-pointer"
               >
-                <span className="inline-flex items-center gap-2.5">
-                  <User className="h-4 w-4 text-brand" />
-                  Личный кабинет и заявки
+                <span className="inline-flex min-w-0 items-center gap-2.5">
+                  <User className="h-4 w-4 shrink-0 text-brand" />
+                  <span className="truncate">Личный кабинет и заявки</span>
                 </span>
-                <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" />
+                <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
               </button>
             </div>
           </Card>
@@ -427,10 +429,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </div>
           </div>
 
-          <TabsList className="self-start lg:self-auto shrink-0">
+          <TabsList className="w-full sm:w-auto grid grid-cols-2 sm:inline-flex self-start lg:self-auto shrink-0 rounded-full">
             <TabsTrigger
               active={displayMode === 'list'}
               onClick={() => setDisplayMode('list')}
+              className="rounded-full"
             >
               <List className="h-4 w-4" />
               Лента
@@ -438,6 +441,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             <TabsTrigger
               active={displayMode === 'map'}
               onClick={() => setDisplayMode('map')}
+              className="rounded-full"
             >
               <MapIcon className="h-4 w-4" />
               Карта городов

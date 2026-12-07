@@ -152,7 +152,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                 src={event.image_url}
                 alt={event.title}
                 referrerPolicy="no-referrer"
-                className="h-64 lg:h-full w-full object-cover"
+                className="h-72 sm:h-80 lg:h-full w-full object-cover"
               />
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/90 via-[#121316]/30 to-transparent" />
             </>
@@ -188,7 +188,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
           )}
 
           <div className="pointer-events-none absolute bottom-5 left-5 right-5 flex flex-wrap items-end justify-between gap-3">
-            <div className="text-xs text-slate-100">
+            <div className="min-w-0 text-xs text-slate-100">
               <div className="font-semibold text-[#FF6E1A]">
                 {FORMAT_LABELS[event.format]}
               </div>
@@ -196,7 +196,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                 {event.city_name}, {event.country_name}
               </div>
             </div>
-            <div className="text-right font-mono text-xs text-white tabular-nums">
+            <div className="text-left sm:text-right font-mono text-xs text-white tabular-nums">
               <div>
                 {formatDateRu(event.start_date)} — {formatDateRu(event.end_date)}
               </div>
@@ -351,11 +351,11 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                 key={st.id}
                 className="flex flex-wrap items-center justify-between gap-2 py-3.5 text-sm"
               >
-                <div className="flex items-start gap-3">
-                  <span className="mt-0.5 font-mono text-xs font-semibold text-muted-foreground tabular-nums">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <span className="mt-0.5 shrink-0 font-mono text-xs font-semibold text-muted-foreground tabular-nums">
                     {String(st.stage_order).padStart(2, '0')}
                   </span>
-                  <div>
+                  <div className="min-w-0 break-words">
                     <div className="flex items-center gap-2">
                       {st.status === 'active' && (
                         <span
@@ -371,7 +371,7 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   </div>
                 </div>
                 <span
-                  className={`text-xs font-semibold ${
+                  className={`shrink-0 text-xs font-semibold ${
                     st.status === 'published'
                       ? 'text-emerald-700 dark:text-emerald-400'
                       : st.status === 'active'
@@ -391,11 +391,11 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         </Card>
 
         <Card variant="framed" className="lg:col-span-5 p-6">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-foreground">
               Команды ({teams.length})
             </h2>
-            <span className="text-xs text-muted-foreground inline-flex items-center gap-1">
+            <span className="text-xs text-muted-foreground inline-flex items-center gap-1 shrink-0">
               <MapPin className="h-3.5 w-3.5 text-brand" />
               {event.city_name}
             </span>
@@ -409,15 +409,15 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
               {teams.map((tm) => (
                 <div
                   key={tm.id}
-                  className="flex items-center justify-between py-3 text-sm"
+                  className="flex items-center justify-between gap-3 py-3 text-sm"
                 >
-                  <div>
+                  <div className="min-w-0 break-words">
                     <div className="font-semibold text-foreground">{tm.name}</div>
                     <div className="text-xs text-muted-foreground">
                       Капитан: {tm.captain_name}
                     </div>
                   </div>
-                  <div className="text-xs font-mono text-foreground/80 tabular-nums inline-flex items-center gap-1">
+                  <div className="shrink-0 text-xs font-mono text-foreground/80 tabular-nums inline-flex items-center gap-1">
                     <Users className="h-3.5 w-3.5 text-muted-foreground" />
                     {tm.members_count}/{event.team_limit}
                   </div>

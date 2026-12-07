@@ -192,7 +192,7 @@ export default function App() {
         />
       )}
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 sm:px-6 pt-8 sm:pt-10 pb-24 md:pb-12">
+      <main className="mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 pt-8 sm:pt-10 pb-24 md:pb-12">
         {!setupChecked && (
           <div className="py-24 text-center text-sm text-muted-foreground">
             Загрузка PlaceFest...
@@ -331,8 +331,8 @@ export default function App() {
         )}
       </main>
 
-      <footer className="hidden md:block mx-auto w-full max-w-6xl px-6 pb-8">
-        <div className="liquid-glass flex flex-wrap items-center justify-between gap-4 rounded-[28px] border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-6 py-4 text-xs text-muted-foreground backdrop-blur-2xl">
+      <footer className="relative hidden md:block mx-auto w-full max-w-6xl px-4 sm:px-6 pb-8">
+        <div className="liquid-glass w-full flex flex-wrap items-center justify-between gap-4 rounded-[28px] border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-4 sm:px-6 py-4 text-xs text-muted-foreground backdrop-blur-2xl">
           <div className="flex items-center gap-3">
             <span className="inline-flex items-center gap-2 font-bold tracking-tight text-foreground">
               <img
