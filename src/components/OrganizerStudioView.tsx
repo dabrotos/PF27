@@ -453,7 +453,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       )}
 
       {creatingNew ? (
-        <Card className="p-6">
+        <Card key="create-new-event" className="p-6 animate-ios-tab">
           <form onSubmit={handleCreateEvent} className="space-y-5">
             <h2 className="text-lg font-bold text-foreground">{t.organizer.newEventTitle}</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -674,6 +674,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
             ))}
           </TabsList>
 
+          <div key={activeSubTab} className="animate-ios-tab">
           {eventDetail && activeSubTab === 'settings' && (
             <Card className="p-6">
               <form onSubmit={handleUpdateSettings} className="space-y-4">
@@ -1205,6 +1206,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               </form>
             </Card>
           )}
+          </div>
         </>
       )}
     </div>

@@ -6,6 +6,7 @@ import {
   CloudRain,
   CloudSnow,
   Compass,
+  Globe,
   List,
   Map as MapIcon,
   MapPin,
@@ -16,13 +17,15 @@ import {
   Users,
   Wind,
 } from 'lucide-react';
-import {motion} from 'motion/react';
-import React, {useEffect, useMemo, useRef, useState} from 'react';
+import React, {Suspense, lazy, useEffect, useMemo, useRef, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
 import type {DictionaryCity, DictionaryCountry, EventItem} from '../types';
 import {CityAutocomplete} from './CityAutocomplete';
-import {YandexCityMap} from './YandexCityMap';
+
+const YandexCityMap = lazy(() =>
+  import('./YandexCityMap').then((m) => ({default: m.YandexCityMap})),
+);
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
@@ -88,30 +91,55 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     Promise.all([
       apiRequest<{items: DictionaryCountry[]}>('/dictionaries/countries'),
       apiRequest<{items: DictionaryCity[]}>('/dictionaries/cities'),
-      apiRequest<{items: EventItem[]}>('/events'),
     ])
-      .then(([co, ci, evRes]) => {
+      .then(([co, ci]) => {
         setCountries(co.items);
         setCities(ci.items);
-        setAllEvents(evRes.items);
       })
       .catch(() => {});
   }, []);
 
+  const [debouncedSearch, setDebouncedSearch] = useState(searchQuery);
   useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(trimmed), 180);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError(null);
     const params = new URLSearchParams();
     if (countryId) params.set('country_id', countryId);
     if (cityId) params.set('city_id', cityId);
     if (format && format !== 'all') params.set('format', format);
-    if (searchQuery.trim()) params.set('q', searchQuery.trim());
+    if (debouncedSearch) params.set('q', debouncedSearch);
 
-    apiRequest<{items: EventItem[]}>(`/events?${params.toString()}`)
-      .then((res) => setEvents(res.items))
-      .catch((err) => setError(err.message || t.catalog.loadError))
-      .finally(() => setLoading(false));
-  }, [countryId, cityId, format, searchQuery, t.catalog.loadError]);
+    const qs = params.toString();
+    apiRequest<{items: EventItem[]}>(qs ? `/events?${qs}` : '/events')
+      .then((res) => {
+        if (cancelled) return;
+        setEvents(res.items);
+        if (!qs) {
+          setAllEvents(res.items);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err.message || t.catalog.loadError);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [countryId, cityId, format, debouncedSearch, t.catalog.loadError]);
 
   const liveMetrics = useMemo(() => {
     const uniqueCities = new Set(events.map((e) => e.city_name)).size;
@@ -237,6 +265,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   <img
                     src={spotlight.image_url}
                     alt={spotlight.title}
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     className="absolute inset-0 h-full w-full object-cover"
                   />
@@ -402,7 +431,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 className="min-h-[42px] pl-10"
               />
             </div>
-            <div className="md:col-span-3">
+            <div className="md:col-span-3 relative">
+              <Globe className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Select
                 aria-label={t.catalog.countryFilterAria}
                 value={countryId}
@@ -410,7 +440,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   setCountryId(e.target.value);
                   setCityId('');
                 }}
-                className="min-h-[42px]"
+                className="min-h-[42px] pl-10"
               >
                 <option value="">{t.catalog.allCountries}</option>
                 {countries.map((c) => (
@@ -539,16 +569,24 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 {t.catalog.mapPoints}: {events.length}
               </span>
             </div>
-            <YandexCityMap
-              events={events}
-              hoveredEventId={hoveredMapEventId}
-              onHoverEvent={(ev) => {
-                setHoveredMapEventId(ev ? ev.id : null);
-                if (ev) setSelectedWeatherEvent(ev);
-              }}
-              onSelectEvent={onSelectEvent}
-              isDark={isDark}
-            />
+            <Suspense
+              fallback={
+                <div className="flex h-[520px] items-center justify-center rounded-2xl border border-border/60 text-sm text-muted-foreground">
+                  {t.loadingApp}
+                </div>
+              }
+            >
+              <YandexCityMap
+                events={events}
+                hoveredEventId={hoveredMapEventId}
+                onHoverEvent={(ev) => {
+                  setHoveredMapEventId(ev ? ev.id : null);
+                  if (ev) setSelectedWeatherEvent(ev);
+                }}
+                onSelectEvent={onSelectEvent}
+                isDark={isDark}
+              />
+            </Suspense>
           </Card>
 
           <div className="lg:col-span-4 space-y-3 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1">
@@ -590,13 +628,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {events.map((ev, index) => (
-            <motion.div
+          {events.map((ev, idx) => (
+            <div
               key={ev.id}
-              initial={{opacity: 0, y: 8}}
-              animate={{opacity: 1, y: 0}}
-              transition={{duration: 0.18, delay: Math.min(index * 0.03, 0.15)}}
-              className="h-full"
+              className="feed-card-item h-full animate-ios-card"
+              style={{animationDelay: `${Math.min(idx, 8) * 32}ms`}}
               onMouseEnter={() => setSelectedWeatherEvent(ev)}
             >
               <Card
@@ -609,8 +645,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       <img
                         src={ev.image_url}
                         alt={ev.title}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        className="h-full w-full object-cover transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.03]"
                         onError={(e) => {
                           (e.currentTarget as HTMLImageElement).style.display = 'none';
                         }}
@@ -683,7 +721,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </div>
                 </div>
               </Card>
-            </motion.div>
+            </div>
           ))}
         </div>
       )}

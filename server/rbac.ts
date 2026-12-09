@@ -38,12 +38,22 @@ export async function getEventStaffRoles(
   return rows.map((r) => r.role_code);
 }
 
+export async function getGlobalStaffRoles(userId: number): Promise<string[]> {
+  const rows = await dbAll<{role_code: string}>(
+    `SELECT role_code FROM user_roles
+     WHERE user_id = ? AND scope = 'global'
+       AND role_code IN ('event_admin', 'organizer', 'judge', 'observer')`,
+    userId,
+  );
+  return rows.map((r) => r.role_code);
+}
+
 export async function getEffectiveEventAccess(
   userId: number | undefined,
   eventId: number,
 ): Promise<EffectiveEventAccess> {
-  const event = await dbGet<{allow_staff_participation: number}>(
-    `SELECT allow_staff_participation FROM events WHERE id = ?`,
+  const event = await dbGet<{allow_staff_participation: number; owner_id: number}>(
+    `SELECT allow_staff_participation, owner_id FROM events WHERE id = ?`,
     eventId,
   );
 
@@ -61,21 +71,36 @@ export async function getEffectiveEventAccess(
     };
   }
 
-  const [owner, staffRoles] = await Promise.all([
+  const [owner, eventStaffRoles, globalStaffRoles] = await Promise.all([
     isPortalOwner(userId),
     getEventStaffRoles(userId, eventId),
+    getGlobalStaffRoles(userId),
   ]);
-  const isEventAdmin = staffRoles.includes('event_admin');
-  const isJudge = staffRoles.includes('judge');
-  const isObserver = staffRoles.includes('observer');
+  const isCreator = Boolean(event && event.owner_id === userId);
+  const isEventAdmin =
+    eventStaffRoles.includes('event_admin') ||
+    globalStaffRoles.includes('event_admin') ||
+    isCreator;
+  const isJudge = eventStaffRoles.includes('judge') || globalStaffRoles.includes('judge');
+  const isObserver =
+    eventStaffRoles.includes('observer') || globalStaffRoles.includes('observer');
 
-  const hasEventStaffRole = staffRoles.length > 0;
+  const mergedRoles = Array.from(
+    new Set([
+      ...eventStaffRoles,
+      ...(globalStaffRoles.filter((r): r is StaffRoleCode =>
+        r === 'event_admin' || r === 'judge' || r === 'observer',
+      )),
+    ]),
+  );
+
+  const hasEventStaffRole = eventStaffRoles.length > 0;
   const allowStaffParticipation = Boolean(event?.allow_staff_participation);
   const staffConflictBlocked = hasEventStaffRole && !allowStaffParticipation;
 
   return {
     isOwner: owner,
-    staffRoles,
+    staffRoles: mergedRoles,
     canManageEvent: owner || isEventAdmin,
     canJudge: owner || isEventAdmin || isJudge,
     canObserve: owner || isEventAdmin || isJudge || isObserver,

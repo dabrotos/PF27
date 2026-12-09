@@ -34,7 +34,7 @@ const Select = React.forwardRef<
   React.SelectHTMLAttributes<HTMLSelectElement>
 >(({className, children, ...props}, ref) => (
   <select
-    className={cn(inputBaseClass, 'min-h-[40px] cursor-pointer', className)}
+    className={cn(inputBaseClass, 'liquid-select min-h-[40px] pr-9 cursor-pointer', className)}
     ref={ref}
     {...props}
   >
@@ -43,4 +43,4 @@ const Select = React.forwardRef<
 ));
 Select.displayName = 'Select';
 
-export {Input, Textarea, Select, inputBaseClass};
+export {Input, Textarea, Select};

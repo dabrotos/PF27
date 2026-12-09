@@ -1,5 +1,6 @@
 import {
   BarChart3,
+  ChevronLeft,
   ClipboardList,
   Compass,
   Gavel,
@@ -20,9 +21,13 @@ import {Button} from './ui/button';
 interface TopBarProps {
   currentView: AppView;
   onNavigate: (view: AppView) => void;
+  canGoBack?: boolean;
+  onBack?: () => void;
   user: AuthUser | null;
   isOwner: boolean;
-  hasStaffAccess: boolean;
+  hasOrganizerAccess: boolean;
+  hasJudgingAccess: boolean;
+  hasAnalyticsAccess: boolean;
   onOpenAuth: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
@@ -33,9 +38,13 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   currentView,
   onNavigate,
+  canGoBack = false,
+  onBack,
   user,
   isOwner,
-  hasStaffAccess,
+  hasOrganizerAccess,
+  hasJudgingAccess,
+  hasAnalyticsAccess,
   onOpenAuth,
   theme,
   onToggleTheme,
@@ -48,31 +57,43 @@ export const TopBar: React.FC<TopBarProps> = ({
     {id: 'catalog', label: t.nav.catalog},
     {id: 'standings', label: t.nav.standings},
     {id: 'cabinet', label: t.nav.cabinet},
-    ...(hasStaffAccess || isOwner || user
-      ? [{id: 'organizer' as AppView, label: t.nav.organizer}]
+    ...(hasOrganizerAccess ? [{id: 'organizer' as AppView, label: t.nav.organizer}] : []),
+    ...(hasJudgingAccess && !isOwner
+      ? [{id: 'judging' as AppView, label: t.nav.judging}]
       : []),
-    ...(hasStaffAccess || isOwner
-      ? [{id: 'analytics' as AppView, label: t.nav.analytics}]
-      : []),
+    ...(hasAnalyticsAccess ? [{id: 'analytics' as AppView, label: t.nav.analytics}] : []),
     ...(isOwner ? [{id: 'admin' as AppView, label: t.nav.admin}] : []),
-  ].slice(0, 5) as Array<{id: AppView; label: string}>;
+  ].slice(0, 6) as Array<{id: AppView; label: string}>;
 
   return (
     <header className="sticky top-4 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6">
       <div className="liquid-glass flex h-14 items-center justify-between gap-2 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-3 sm:px-4 backdrop-blur-2xl">
-        {/* Logo */}
-        <button
-          type="button"
-          onClick={() => onNavigate('catalog')}
-          className="inline-flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-1"
-        >
-          <img
-            src="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
-            alt="PlaceFest"
-            className="h-7 w-7 rounded-full object-cover shrink-0 bg-white ring-1 ring-black/10"
-          />
-          <span>PlaceFest</span>
-        </button>
+        {/* Logo & Mobile/Tablet Contextual Back */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {canGoBack && onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label={t.nav.swipeBackHint}
+              title={t.nav.swipeBackHint}
+              className="inline-flex lg:hidden h-9 w-9 items-center justify-center rounded-full border border-white/60 dark:border-white/25 bg-white/55 dark:bg-white/12 text-foreground hover:bg-white/80 dark:hover:bg-white/20 ios-press cursor-pointer shrink-0"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate('catalog')}
+            className="inline-flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-1 ios-press"
+          >
+            <img
+              src="/logo.png"
+              alt="PlaceFest"
+              className="h-7 w-7 rounded-full object-cover shrink-0 bg-white ring-1 ring-black/10"
+            />
+            <span>PlaceFest</span>
+          </button>
+        </div>
 
         {/* Section Links */}
         <nav className="hidden md:flex items-center gap-3 lg:gap-4 text-xs lg:text-[13px] font-medium text-muted-foreground min-w-0">
@@ -80,7 +101,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             const active =
               currentView === item.id ||
               (item.id === 'catalog' && currentView === 'event_detail') ||
-              (item.id === 'organizer' && currentView === 'judging');
+              (item.id === 'organizer' &&
+                currentView === 'judging' &&
+                !navItems.some((n) => n.id === 'judging'));
             return (
               <button
                 key={item.id}
@@ -166,44 +189,56 @@ export const TopBar: React.FC<TopBarProps> = ({
 interface MobileBottomNavProps {
   currentView: AppView;
   onNavigate: (view: AppView) => void;
-  hasStaffAccess: boolean;
   isOwner: boolean;
+  hasOrganizerAccess: boolean;
+  hasJudgingAccess: boolean;
 }
 
 export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   currentView,
   onNavigate,
-  hasStaffAccess,
   isOwner,
+  hasOrganizerAccess,
+  hasJudgingAccess,
 }) => {
   const {t} = useLanguage();
+
+  const roleTab = isOwner
+    ? {id: 'admin' as AppView, label: t.nav.admin, icon: <ShieldCheck className="h-4 w-4" />}
+    : hasOrganizerAccess
+      ? {id: 'organizer' as AppView, label: t.nav.organizer, icon: <BarChart3 className="h-4 w-4" />}
+      : hasJudgingAccess
+        ? {id: 'judging' as AppView, label: t.nav.judging, icon: <Gavel className="h-4 w-4" />}
+        : null;
 
   const tabs: Array<{id: AppView; label: string; icon: React.ReactNode}> = [
     {id: 'catalog', label: t.nav.catalog, icon: <Compass className="h-4 w-4" />},
     {id: 'standings', label: t.nav.standings, icon: <Trophy className="h-4 w-4" />},
     {id: 'cabinet', label: t.nav.cabinet, icon: <ClipboardList className="h-4 w-4" />},
-    isOwner
-      ? {id: 'admin', label: t.nav.admin, icon: <ShieldCheck className="h-4 w-4" />}
-      : hasStaffAccess
-        ? {id: 'judging', label: t.nav.judging, icon: <Gavel className="h-4 w-4" />}
-        : {id: 'organizer', label: t.nav.eventsMobile, icon: <BarChart3 className="h-4 w-4" />},
+    ...(roleTab ? [roleTab] : []),
   ];
 
   return (
     <div className="pointer-events-none fixed bottom-3 inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 md:hidden">
       <nav
         aria-label={t.nav.mobileNavAria}
-        className="pointer-events-auto liquid-glass grid h-14 w-full grid-cols-4 rounded-full border border-white/65 dark:border-white/30 bg-white/70 dark:bg-white/15 px-1.5 backdrop-blur-2xl"
+        className={`pointer-events-auto liquid-glass grid h-14 w-full ${
+          tabs.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
+        } rounded-full border border-white/65 dark:border-white/30 bg-white/70 dark:bg-white/15 px-1.5 backdrop-blur-2xl`}
       >
         {tabs.map((tab) => {
-          const active = currentView === tab.id;
+          const active =
+            currentView === tab.id ||
+            (tab.id === 'catalog' && currentView === 'event_detail');
           return (
             <button
               key={tab.id}
               type="button"
               onClick={() => onNavigate(tab.id)}
-              className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-[10px] sm:text-[11px] font-medium transition-colors cursor-pointer rounded-full ${
-                active ? 'text-brand font-semibold' : 'text-muted-foreground'
+              className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-[10px] sm:text-[11px] font-medium transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ios-press cursor-pointer rounded-full ${
+                active
+                  ? 'bg-primary/14 text-brand font-semibold scale-[1.02]'
+                  : 'text-muted-foreground hover:text-foreground'
               }`}
             >
               {tab.icon}

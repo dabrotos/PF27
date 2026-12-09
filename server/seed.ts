@@ -4,6 +4,7 @@ export async function seedDictionaries(): Promise<void> {
   const rolesData: Array<[string, string]> = [
     ['participant', 'Участник'],
     ['captain', 'Капитан команды'],
+    ['organizer', 'Организатор'],
     ['judge', 'Судья / секретарь'],
     ['event_admin', 'Администратор мероприятия'],
     ['observer', 'Наблюдатель'],

@@ -1,8 +1,8 @@
-import {KeyRound, ShieldAlert} from 'lucide-react';
+import {ArrowLeft, KeyRound, ShieldAlert, ShieldCheck} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
-import type {AuthUser} from '../types';
+import type {AuthUser, UserRolesPayload} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Dialog, DialogContent, DialogHeader, DialogTitle} from './ui/dialog';
@@ -12,7 +12,11 @@ import {TabsList, TabsTrigger} from './ui/tabs';
 interface AuthModalProps {
   open: boolean;
   onClose: () => void;
-  onAuthenticated: (token: string, user: AuthUser) => void;
+  onAuthenticated: (
+    token: string,
+    user: AuthUser,
+    opts?: {roles?: UserRolesPayload; fromLogin?: boolean},
+  ) => void;
   initialMode?: 'login' | 'register' | 'reset' | 'owner';
 }
 
@@ -24,6 +28,19 @@ interface DemoAccount {
   participationRoles: Array<{role_code: string; event_title: string; name_ru: string}>;
 }
 
+type AuthResponse =
+  | {
+      requires2fa?: false;
+      token: string;
+      user: AuthUser;
+      roles?: UserRolesPayload;
+    }
+  | {
+      requires2fa: true;
+      tempToken: string;
+      userPreview: {email: string; full_name: string};
+    };
+
 export const AuthModal: React.FC<AuthModalProps> = ({
   open,
   onClose,
@@ -31,7 +48,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode = 'login',
 }) => {
   const {t, getRoleLabel} = useLanguage();
-  const [mode, setMode] = useState<'login' | 'register' | 'reset' | 'owner'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'reset' | 'owner'>(
+    initialMode === 'owner' ? 'login' : initialMode,
+  );
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
@@ -42,41 +61,84 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [ownerStatus, setOwnerStatus] = useState<{
     ownerClaimed: boolean;
     envPasscodeConfigured: boolean;
-  }>({ownerClaimed: false, envPasscodeConfigured: false});
+  }>({ownerClaimed: true, envPasscodeConfigured: false});
+  const [twoFaChallenge, setTwoFaChallenge] = useState<{
+    tempToken: string;
+    userPreview: {email: string; full_name: string};
+  } | null>(null);
+  const [twoFaCode, setTwoFaCode] = useState('');
   const [demoAccounts, setDemoAccounts] = useState<DemoAccount[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
   useEffect(() => {
-    setMode(initialMode);
+    if (!open) return;
     setError(null);
     setInfo(null);
-  }, [initialMode, open]);
+    setTwoFaChallenge(null);
+    setTwoFaCode('');
+    setMode(initialMode === 'owner' ? 'login' : initialMode);
 
-  useEffect(() => {
-    if (!open) return;
     apiRequest<{items: DemoAccount[]}>('/auth/demo-accounts')
       .then((res) => setDemoAccounts(res.items))
       .catch(() => {});
     apiRequest<{ownerClaimed: boolean; envPasscodeConfigured: boolean}>('/auth/owner-status')
-      .then((res) => setOwnerStatus(res))
+      .then((res) => {
+        setOwnerStatus(res);
+        if (initialMode === 'owner' && !res.ownerClaimed) {
+          setMode('owner');
+        }
+      })
       .catch(() => {});
-  }, [open]);
+  }, [initialMode, open]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{token: string; user: AuthUser}>('/auth/login', {
+      const res = await apiRequest<AuthResponse>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({email, password}),
       });
-      onAuthenticated(res.token, res.user);
-      onClose();
+      if ('requires2fa' in res && res.requires2fa) {
+        setTwoFaChallenge({
+          tempToken: res.tempToken,
+          userPreview: res.userPreview,
+        });
+        setTwoFaCode('');
+        return;
+      }
+      if ('token' in res) {
+        onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
+        onClose();
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.loginError);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyTwoFa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!twoFaChallenge) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        token: string;
+        user: AuthUser;
+        roles?: UserRolesPayload;
+      }>('/auth/login/2fa', {
+        method: 'POST',
+        body: JSON.stringify({tempToken: twoFaChallenge.tempToken, code: twoFaCode}),
+      });
+      onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
+      onClose();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.auth.twoFaError);
     } finally {
       setLoading(false);
     }
@@ -90,12 +152,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await apiRequest<{
         token: string;
         user: AuthUser;
+        roles?: UserRolesPayload;
         verificationCodePreview?: string;
       }>('/auth/register', {
         method: 'POST',
         body: JSON.stringify({email, fullName, password, pdnConsent}),
       });
-      onAuthenticated(res.token, res.user);
+      onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
       onClose();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.registerError);
@@ -150,19 +213,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{token: string; user: AuthUser}>(
-        '/auth/claim-owner',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            email,
-            fullName: fullName || t.auth.ownerNamePlaceholder,
-            password,
-            passcode: ownerPasscode,
-          }),
-        },
-      );
-      onAuthenticated(res.token, res.user);
+      const res = await apiRequest<{
+        token: string;
+        user: AuthUser;
+        roles?: UserRolesPayload;
+      }>('/auth/claim-owner', {
+        method: 'POST',
+        body: JSON.stringify({
+          email,
+          fullName: fullName || t.auth.ownerNamePlaceholder,
+          password,
+          passcode: ownerPasscode,
+        }),
+      });
+      onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
       onClose();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.ownerError);
@@ -175,12 +239,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{token: string; user: AuthUser}>(
-        '/auth/demo-login',
-        {method: 'POST', body: JSON.stringify({userId})},
-      );
-      onAuthenticated(res.token, res.user);
-      onClose();
+      const res = await apiRequest<AuthResponse>('/auth/demo-login', {
+        method: 'POST',
+        body: JSON.stringify({userId}),
+      });
+      if ('requires2fa' in res && res.requires2fa) {
+        setTwoFaChallenge({
+          tempToken: res.tempToken,
+          userPreview: res.userPreview,
+        });
+        setTwoFaCode('');
+        return;
+      }
+      if ('token' in res) {
+        onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
+        onClose();
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.demoError);
     } finally {
@@ -193,34 +267,42 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>
-            {mode === 'login' && t.auth.loginTitle}
-            {mode === 'register' && t.auth.registerTitle}
-            {mode === 'reset' && t.auth.resetTitle}
-            {mode === 'owner' && t.auth.ownerTitle}
+            {twoFaChallenge ? (
+              <span className="inline-flex items-center gap-2">
+                <ShieldCheck className="h-5 w-5 text-brand" />
+                {t.auth.twoFaTitle}
+              </span>
+            ) : (
+              <>
+                {mode === 'login' && t.auth.loginTitle}
+                {mode === 'register' && t.auth.registerTitle}
+                {mode === 'reset' && t.auth.resetTitle}
+                {mode === 'owner' && t.auth.ownerTitle}
+              </>
+            )}
           </DialogTitle>
         </DialogHeader>
 
-        <TabsList className="mt-4 w-full justify-start">
-          {[
-            {id: 'login', label: t.auth.tabLogin},
-            {id: 'register', label: t.auth.tabRegister},
-            {id: 'reset', label: t.auth.tabReset},
-            ...(!ownerStatus.ownerClaimed || ownerStatus.envPasscodeConfigured
-              ? [{id: 'owner', label: t.auth.tabOwner}]
-              : []),
-          ].map((tab) => (
-            <TabsTrigger
-              key={tab.id}
-              active={mode === tab.id}
-              onClick={() => {
-                setMode(tab.id as typeof mode);
-                setError(null);
-              }}
-            >
-              {tab.label}
-            </TabsTrigger>
-          ))}
-        </TabsList>
+        {!twoFaChallenge && (
+          <TabsList className="mt-4 w-full justify-start">
+            {[
+              {id: 'login', label: t.auth.tabLogin},
+              {id: 'register', label: t.auth.tabRegister},
+              {id: 'reset', label: t.auth.tabReset},
+            ].map((tab) => (
+              <TabsTrigger
+                key={tab.id}
+                active={mode === tab.id}
+                onClick={() => {
+                  setMode(tab.id as typeof mode);
+                  setError(null);
+                }}
+              >
+                {tab.label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        )}
 
         {error && (
           <Alert variant="destructive" className="mt-4">
@@ -234,8 +316,64 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </Alert>
         )}
 
-        {mode === 'login' && (
+        {twoFaChallenge && (
+          <form onSubmit={handleVerifyTwoFa} className="mt-5 space-y-4">
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t.auth.twoFaDesc}{' '}
+              <strong className="text-foreground">
+                {twoFaChallenge.userPreview.full_name} ({twoFaChallenge.userPreview.email})
+              </strong>
+              .
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
+                {t.auth.twoFaCodeLabel}
+              </label>
+              <Input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                required
+                autoFocus
+                value={twoFaCode}
+                onChange={(e) => setTwoFaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder={t.auth.twoFaCodePlaceholder}
+                className="text-center font-mono text-base tracking-[0.35em]"
+              />
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <Button
+                type="submit"
+                size="lg"
+                disabled={loading || twoFaCode.length < 6}
+                className="flex-1"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                {loading ? t.auth.loggingIn : t.auth.twoFaSubmit}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                onClick={() => {
+                  setTwoFaChallenge(null);
+                  setTwoFaCode('');
+                  setError(null);
+                }}
+              >
+                <ArrowLeft className="h-4 w-4" />
+                {t.auth.twoFaBack}
+              </Button>
+            </div>
+          </form>
+        )}
+
+        {!twoFaChallenge && mode === 'login' && (
           <form onSubmit={handleLogin} className="mt-5 space-y-4">
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t.auth.unifiedLoginDesc}
+            </p>
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
                 {t.auth.email}
@@ -263,10 +401,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <Button type="submit" size="lg" disabled={loading} className="w-full">
               {loading ? t.auth.loggingIn : t.auth.loginBtn}
             </Button>
+            {!ownerStatus.ownerClaimed && (
+              <div className="text-center pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('owner');
+                    setError(null);
+                  }}
+                  className="text-xs font-medium text-brand hover:underline cursor-pointer"
+                >
+                  {t.auth.ownerInitLink}
+                </button>
+              </div>
+            )}
           </form>
         )}
 
-        {mode === 'register' && (
+        {!twoFaChallenge && mode === 'register' && (
           <form onSubmit={handleRegister} className="mt-5 space-y-4">
             <div>
               <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
@@ -319,7 +471,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </form>
         )}
 
-        {mode === 'reset' && (
+        {!twoFaChallenge && mode === 'reset' && (
           <form
             onSubmit={resetStep === 'request' ? handleResetRequest : handleResetConfirm}
             className="mt-5 space-y-4"
@@ -369,7 +521,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </form>
         )}
 
-        {mode === 'owner' && (
+        {!twoFaChallenge && mode === 'owner' && (
           <form onSubmit={handleClaimOwner} className="mt-5 space-y-4">
             <p className="text-xs leading-relaxed text-muted-foreground">
               {ownerStatus.envPasscodeConfigured ? t.auth.ownerPasscodeHint : t.auth.ownerInitHint}
@@ -429,7 +581,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </form>
         )}
 
-        {demoAccounts.length > 0 && mode === 'login' && (
+        {!twoFaChallenge && demoAccounts.length > 0 && mode === 'login' && (
           <div className="mt-6 border-t border-border pt-5">
             <div className="text-xs font-semibold text-muted-foreground mb-3">
               {t.auth.demoQuickLogin}

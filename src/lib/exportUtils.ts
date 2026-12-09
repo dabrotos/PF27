@@ -1,6 +1,3 @@
-import {jsPDF} from 'jspdf';
-import autoTable from 'jspdf-autotable';
-
 function sanitizeFilename(input: string): string {
   return input
     .toLowerCase()
@@ -227,13 +224,14 @@ export function exportToCsv(
   URL.revokeObjectURL(url);
 }
 
-export function exportToPdf(
+export async function exportToPdf(
   filenameBase: string,
   title: string,
   subtitle: string,
   headers: string[],
   rows: Array<Array<string | number>>,
-) {
+): Promise<void> {
+  const {jsPDF} = await import('jspdf');
   const dateStamp = new Date().toISOString().slice(0, 10);
   const scale = 2;
   const width = 1120;
@@ -245,7 +243,6 @@ export function exportToPdf(
   const doc = new jsPDF({orientation: 'landscape', unit: 'pt', format: 'a4'});
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
-  void autoTable;
 
   const chunks: Array<Array<Array<string | number>>> = [];
   for (let i = 0; i < Math.max(1, rows.length); i += maxRowsPerPage) {

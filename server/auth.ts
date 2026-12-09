@@ -17,6 +17,7 @@ export interface AuthUser {
   email_verified: number;
   banned: number;
   is_demo: number;
+  two_fa_enabled: number;
 }
 
 declare global {
@@ -44,8 +45,14 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 export function issueToken(user: {id: number; email: string}): string {
-  return jwt.sign({sub: user.id, email: user.email}, getJwtSecret(), {
+  return jwt.sign({sub: user.id, email: user.email, kind: 'session'}, getJwtSecret(), {
     expiresIn: '7d',
+  });
+}
+
+export function issueTwoFaPendingToken(user: {id: number; email: string}): string {
+  return jwt.sign({sub: user.id, email: user.email, kind: '2fa_pending'}, getJwtSecret(), {
+    expiresIn: '5m',
   });
 }
 
@@ -54,8 +61,26 @@ export function verifyToken(token: string): {sub: number; email: string} | null 
     const decoded = jwt.verify(token, getJwtSecret()) as unknown as {
       sub: number;
       email: string;
+      kind?: string;
     };
     if (!decoded || typeof decoded.sub !== 'number') return null;
+    if (decoded.kind && decoded.kind !== 'session') return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyTwoFaPendingToken(token: string): {sub: number; email: string} | null {
+  try {
+    const decoded = jwt.verify(token, getJwtSecret()) as unknown as {
+      sub: number;
+      email: string;
+      kind?: string;
+    };
+    if (!decoded || typeof decoded.sub !== 'number' || decoded.kind !== '2fa_pending') {
+      return null;
+    }
     return decoded;
   } catch {
     return null;
@@ -64,7 +89,7 @@ export function verifyToken(token: string): {sub: number; email: string} | null 
 
 async function loadActiveUser(userId: number): Promise<AuthUser | undefined> {
   return dbGet<AuthUser>(
-    `SELECT id, email, full_name, email_verified, banned, is_demo
+    `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled
      FROM users WHERE id = ?`,
     userId,
   );

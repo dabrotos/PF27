@@ -1,18 +1,14 @@
-import {Moon, Sun} from 'lucide-react';
-import React, {useEffect, useState} from 'react';
-import {AnalyticsView} from './components/AnalyticsView';
+import {ChevronLeft, Moon, Sun} from 'lucide-react';
+import React, {Suspense, lazy, useCallback, useEffect, useRef, useState} from 'react';
 import {AuthModal} from './components/AuthModal';
-import {CabinetView} from './components/CabinetView';
 import {CatalogView} from './components/CatalogView';
-import {EventDetailView} from './components/EventDetailView';
-import {InviteLandingView} from './components/InviteLandingView';
-import {JudgingView} from './components/JudgingView';
 import {MobileBottomNav, TopBar} from './components/Navigation';
-import {OrganizerStudioView} from './components/OrganizerStudioView';
-import {OwnerAdminView} from './components/OwnerAdminView';
 import {OfflineIndicator, PWAInstallButton} from './components/PWAControls';
-import {SetupWizardView, type SetupStatusPayload} from './components/SetupWizardView';
-import {StandingsView} from './components/StandingsView';
+import type {SetupStatusPayload} from './components/SetupWizardView';
+import {
+  type TwoFactorModalMode,
+  TwoFactorSetupModal,
+} from './components/TwoFactorSetupModal';
 import {Button} from './components/ui/button';
 import {
   Dialog,
@@ -21,14 +17,69 @@ import {
   DialogHeader,
   DialogTitle,
 } from './components/ui/dialog';
+import {useSwipeBack} from './hooks/useSwipeBack';
 import {useTheme} from './hooks/useTheme';
 import {useLanguage} from './i18n/LanguageContext';
 import {apiRequest, setAuthToken} from './lib/api';
 import type {AppView, AuthUser, UserRolesPayload} from './types';
 
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView').then((m) => ({default: m.AnalyticsView})),
+);
+const CabinetView = lazy(() =>
+  import('./components/CabinetView').then((m) => ({default: m.CabinetView})),
+);
+const EventDetailView = lazy(() =>
+  import('./components/EventDetailView').then((m) => ({default: m.EventDetailView})),
+);
+const InviteLandingView = lazy(() =>
+  import('./components/InviteLandingView').then((m) => ({default: m.InviteLandingView})),
+);
+const JudgingView = lazy(() =>
+  import('./components/JudgingView').then((m) => ({default: m.JudgingView})),
+);
+const OrganizerStudioView = lazy(() =>
+  import('./components/OrganizerStudioView').then((m) => ({default: m.OrganizerStudioView})),
+);
+const OwnerAdminView = lazy(() =>
+  import('./components/OwnerAdminView').then((m) => ({default: m.OwnerAdminView})),
+);
+const SetupWizardView = lazy(() =>
+  import('./components/SetupWizardView').then((m) => ({default: m.SetupWizardView})),
+);
+const StandingsView = lazy(() =>
+  import('./components/StandingsView').then((m) => ({default: m.StandingsView})),
+);
+
 export default function App() {
-  const [view, setView] = useState<AppView>('catalog');
-  const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
+  const [navState, setNavState] = useState<{
+    view: AppView;
+    eventId: number | null;
+    direction: 'push' | 'pop';
+  }>({view: 'catalog', eventId: null, direction: 'push'});
+  const view = navState.view;
+  const selectedEventId = navState.eventId;
+  const navDirection = navState.direction;
+
+  const [navHistory, setNavHistory] = useState<
+    Array<{view: AppView; eventId: number | null}>
+  >([]);
+  const navStateRef = useRef(navState);
+  navStateRef.current = navState;
+  const navHistoryRef = useRef(navHistory);
+  navHistoryRef.current = navHistory;
+
+  const setView = useCallback(
+    (nextView: AppView, nextEventId?: number | null, direction: 'push' | 'pop' = 'push') => {
+      setNavState((prev) => ({
+        view: nextView,
+        eventId: nextEventId !== undefined ? nextEventId : prev.eventId,
+        direction,
+      }));
+    },
+    [],
+  );
+
   const [organizerStartCreate, setOrganizerStartCreate] = useState(false);
   const [inviteToken, setInviteToken] = useState<string | null>(null);
 
@@ -38,6 +89,8 @@ export default function App() {
   const [authModalMode, setAuthModalMode] = useState<
     'login' | 'register' | 'reset' | 'owner'
   >('login');
+  const [twoFaModalOpen, setTwoFaModalOpen] = useState(false);
+  const [twoFaModalMode, setTwoFaModalMode] = useState<TwoFactorModalMode>('warn_prompt');
   const [showLegalModal, setShowLegalModal] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -79,69 +132,208 @@ export default function App() {
     }
   }, []);
 
-  const refreshRoles = async () => {
+  const refreshRoles = async (): Promise<UserRolesPayload | null> => {
     try {
       const res = await apiRequest<UserRolesPayload & {user: AuthUser}>('/users/me');
       setUser(res.user);
-      setRoles({
+      const nextRoles: UserRolesPayload = {
         globalRoles: res.globalRoles,
         eventRoles: res.eventRoles,
         participationRoles: res.participationRoles,
-      });
+      };
+      setRoles(nextRoles);
+      return nextRoles;
     } catch {
-      // ignore
+      return null;
     }
   };
 
-  const handleAuthenticated = (token: string, nextUser: AuthUser) => {
+  const resolveRoleSummary = (r: UserRolesPayload | null) => {
+    const hasGlobal = (code: string) => Boolean(r?.globalRoles.some((g) => g.role_code === code));
+    const hasEvent = (code: string) => Boolean(r?.eventRoles.some((e) => e.role_code === code));
+    const uOwner = hasGlobal('owner');
+    const uEventAdmin = hasGlobal('event_admin') || hasEvent('event_admin');
+    const uOrganizer = hasGlobal('organizer') || hasEvent('organizer');
+    const uJudge = hasGlobal('judge') || hasEvent('judge');
+    return {
+      uOwner,
+      uEventAdmin,
+      uOrganizer,
+      uJudge,
+      uPrivileged: uOwner || uEventAdmin || uOrganizer || uJudge,
+    };
+  };
+
+  const handleAuthenticated = async (
+    token: string,
+    nextUser: AuthUser,
+    opts?: {roles?: UserRolesPayload; fromLogin?: boolean},
+  ) => {
     setAuthToken(token);
     setUser(nextUser);
-    refreshRoles();
+    let resolvedRoles = opts?.roles ?? null;
+    if (resolvedRoles) {
+      setRoles(resolvedRoles);
+    } else {
+      resolvedRoles = await refreshRoles();
+    }
+
+    if (opts?.fromLogin && resolvedRoles) {
+      const {uOwner, uEventAdmin, uOrganizer, uJudge, uPrivileged} =
+        resolveRoleSummary(resolvedRoles);
+
+      if (navStateRef.current.view !== 'invite') {
+        const targetView: AppView = uOwner
+          ? 'admin'
+          : uEventAdmin || uOrganizer
+            ? 'organizer'
+            : uJudge
+              ? 'judging'
+              : 'cabinet';
+        setNavHistory((prev) => [
+          ...prev.slice(-19),
+          {view: navStateRef.current.view, eventId: navStateRef.current.eventId},
+        ]);
+        setNavState({
+          view: targetView,
+          eventId: navStateRef.current.eventId,
+          direction: 'push',
+        });
+        try {
+          window.history.pushState(
+            {pfView: targetView, pfEventId: navStateRef.current.eventId},
+            '',
+          );
+        } catch {
+          // ignore
+        }
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      }
+
+      if (uPrivileged && !nextUser.two_fa_enabled) {
+        setTwoFaModalMode('warn_prompt');
+        setTwoFaModalOpen(true);
+      }
+    }
   };
 
   const handleLogout = () => {
     setAuthToken(null);
     setUser(null);
     setRoles(null);
-    if (view === 'admin' || view === 'analytics') {
-      setView('catalog');
+    setTwoFaModalOpen(false);
+    setNavHistory([]);
+    if (
+      view === 'admin' ||
+      view === 'analytics' ||
+      view === 'organizer' ||
+      view === 'judging' ||
+      view === 'cabinet'
+    ) {
+      setNavState({view: 'catalog', eventId: null, direction: 'pop'});
     }
   };
 
-  const isOwner = Boolean(
-    roles?.globalRoles.some((r) => r.role_code === 'owner'),
+  const {
+    uOwner: isOwner,
+    uEventAdmin: isEventAdmin,
+    uOrganizer: isOrganizer,
+    uJudge: isJudge,
+  } = resolveRoleSummary(roles);
+
+  const hasOrganizerAccess = isOwner || isEventAdmin || isOrganizer;
+  const hasJudgingAccess = isOwner || isEventAdmin || isJudge;
+  const hasAnalyticsAccess = isOwner || isEventAdmin || isOrganizer;
+
+  const pushAndNavigate = useCallback(
+    (nextView: AppView, nextEventId: number | null = navStateRef.current.eventId) => {
+      const curr = navStateRef.current;
+      if (nextView === curr.view && nextEventId === curr.eventId) {
+        return;
+      }
+      if (curr.view !== 'setup') {
+        setNavHistory((prev) => [
+          ...prev.slice(-19),
+          {view: curr.view, eventId: curr.eventId},
+        ]);
+      }
+      setNavState({view: nextView, eventId: nextEventId, direction: 'push'});
+      try {
+        window.history.pushState({pfView: nextView, pfEventId: nextEventId}, '');
+      } catch {
+        // ignore history sandbox restrictions
+      }
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    },
+    [],
   );
-  const hasStaffAccess = Boolean(roles && roles.eventRoles.length > 0);
+
+  const goBack = useCallback(() => {
+    const stack = navHistoryRef.current;
+    if (stack.length === 0) {
+      if (navStateRef.current.view !== 'catalog') {
+        setNavState({view: 'catalog', eventId: null, direction: 'pop'});
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      }
+      return;
+    }
+    const nextStack = [...stack];
+    const target = nextStack.pop()!;
+    setNavHistory(nextStack);
+    setNavState({view: target.view, eventId: target.eventId, direction: 'pop'});
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  }, []);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const stack = navHistoryRef.current;
+      if (stack.length > 0) {
+        const nextStack = [...stack];
+        const target = nextStack.pop()!;
+        setNavHistory(nextStack);
+        setNavState({view: target.view, eventId: target.eventId, direction: 'pop'});
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      } else if (navStateRef.current.view !== 'catalog' && navStateRef.current.view !== 'setup') {
+        setNavState({view: 'catalog', eventId: null, direction: 'pop'});
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const swipeEnabled =
+    (navHistory.length > 0 || view !== 'catalog') &&
+    view !== 'setup' &&
+    !authModalOpen &&
+    !twoFaModalOpen &&
+    !showLegalModal;
+
+  const {swipeOffset, isSwiping, readyToTrigger} = useSwipeBack({
+    enabled: swipeEnabled,
+    onBack: goBack,
+  });
 
   const openEvent = (id: number) => {
-    setSelectedEventId(id);
-    setView('event_detail');
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    pushAndNavigate('event_detail', id);
   };
 
   const openStandings = (id: number) => {
-    setSelectedEventId(id);
-    setView('standings');
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    pushAndNavigate('standings', id);
   };
 
   const openOrganizer = (id: number) => {
     setOrganizerStartCreate(false);
-    setSelectedEventId(id);
-    setView('organizer');
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    pushAndNavigate('organizer', id);
   };
 
   const openCreateEvent = () => {
     setOrganizerStartCreate(true);
-    setView('organizer');
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    pushAndNavigate('organizer', selectedEventId);
   };
 
   const openJudging = (id: number) => {
-    setSelectedEventId(id);
-    setView('judging');
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    pushAndNavigate('judging', id);
   };
 
   return (
@@ -186,12 +378,15 @@ export default function App() {
           currentView={view}
           onNavigate={(next) => {
             setOrganizerStartCreate(false);
-            setView(next);
-            window.scrollTo({top: 0, behavior: 'smooth'});
+            pushAndNavigate(next, selectedEventId);
           }}
+          canGoBack={swipeEnabled}
+          onBack={goBack}
           user={user}
           isOwner={isOwner}
-          hasStaffAccess={hasStaffAccess}
+          hasOrganizerAccess={hasOrganizerAccess}
+          hasJudgingAccess={hasJudgingAccess}
+          hasAnalyticsAccess={hasAnalyticsAccess}
           onOpenAuth={() => {
             setAuthModalMode('login');
             setAuthModalOpen(true);
@@ -203,7 +398,53 @@ export default function App() {
         />
       )}
 
-      <main className="mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 pt-8 sm:pt-10 pb-24 md:pb-12">
+      {/* iOS 27 Swipe-Back Edge Pill Indicator (Mobile & Tablet) */}
+      {isSwiping && (
+        <div
+          data-testid="swipe-back-indicator"
+          aria-label={t.nav.swipeBackHint}
+          className={`pointer-events-none fixed left-3 top-1/2 z-50 flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-2xl shadow-xl transition-colors duration-150 ${
+            readyToTrigger
+              ? 'border-primary bg-primary text-primary-foreground'
+              : 'border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/80 text-foreground'
+          }`}
+          style={{
+            transform: `translate3d(${Math.min(28, swipeOffset * 0.28)}px, -50%, 0) scale(${
+              readyToTrigger ? 1.08 : 0.88 + Math.min(0.16, swipeOffset / 500)
+            })`,
+            opacity: Math.min(1, swipeOffset / 28),
+          }}
+        >
+          <ChevronLeft className="h-5 w-5" />
+        </div>
+      )}
+
+      <main
+        className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 pt-8 sm:pt-10 pb-24 md:pb-12 ${
+          swipeEnabled ? 'touch-pan-y' : ''
+        }`}
+        style={
+          isSwiping
+            ? {
+                transform: `translate3d(${swipeOffset * 0.18}px, 0, 0)`,
+                transition: 'none',
+              }
+            : {
+                transition: 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+              }
+        }
+      >
+        <div
+          key={`${view}-${selectedEventId ?? 'root'}`}
+          className={navDirection === 'pop' ? 'animate-ios-pop' : 'animate-ios-push'}
+        >
+        <Suspense
+          fallback={
+            <div className="py-24 text-center text-sm text-muted-foreground">
+              {t.loadingApp}
+            </div>
+          }
+        >
         {!setupChecked && (
           <div className="py-24 text-center text-sm text-muted-foreground">
             {t.loadingApp}
@@ -235,7 +476,7 @@ export default function App() {
           <CatalogView
             onSelectEvent={openEvent}
             onOpenStandings={openStandings}
-            onOpenCabinet={() => setView('cabinet')}
+            onOpenCabinet={() => pushAndNavigate('cabinet')}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             isDark={isDark}
@@ -246,7 +487,7 @@ export default function App() {
           <EventDetailView
             eventId={selectedEventId}
             user={user}
-            onBack={() => setView('catalog')}
+            onBack={goBack}
             onOpenStandings={openStandings}
             onOpenOrganizer={openOrganizer}
             onOpenJudging={openJudging}
@@ -274,6 +515,11 @@ export default function App() {
             onOpenOrganizer={openOrganizer}
             onCreateEvent={openCreateEvent}
             onOpenJudging={openJudging}
+            onOpenAdmin={() => pushAndNavigate('admin')}
+            onOpenTwoFa={(mode) => {
+              setTwoFaModalMode(mode);
+              setTwoFaModalOpen(true);
+            }}
             onUserUpdated={refreshRoles}
           />
         )}
@@ -321,7 +567,7 @@ export default function App() {
             user={user}
             isOwner={isOwner}
             onOpenOwnerClaim={() => {
-              setAuthModalMode('owner');
+              setAuthModalMode(setupStatus?.hasOwner ? 'login' : 'owner');
               setAuthModalOpen(true);
             }}
           />
@@ -343,6 +589,8 @@ export default function App() {
             }}
           />
         )}
+        </Suspense>
+        </div>
       </main>
 
       <footer className="relative hidden md:block mx-auto w-full max-w-6xl px-4 sm:px-6 pb-8">
@@ -350,7 +598,7 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="inline-flex items-center gap-2 font-bold tracking-tight text-foreground shrink-0">
               <img
-                src="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
+                src="/logo.png"
                 alt="PlaceFest"
                 className="h-5 w-5 rounded-full object-cover shrink-0 bg-white"
               />
@@ -418,8 +666,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setAuthModalMode('owner');
-                setAuthModalOpen(true);
+                if (user && isOwner) {
+                  pushAndNavigate('admin', selectedEventId);
+                } else {
+                  setAuthModalMode(setupStatus?.hasOwner ? 'login' : 'owner');
+                  setAuthModalOpen(true);
+                }
               }}
               className="hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -435,11 +687,11 @@ export default function App() {
           currentView={view}
           onNavigate={(next) => {
             setOrganizerStartCreate(false);
-            setView(next);
-            window.scrollTo({top: 0, behavior: 'smooth'});
+            pushAndNavigate(next, selectedEventId);
           }}
-          hasStaffAccess={hasStaffAccess}
           isOwner={isOwner}
+          hasOrganizerAccess={hasOrganizerAccess}
+          hasJudgingAccess={hasJudgingAccess}
         />
       )}
 
@@ -450,6 +702,16 @@ export default function App() {
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
         initialMode={authModalMode}
+      />
+
+      <TwoFactorSetupModal
+        open={twoFaModalOpen}
+        mode={twoFaModalMode}
+        onClose={() => setTwoFaModalOpen(false)}
+        onStatusChanged={(enabled) => {
+          setUser((prev) => (prev ? {...prev, two_fa_enabled: enabled ? 1 : 0} : prev));
+          refreshRoles();
+        }}
       />
 
       <Dialog open={showLegalModal} onOpenChange={setShowLegalModal}>

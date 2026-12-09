@@ -1,12 +1,14 @@
 import {
   CheckCircle2,
   Copy,
+  KeyRound,
   Link2,
   LogOut,
   Mail,
   Plus,
   Send,
   Shield,
+  ShieldCheck,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -35,6 +37,8 @@ interface CabinetViewProps {
   onOpenOrganizer: (eventId: number) => void;
   onCreateEvent: () => void;
   onOpenJudging: (eventId: number) => void;
+  onOpenAdmin?: () => void;
+  onOpenTwoFa: (mode: 'setup' | 'disable') => void;
   onUserUpdated: () => void;
 }
 
@@ -72,6 +76,8 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   onOpenOrganizer,
   onCreateEvent,
   onOpenJudging,
+  onOpenAdmin,
+  onOpenTwoFa,
   onUserUpdated,
 }) => {
   const {
@@ -96,9 +102,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const loadCabinet = async () => {
     if (!user) return;
     try {
-      const [meRes, appsRes] = await Promise.all([
+      const [meRes, appsRes, teamsRes] = await Promise.all([
         apiRequest<UserRolesPayload & {notifications: NotificationItem[]}>('/users/me'),
         apiRequest<{items: ApplicationRow[]}>('/users/me/applications'),
+        apiRequest<{items: TeamDetail[]}>('/users/me/teams'),
       ]);
       setRoles({
         globalRoles: meRes.globalRoles,
@@ -108,26 +115,11 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       setNotifications(meRes.notifications || []);
       setApplications(appsRes.items);
 
-      const teamsByEvent: Record<number, TeamDetail> = {};
-      for (const app of appsRes.items) {
-        if (app.team_name) {
-          const evTeams = await apiRequest<{
-            items: Array<{id: number; name: string}>;
-          }>(`/events/${app.event_id}/teams`);
-          const matched = evTeams.items.find(
-            (tm) => tm.name.toLowerCase() === app.team_name!.toLowerCase(),
-          );
-          if (matched) {
-            try {
-              const td = await apiRequest<TeamDetail>(`/teams/${matched.id}/members`);
-              teamsByEvent[matched.id] = td;
-            } catch {
-              // ignore
-            }
-          }
-        }
+      const teamsMap: Record<number, TeamDetail> = {};
+      for (const td of teamsRes.items || []) {
+        teamsMap[td.team.id] = td;
       }
-      setTeamDetails(teamsByEvent);
+      setTeamDetails(teamsMap);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
     }
@@ -227,19 +219,32 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const canCreateEvent = Boolean(
     roles &&
       (roles.globalRoles.some(
-        (r) => r.role_code === 'owner' || r.role_code === 'organizer',
+        (r) =>
+          r.role_code === 'owner' ||
+          r.role_code === 'organizer' ||
+          r.role_code === 'event_admin',
       ) ||
         roles.eventRoles.some(
           (er) => er.role_code === 'event_admin' || er.role_code === 'organizer',
         )),
   );
 
+  const isPrivilegedRole = Boolean(
+    roles &&
+      (roles.globalRoles.some((r) =>
+        ['owner', 'event_admin', 'organizer', 'judge'].includes(r.role_code),
+      ) ||
+        roles.eventRoles.some((er) =>
+          ['event_admin', 'organizer', 'judge'].includes(er.role_code),
+        )),
+  );
+
   return (
-    <div className="space-y-8">
+    <div className="space-y-8 animate-ios-tab">
       <Card
         variant="matte"
         interactive
-        className="p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5"
+        className="p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5 animate-ios-card"
       >
         <div>
           <div className="font-mono text-xs font-semibold text-brand">
@@ -329,6 +334,41 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         </form>
       )}
 
+      <Card variant="framed" className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <ShieldCheck className="h-4 w-4 text-brand shrink-0" />
+            <h2 className="font-display text-base font-bold text-foreground">
+              {t.twoFa.cardTitle}
+            </h2>
+            <span
+              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                user.two_fa_enabled
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                  : isPrivilegedRole
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'bg-muted text-muted-foreground'
+              }`}
+            >
+              {user.two_fa_enabled ? t.twoFa.enabledStatus : t.twoFa.disabledStatus}
+            </span>
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground max-w-2xl">
+            {isPrivilegedRole ? t.twoFa.cardDescPrivileged : t.twoFa.cardDescUser}
+          </p>
+        </div>
+
+        <Button
+          type="button"
+          variant={user.two_fa_enabled ? 'outline' : 'default'}
+          onClick={() => onOpenTwoFa(user.two_fa_enabled ? 'disable' : 'setup')}
+          className="shrink-0"
+        >
+          <KeyRound className="h-4 w-4" />
+          {user.two_fa_enabled ? t.twoFa.disableBtn : t.twoFa.enableBtn}
+        </Button>
+      </Card>
+
       <Card variant="framed" className="p-6">
         <div className="flex items-center gap-2">
           <Shield className="h-4 w-4 text-brand" />
@@ -360,8 +400,34 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                   <TableCell className="px-0 pr-4 text-muted-foreground">
                     {t.cabinet.allEvents}
                   </TableCell>
-                  <TableCell className="px-0 text-right text-xs text-muted-foreground">
-                    {t.cabinet.global}
+                  <TableCell className="px-0 text-right text-xs">
+                    {gr.role_code === 'owner' && onOpenAdmin ? (
+                      <button
+                        type="button"
+                        onClick={onOpenAdmin}
+                        className="font-semibold text-brand hover:underline cursor-pointer"
+                      >
+                        {t.cabinet.openAdmin}
+                      </button>
+                    ) : gr.role_code === 'organizer' || gr.role_code === 'event_admin' ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenOrganizer(0)}
+                        className="font-semibold text-brand hover:underline cursor-pointer"
+                      >
+                        {t.cabinet.openOrganizer}
+                      </button>
+                    ) : gr.role_code === 'judge' ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenJudging(0)}
+                        className="font-semibold text-brand hover:underline cursor-pointer"
+                      >
+                        {t.cabinet.openJudging}
+                      </button>
+                    ) : (
+                      <span className="text-muted-foreground">{t.cabinet.global}</span>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}

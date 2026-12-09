@@ -17,6 +17,7 @@ export interface AuthUser {
   email_verified: number;
   banned: number;
   is_demo?: number;
+  two_fa_enabled?: number;
 }
 
 export interface UserRolesPayload {

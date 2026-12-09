@@ -262,6 +262,8 @@ const POSTGRES_SCHEMA_SQL = `
     pdn_consent INTEGER NOT NULL DEFAULT 1,
     banned INTEGER NOT NULL DEFAULT 0,
     is_demo INTEGER NOT NULL DEFAULT 0,
+    two_fa_enabled INTEGER NOT NULL DEFAULT 0,
+    two_fa_secret TEXT,
     created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
@@ -489,6 +491,12 @@ const POSTGRES_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
   CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_events_status_start ON events(status, start_date);
+  CREATE INDEX IF NOT EXISTS idx_teams_event ON teams(event_id);
+  CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id, user_id);
+  CREATE INDEX IF NOT EXISTS idx_notifications_user_sent ON notifications(user_id, sent_at);
+  CREATE INDEX IF NOT EXISTS idx_form_fields_event ON form_fields(event_id, field_order);
+  CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
 `;
 
 const SQLITE_SCHEMA_SQL = `
@@ -509,6 +517,8 @@ const SQLITE_SCHEMA_SQL = `
     pdn_consent INTEGER NOT NULL DEFAULT 1,
     banned INTEGER NOT NULL DEFAULT 0,
     is_demo INTEGER NOT NULL DEFAULT 0,
+    two_fa_enabled INTEGER NOT NULL DEFAULT 0,
+    two_fa_secret TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -733,6 +743,12 @@ const SQLITE_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
   CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_events_status_start ON events(status, start_date);
+  CREATE INDEX IF NOT EXISTS idx_teams_event ON teams(event_id);
+  CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id, user_id);
+  CREATE INDEX IF NOT EXISTS idx_notifications_user_sent ON notifications(user_id, sent_at);
+  CREATE INDEX IF NOT EXISTS idx_form_fields_event ON form_fields(event_id, field_order);
+  CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
 `;
 
 export async function initSchema(): Promise<void> {
@@ -741,6 +757,8 @@ export async function initSchema(): Promise<void> {
     await pgPool.query(`
       ALTER TABLE countries ADD COLUMN IF NOT EXISTS name_en TEXT;
       ALTER TABLE cities ADD COLUMN IF NOT EXISTS name_en TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_enabled INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_secret TEXT;
     `);
     return;
   }
@@ -751,6 +769,13 @@ export async function initSchema(): Promise<void> {
       if (!cols.some((c) => c.name === 'name_en')) {
         sqliteDb.exec(`ALTER TABLE ${table} ADD COLUMN name_en TEXT;`);
       }
+    }
+    const userCols = sqliteDb.prepare(`PRAGMA table_info(users)`).all() as Array<{name: string}>;
+    if (!userCols.some((c) => c.name === 'two_fa_enabled')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN two_fa_enabled INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!userCols.some((c) => c.name === 'two_fa_secret')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN two_fa_secret TEXT;`);
     }
   }
 }
@@ -772,7 +797,7 @@ export async function initDatabase(): Promise<DbMode> {
     return currentMode;
   }
 
-  // Fallback for local AI Studio preview / standalone local run without PostgreSQL configured
+  // Fallback for local preview / standalone run without PostgreSQL configured
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, {recursive: true});

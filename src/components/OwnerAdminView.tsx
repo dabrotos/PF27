@@ -1,11 +1,12 @@
-import {Ban, CheckCircle2, Eye, EyeOff, FileClock, ShieldCheck} from 'lucide-react';
+import {Ban, CheckCircle2, Eye, EyeOff, FileClock, ShieldCheck, UserPlus} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
-import type {AuthUser, EventItem} from '../types';
+import type {AuthUser, EventItem, UserRolesPayload} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
+import {Input, Select} from './ui/input';
 import {
   Table,
   TableBody,
@@ -21,7 +22,10 @@ interface AdminUserRow {
   email: string;
   full_name: string;
   banned: number;
+  two_fa_enabled: number;
   created_at: string;
+  isOwner: boolean;
+  roles: UserRolesPayload;
 }
 
 interface AuditLogRow {
@@ -35,6 +39,10 @@ interface AuditLogRow {
   action: string;
   old_value: string | null;
   new_value: string | null;
+  stage_title?: string | null;
+  metric_type?: string | null;
+  participant_name?: string | null;
+  team_name?: string | null;
   created_at: string;
 }
 
@@ -50,6 +58,17 @@ export const OwnerAdminView: React.FC<{
   const [tab, setTab] = useState<'users' | 'catalog' | 'audit'>('users');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Create staff account form state
+  const [newName, setNewName] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newRoleCode, setNewRoleCode] = useState<'event_admin' | 'organizer' | 'judge'>(
+    'organizer',
+  );
+  const [newEventId, setNewEventId] = useState<string>('');
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [updatingRoleId, setUpdatingRoleId] = useState<number | null>(null);
 
   const loadAdmin = () => {
     if (!user || !isOwner) return;
@@ -84,6 +103,61 @@ export const OwnerAdminView: React.FC<{
     );
   }
 
+  const getPrimaryEditableRole = (row: AdminUserRow): string => {
+    const elevated = row.roles?.globalRoles?.find(
+      (r) => r.role_code !== 'participant' && r.role_code !== 'owner',
+    );
+    return elevated?.role_code || 'participant';
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingUser(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest('/admin/users', {
+        method: 'POST',
+        body: JSON.stringify({
+          fullName: newName,
+          email: newEmail,
+          password: newPassword,
+          roleCode: newRoleCode,
+          eventId: newEventId ? Number(newEventId) : null,
+        }),
+      });
+      setFeedback(`${t.admin.msgUserCreated} ${newEmail}`);
+      setNewName('');
+      setNewEmail('');
+      setNewPassword('');
+      setNewEventId('');
+      loadAdmin();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.organizer.errSave);
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleChangeRole = async (targetUser: AdminUserRow, roleCode: string) => {
+    if (targetUser.isOwner) return;
+    setUpdatingRoleId(targetUser.id);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/admin/users/${targetUser.id}/role`, {
+        method: 'PATCH',
+        body: JSON.stringify({roleCode}),
+      });
+      setFeedback(`${targetUser.email} — ${t.admin.msgRoleUpdated}`);
+      loadAdmin();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.organizer.errSave);
+    } finally {
+      setUpdatingRoleId(null);
+    }
+  };
+
   const handleBanToggle = async (targetUser: AdminUserRow) => {
     setError(null);
     try {
@@ -100,6 +174,127 @@ export const OwnerAdminView: React.FC<{
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.organizer.errSave);
     }
+  };
+
+  const parseAuditJson = (raw: string | null): Record<string, unknown> | null => {
+    if (!raw || !raw.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const getMetricUnitSuffix = (metricType?: string | null): string => {
+    if (metricType === 'db') return lang === 'en' ? 'dB' : 'дБ';
+    if (metricType === 'time') return lang === 'en' ? 'sec' : 'сек';
+    if (metricType === 'points' || metricType === 'vote') return lang === 'en' ? 'pts' : 'бал.';
+    return '';
+  };
+
+  const formatSeasonMode = (mode?: unknown): string => {
+    const m = String(mode ?? '');
+    if (m === 'sum') return t.admin.auditModeSum;
+    if (m === 'avg' || m === 'average') return t.admin.auditModeAvg;
+    if (m === 'best_n') return t.admin.auditModeBestN;
+    if (m === 'drop_worst') return t.admin.auditModeDropWorst;
+    if (m === 'formula') return t.admin.auditModeFormula;
+    return m;
+  };
+
+  const formatAuditStateSide = (
+    log: AuditLogRow,
+    raw: string | null,
+    isOldSide: boolean,
+  ): string => {
+    const obj = parseAuditJson(raw);
+    if (!obj) {
+      if (!raw || !raw.trim()) {
+        return isOldSide ? t.admin.auditEmptyBefore : '—';
+      }
+      if (raw.trim().startsWith('{') || raw.trim().startsWith('[')) {
+        return t.admin.auditOtherChange;
+      }
+      return String(raw);
+    }
+
+    if (log.entity === 'result') {
+      const val = obj.metric_value ?? obj.value;
+      const note = typeof obj.note === 'string' && obj.note.trim() ? obj.note.trim() : null;
+      const unit = getMetricUnitSuffix(log.metric_type);
+      const parts: string[] = [];
+      if (val !== undefined && val !== null) {
+        parts.push(`${val}${unit ? ` ${unit}` : ''}`);
+      }
+      if (note) {
+        parts.push(`${t.admin.auditNoteWord}: «${note}»`);
+      }
+      return parts.length > 0 ? parts.join(' · ') : t.admin.auditEmptyBefore;
+    }
+
+    if (log.entity === 'stage_adjustment') {
+      const score = obj.adjustedScore ?? obj.adjusted_score;
+      const place = obj.manualPlace ?? obj.manual_place;
+      const note = typeof obj.note === 'string' && obj.note.trim() ? obj.note.trim() : null;
+      const parts: string[] = [];
+      if (score !== undefined && score !== null) {
+        parts.push(`${t.admin.auditScoreWord}: ${score}`);
+      }
+      if (place !== undefined && place !== null) {
+        parts.push(`${t.admin.auditPlaceWord}: ${place}`);
+      }
+      if (note) {
+        parts.push(`«${note}»`);
+      }
+      return parts.length > 0 ? parts.join(' · ') : t.admin.auditEmptyBefore;
+    }
+
+    if (log.entity === 'season_rule') {
+      const ver = Number(obj.version ?? 0);
+      if (ver === 0 && isOldSide && !obj.ruleDefinition) {
+        return t.admin.auditEmptyBefore;
+      }
+      const def =
+        obj.ruleDefinition && typeof obj.ruleDefinition === 'object'
+          ? (obj.ruleDefinition as Record<string, unknown>)
+          : null;
+      const parts: string[] = [];
+      if (ver > 0) parts.push(`${t.admin.auditVersionWord} ${ver}`);
+      if (def?.mode) {
+        let modeText = formatSeasonMode(def.mode);
+        if (def.mode === 'best_n' && def.bestN) {
+          modeText += ` (${def.bestN})`;
+        } else if (def.mode === 'formula' && def.formula) {
+          modeText += `: ${String(def.formula)}`;
+        }
+        parts.push(modeText);
+      }
+      if (def?.participationBonus) {
+        parts.push(`+${def.participationBonus}`);
+      }
+      if (def?.allStagesBonus) {
+        parts.push(`+${def.allStagesBonus}`);
+      }
+      return parts.length > 0 ? parts.join(' · ') : t.admin.auditEmptyBefore;
+    }
+
+    return t.admin.auditOtherChange;
+  };
+
+  const getAuditActionTitle = (log: AuditLogRow): string => {
+    if (log.entity === 'result') {
+      return log.action === 'CREATE' ? t.admin.auditResultCreate : t.admin.auditResultUpdate;
+    }
+    if (log.entity === 'stage_adjustment') {
+      return log.action === 'CREATE' ? t.admin.auditAdjustCreate : t.admin.auditAdjustUpdate;
+    }
+    if (log.entity === 'season_rule') {
+      return t.admin.auditRuleCreate;
+    }
+    return t.admin.auditOtherChange;
   };
 
   const handleModerateEvent = async (ev: EventItem) => {
@@ -155,63 +350,193 @@ export const OwnerAdminView: React.FC<{
       </TabsList>
 
       {tab === 'users' && (
-        <Card className="overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>ID</TableHead>
-                <TableHead>{t.admin.colUser}</TableHead>
-                <TableHead>Email</TableHead>
-                <TableHead>{t.admin.colStatus}</TableHead>
-                <TableHead className="text-right">{t.admin.colAction}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {users.map((u) => (
-                <TableRow key={u.id}>
-                  <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
-                    #{u.id}
-                  </TableCell>
-                  <TableCell className="font-semibold text-foreground">
-                    {u.full_name}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">{u.email}</TableCell>
-                  <TableCell className="text-xs font-semibold">
-                    {u.banned ? (
-                      <span className="text-red-700 dark:text-red-400">{t.admin.banned}</span>
-                    ) : (
-                      <span className="text-emerald-700 dark:text-emerald-400">{t.admin.active}</span>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    {u.id !== user.id && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={u.banned ? 'success' : 'destructive'}
-                        onClick={() => handleBanToggle(u)}
-                      >
-                        {u.banned ? (
-                          <>
-                            <CheckCircle2 className="h-3.5 w-3.5" /> {t.admin.unbanBtn}
-                          </>
-                        ) : (
-                          <>
-                            <Ban className="h-3.5 w-3.5" /> {t.admin.banBtn}
-                          </>
-                        )}
-                      </Button>
-                    )}
-                  </TableCell>
+        <div key="tab-users" className="space-y-6 animate-ios-tab">
+          <Card variant="framed" className="p-6">
+            <div className="flex items-center gap-2">
+              <UserPlus className="h-4 w-4 text-brand" />
+              <h2 className="font-display text-base font-bold text-foreground">
+                {t.admin.createTitle}
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">{t.admin.createSubtitle}</p>
+
+            <form
+              onSubmit={handleCreateUser}
+              className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-foreground/85 mb-1">
+                  {t.admin.nameLabel}
+                </label>
+                <Input
+                  type="text"
+                  required
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder={t.admin.namePlaceholder}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-foreground/85 mb-1">
+                  {t.admin.emailLabel}
+                </label>
+                <Input
+                  type="email"
+                  required
+                  value={newEmail}
+                  onChange={(e) => setNewEmail(e.target.value)}
+                  placeholder="staff@placefest.ru"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-foreground/85 mb-1">
+                  {t.admin.passLabel}
+                </label>
+                <Input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="••••••••"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-foreground/85 mb-1">
+                  {t.admin.roleLabel}
+                </label>
+                <Select
+                  value={newRoleCode}
+                  onChange={(e) =>
+                    setNewRoleCode(e.target.value as 'event_admin' | 'organizer' | 'judge')
+                  }
+                >
+                  <option value="organizer">{t.admin.roleOptOrganizer}</option>
+                  <option value="event_admin">{t.admin.roleOptAdmin}</option>
+                  <option value="judge">{t.admin.roleOptJudge}</option>
+                </Select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-foreground/85 mb-1">
+                  {t.admin.eventScopeLabel}
+                </label>
+                <Select
+                  value={newEventId}
+                  onChange={(e) => setNewEventId(e.target.value)}
+                >
+                  <option value="">{t.admin.globalOnlyOpt}</option>
+                  {events.map((ev) => (
+                    <option key={ev.id} value={String(ev.id)}>
+                      {ev.title}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div className="flex items-end">
+                <Button type="submit" disabled={creatingUser} className="w-full min-h-[42px]">
+                  <UserPlus className="h-4 w-4" />
+                  {creatingUser ? t.admin.creatingBtn : t.admin.createBtn}
+                </Button>
+              </div>
+            </form>
+          </Card>
+
+          <Card className="overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>ID</TableHead>
+                  <TableHead>{t.admin.colUser}</TableHead>
+                  <TableHead>Email</TableHead>
+                  <TableHead>{t.admin.colRole}</TableHead>
+                  <TableHead>{t.admin.colTwoFa}</TableHead>
+                  <TableHead>{t.admin.colStatus}</TableHead>
+                  <TableHead className="text-right">{t.admin.colAction}</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </Card>
+              </TableHeader>
+              <TableBody>
+                {users.map((u) => {
+                  const primaryRole = getPrimaryEditableRole(u);
+                  return (
+                    <TableRow key={u.id}>
+                      <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
+                        #{u.id}
+                      </TableCell>
+                      <TableCell className="font-semibold text-foreground">
+                        {u.full_name}
+                      </TableCell>
+                      <TableCell className="text-muted-foreground">{u.email}</TableCell>
+                      <TableCell>
+                        {u.isOwner ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-primary/15 px-2.5 py-1 text-xs font-semibold text-brand">
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                            {t.admin.ownerProtected}
+                          </span>
+                        ) : (
+                          <Select
+                            aria-label={`${t.admin.colRole} — ${u.email}`}
+                            value={primaryRole}
+                            disabled={updatingRoleId === u.id}
+                            onChange={(e) => handleChangeRole(u, e.target.value)}
+                            className="min-h-[34px] py-1 text-xs w-auto min-w-[175px]"
+                          >
+                            <option value="participant">{t.admin.roleOptParticipant}</option>
+                            <option value="organizer">{t.admin.roleOptOrganizer}</option>
+                            <option value="event_admin">{t.admin.roleOptAdmin}</option>
+                            <option value="judge">{t.admin.roleOptJudge}</option>
+                            <option value="observer">{t.admin.roleOptObserver}</option>
+                          </Select>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-xs font-semibold">
+                        {u.two_fa_enabled ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            {t.admin.twoFaOn}
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground">{t.admin.twoFaOff}</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-xs font-semibold">
+                        {u.banned ? (
+                          <span className="text-red-700 dark:text-red-400">{t.admin.banned}</span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            {t.admin.active}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {u.id !== user.id && !u.isOwner && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={u.banned ? 'success' : 'destructive'}
+                            onClick={() => handleBanToggle(u)}
+                          >
+                            {u.banned ? (
+                              <>
+                                <CheckCircle2 className="h-3.5 w-3.5" /> {t.admin.unbanBtn}
+                              </>
+                            ) : (
+                              <>
+                                <Ban className="h-3.5 w-3.5" /> {t.admin.banBtn}
+                              </>
+                            )}
+                          </Button>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </Card>
+        </div>
       )}
 
       {tab === 'catalog' && (
-        <Card className="overflow-hidden">
+        <Card key="tab-catalog" className="overflow-hidden animate-ios-tab">
           <Table>
             <TableHeader>
               <TableRow>
@@ -263,39 +588,63 @@ export const OwnerAdminView: React.FC<{
       )}
 
       {tab === 'audit' && (
-        <Card className="overflow-hidden">
+        <Card key="tab-audit" className="overflow-hidden animate-ios-tab">
           <Table className="text-xs">
             <TableHeader>
               <TableRow>
                 <TableHead className="px-4">{t.admin.colTime}</TableHead>
                 <TableHead className="px-4">{t.admin.colEvent}</TableHead>
                 <TableHead className="px-4">{t.admin.colActor}</TableHead>
-                <TableHead className="px-4">{t.admin.colAction}</TableHead>
+                <TableHead className="px-4">{t.admin.colWhatDone}</TableHead>
                 <TableHead className="px-4">{t.admin.colDiff}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {auditLogs.map((log) => (
-                <TableRow key={log.id}>
-                  <TableCell className="px-4 py-3 font-mono text-muted-foreground tabular-nums whitespace-nowrap">
-                    <FileClock className="inline h-3.5 w-3.5 mr-1 text-muted-foreground" />
-                    {log.created_at.slice(0, 19).replace('T', ' ')}
-                  </TableCell>
-                  <TableCell className="px-4 py-3 font-semibold text-foreground">
-                    {log.event_title || `#${log.event_id}`}
-                  </TableCell>
-                  <TableCell className="px-4 py-3 text-foreground/85">
-                    {log.actor_name} ({log.actor_email})
-                  </TableCell>
-                  <TableCell className="px-4 py-3 font-mono text-brand">
-                    {log.entity} · {log.action}
-                  </TableCell>
-                  <TableCell className="px-4 py-3 font-mono text-muted-foreground">
-                    {log.old_value ? `${log.old_value} → ` : ''}
-                    {log.new_value}
-                  </TableCell>
-                </TableRow>
-              ))}
+              {auditLogs.map((log) => {
+                const beforeText = formatAuditStateSide(log, log.old_value, true);
+                const afterText = formatAuditStateSide(log, log.new_value, false);
+                const contextParts: string[] = [];
+                if (log.stage_title) contextParts.push(log.stage_title);
+                if (log.participant_name) {
+                  contextParts.push(
+                    log.team_name
+                      ? `${log.participant_name} (${log.team_name})`
+                      : log.participant_name,
+                  );
+                }
+                return (
+                  <TableRow key={log.id}>
+                    <TableCell className="px-4 py-3 font-mono text-muted-foreground tabular-nums whitespace-nowrap">
+                      <FileClock className="inline h-3.5 w-3.5 mr-1 text-muted-foreground" />
+                      {log.created_at.slice(0, 19).replace('T', ' ')}
+                    </TableCell>
+                    <TableCell className="px-4 py-3 font-semibold text-foreground">
+                      {log.event_title || `#${log.event_id}`}
+                    </TableCell>
+                    <TableCell className="px-4 py-3 text-foreground/85">
+                      <div>{log.actor_name}</div>
+                      <div className="text-[11px] text-muted-foreground">{log.actor_email}</div>
+                    </TableCell>
+                    <TableCell className="px-4 py-3">
+                      <div className="font-semibold text-brand">{getAuditActionTitle(log)}</div>
+                      {contextParts.length > 0 && (
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">
+                          {contextParts.join(' · ')}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="px-4 py-3 tabular-nums">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-muted-foreground">{beforeText}</span>
+                        <span aria-hidden="true" className="text-brand font-bold">
+                          →
+                        </span>
+                        <span className="font-semibold text-foreground">{afterText}</span>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </Card>

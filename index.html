@@ -22,12 +22,12 @@
     <meta name="apple-mobile-web-app-title" content="PlaceFest" />
     <link
       rel="apple-touch-icon"
-      href="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
+      href="/logo.png"
     />
     <link
       rel="icon"
       type="image/png"
-      href="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
+      href="/logo.png"
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -37,16 +37,30 @@
     />
     <script>
       (function () {
+        function getTimeBasedTheme() {
+          var hour = new Date().getHours();
+          return hour >= 6 && hour < 18 ? 'light' : 'dark';
+        }
         try {
+          var isManual = localStorage.getItem('placefest_theme_manual') === '1';
           var saved = localStorage.getItem('placefest_theme');
-          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark';
+          var theme = isManual && (saved === 'light' || saved === 'dark') ? saved : getTimeBasedTheme();
           if (theme === 'dark') {
             document.documentElement.classList.add('dark');
           } else {
             document.documentElement.classList.remove('dark');
           }
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', theme === 'dark' ? '#1C1F24' : '#E2E5E9');
+          }
         } catch (e) {
-          document.documentElement.classList.add('dark');
+          var fallbackTheme = getTimeBasedTheme();
+          if (fallbackTheme === 'dark') {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
         }
       })();
     </script>

@@ -6,7 +6,6 @@ import {cn} from '../../lib/utils';
 
 const Dialog = DialogPrimitive.Root;
 const DialogPortal = DialogPrimitive.Portal;
-const DialogClose = DialogPrimitive.Close;
 
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
@@ -15,7 +14,7 @@ const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-md',
+      'fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-md animate-ios-overlay',
       className,
     )}
     {...props}
@@ -35,7 +34,7 @@ const DialogContent = React.forwardRef<
         <DialogPrimitive.Content
           ref={ref}
           className={cn(
-            'relative w-full max-w-lg rounded-[28px] border border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/75 backdrop-blur-2xl liquid-glass p-5 sm:p-8 text-card-foreground my-auto max-h-[92vh] overflow-y-auto overflow-x-hidden focus:outline-none',
+            'relative w-full max-w-lg rounded-[28px] border border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/75 backdrop-blur-2xl liquid-glass p-5 sm:p-8 text-card-foreground my-auto max-h-[92vh] overflow-y-auto overflow-x-hidden focus:outline-none animate-ios-dialog',
             className,
           )}
           {...props}
@@ -83,13 +82,4 @@ const DialogDescription = React.forwardRef<
 ));
 DialogDescription.displayName = DialogPrimitive.Description.displayName;
 
-export {
-  Dialog,
-  DialogPortal,
-  DialogOverlay,
-  DialogClose,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-};
+export {Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription};

@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import type {Express, NextFunction, Request, Response} from 'express';
+import QRCode from 'qrcode';
 import {
   hashPassword,
   issueToken,
+  issueTwoFaPendingToken,
   optionalAuth,
   requireAuth,
   verifyPassword,
+  verifyTwoFaPendingToken,
 } from './auth.ts';
 import {assignUserRole, dbAll, dbGet, dbRun} from './db.ts';
 import {
@@ -20,6 +23,7 @@ import {
   type SeasonRuleDefinition,
 } from './scoring.ts';
 import {registerSetupRoutes} from './setup.ts';
+import {buildOtpAuthUri, generateTotpSecret, verifyTotpCode} from './totp.ts';
 import {validateApplicationValues} from './validation.ts';
 
 const ah =
@@ -51,6 +55,49 @@ function invalidateEventCache(eventId: number): void {
       responseCache.delete(key);
     }
   }
+}
+
+interface UserAccessBatch {
+  isOwner: boolean;
+  globalStaff: Set<string>;
+  eventRolesMap: Map<number, Set<string>>;
+}
+
+async function getUserAccessBatch(userId: number): Promise<UserAccessBatch> {
+  const rows = await dbAll<{
+    role_code: string;
+    scope: string;
+    event_id: number | null;
+  }>(
+    `SELECT role_code, scope, event_id
+     FROM user_roles
+     WHERE user_id = ? AND scope IN ('global', 'event')`,
+    userId,
+  );
+  let isOwner = false;
+  const globalStaff = new Set<string>();
+  const eventRolesMap = new Map<number, Set<string>>();
+  for (const r of rows) {
+    if (r.scope === 'global') {
+      if (r.role_code === 'owner') isOwner = true;
+      if (
+        r.role_code === 'event_admin' ||
+        r.role_code === 'organizer' ||
+        r.role_code === 'judge' ||
+        r.role_code === 'observer'
+      ) {
+        globalStaff.add(r.role_code);
+      }
+    } else if (r.scope === 'event' && r.event_id) {
+      let set = eventRolesMap.get(r.event_id);
+      if (!set) {
+        set = new Set<string>();
+        eventRolesMap.set(r.event_id, set);
+      }
+      set.add(r.role_code);
+    }
+  }
+  return {isOwner, globalStaff, eventRolesMap};
 }
 
 async function queueEmailNotification(params: {
@@ -554,14 +601,23 @@ export function registerApiRoutes(app: Express): void {
       await assignUserRole(user.id, 'owner', 'global', null);
 
       const token = issueToken({id: user.id, email: user.email});
+      const [roles, fullUser] = await Promise.all([
+        getAllUserRolesWithScope(user.id),
+        dbGet<{two_fa_enabled: number; email_verified: number}>(
+          `SELECT two_fa_enabled, email_verified FROM users WHERE id = ?`,
+          user.id,
+        ),
+      ]);
       res.json({
         token,
+        roles,
         user: {
           id: user.id,
           email: user.email,
           full_name: user.full_name,
-          email_verified: 1,
+          email_verified: fullUser?.email_verified ?? 1,
           banned: user.banned,
+          two_fa_enabled: fullUser?.two_fa_enabled ?? 0,
         },
       });
     }),
@@ -594,8 +650,10 @@ export function registerApiRoutes(app: Express): void {
         email_verified: number;
         banned: number;
         is_demo: number;
+        two_fa_enabled: number;
+        two_fa_secret: string | null;
       }>(
-        `SELECT id, email, full_name, email_verified, banned, is_demo
+        `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled, two_fa_secret
          FROM users WHERE id = ? AND is_demo = 1`,
         Number(userId),
       );
@@ -614,8 +672,30 @@ export function registerApiRoutes(app: Express): void {
         });
         return;
       }
+      if (user.two_fa_enabled && user.two_fa_secret) {
+        const tempToken = issueTwoFaPendingToken({id: user.id, email: user.email});
+        res.json({
+          requires2fa: true,
+          tempToken,
+          userPreview: {email: user.email, full_name: user.full_name},
+        });
+        return;
+      }
       const token = issueToken({id: user.id, email: user.email});
-      res.json({token, user});
+      const roles = await getAllUserRolesWithScope(user.id);
+      res.json({
+        token,
+        roles,
+        user: {
+          id: user.id,
+          email: user.email,
+          full_name: user.full_name,
+          email_verified: user.email_verified,
+          banned: user.banned,
+          is_demo: user.is_demo,
+          two_fa_enabled: user.two_fa_enabled,
+        },
+      });
     }),
   );
 
@@ -685,8 +765,10 @@ export function registerApiRoutes(app: Express): void {
       });
 
       const token = issueToken({id: userId, email: cleanEmail});
+      const roles = await getAllUserRolesWithScope(userId);
       res.status(201).json({
         token,
+        roles,
         verificationCodePreview: verifyToken,
         user: {
           id: userId,
@@ -694,6 +776,7 @@ export function registerApiRoutes(app: Express): void {
           full_name: cleanName,
           email_verified: 0,
           banned: 0,
+          two_fa_enabled: 0,
         },
       });
     }),
@@ -712,8 +795,11 @@ export function registerApiRoutes(app: Express): void {
         email_verified: number;
         banned: number;
         is_demo: number;
+        two_fa_enabled: number;
+        two_fa_secret: string | null;
       }>(
-        `SELECT id, email, full_name, password_hash, email_verified, banned, is_demo
+        `SELECT id, email, full_name, password_hash, email_verified, banned, is_demo,
+                two_fa_enabled, two_fa_secret
          FROM users WHERE email = ?`,
         cleanEmail,
       );
@@ -733,17 +819,170 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      if (user.two_fa_enabled && user.two_fa_secret) {
+        const tempToken = issueTwoFaPendingToken({id: user.id, email: user.email});
+        res.json({
+          requires2fa: true,
+          tempToken,
+          userPreview: {email: user.email, full_name: user.full_name},
+        });
+        return;
+      }
+
       const token = issueToken({id: user.id, email: user.email});
+      const roles = await getAllUserRolesWithScope(user.id);
       res.json({
         token,
+        roles,
         user: {
           id: user.id,
           email: user.email,
           full_name: user.full_name,
           email_verified: user.email_verified,
           banned: user.banned,
+          two_fa_enabled: user.two_fa_enabled,
         },
       });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/login/2fa`,
+    ah(async (req, res) => {
+      const {tempToken, code} = req.body as {tempToken?: string; code?: string};
+      if (!tempToken || !code) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Введите 6-значный код двухфакторной аутентификации',
+        });
+        return;
+      }
+      const pending = verifyTwoFaPendingToken(tempToken);
+      if (!pending) {
+        res.status(401).json({
+          code: 'INVALID_2FA_SESSION',
+          message: 'Сессия подтверждения 2FA истекла. Войдите заново.',
+        });
+        return;
+      }
+      const user = await dbGet<{
+        id: number;
+        email: string;
+        full_name: string;
+        email_verified: number;
+        banned: number;
+        is_demo: number;
+        two_fa_enabled: number;
+        two_fa_secret: string | null;
+      }>(
+        `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled, two_fa_secret
+         FROM users WHERE id = ?`,
+        pending.sub,
+      );
+      if (!user || user.banned) {
+        res.status(403).json({
+          code: 'ACCESS_DENIED',
+          message: 'Доступ запрещён',
+        });
+        return;
+      }
+      if (!user.two_fa_enabled || !user.two_fa_secret || !verifyTotpCode(user.two_fa_secret, code)) {
+        res.status(401).json({
+          code: 'INVALID_2FA_CODE',
+          message: 'Неверный код двухфакторной аутентификации',
+        });
+        return;
+      }
+
+      const token = issueToken({id: user.id, email: user.email});
+      const roles = await getAllUserRolesWithScope(user.id);
+      res.json({
+        token,
+        roles,
+        user: {
+          id: user.id,
+          email: user.email,
+          full_name: user.full_name,
+          email_verified: user.email_verified,
+          banned: user.banned,
+          two_fa_enabled: user.two_fa_enabled,
+        },
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/2fa/setup`,
+    requireAuth,
+    ah(async (req, res) => {
+      const secret = generateTotpSecret();
+      await dbRun(`UPDATE users SET two_fa_secret = ? WHERE id = ?`, secret, req.authUser!.id);
+      const otpauthUrl = buildOtpAuthUri(req.authUser!.email, secret, 'PlaceFest');
+      const qrDataUrl = await QRCode.toDataURL(otpauthUrl, {width: 220, margin: 1});
+      res.json({secret, otpauthUrl, qrDataUrl});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/2fa/enable`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {code} = req.body as {code?: string};
+      const row = await dbGet<{two_fa_secret: string | null}>(
+        `SELECT two_fa_secret FROM users WHERE id = ?`,
+        req.authUser!.id,
+      );
+      if (!row?.two_fa_secret) {
+        res.status(400).json({
+          code: 'TWO_FA_NOT_INITIALIZED',
+          message: 'Сначала сгенерируйте ключ настройки 2FA',
+        });
+        return;
+      }
+      if (!verifyTotpCode(row.two_fa_secret, code || '')) {
+        res.status(400).json({
+          code: 'INVALID_2FA_CODE',
+          message: 'Неверный 6-значный код из приложения-аутентификатора',
+        });
+        return;
+      }
+      await dbRun(`UPDATE users SET two_fa_enabled = 1 WHERE id = ?`, req.authUser!.id);
+      res.json({ok: true, two_fa_enabled: 1});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/2fa/disable`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {password, code} = req.body as {password?: string; code?: string};
+      const row = await dbGet<{
+        password_hash: string;
+        two_fa_enabled: number;
+        two_fa_secret: string | null;
+      }>(
+        `SELECT password_hash, two_fa_enabled, two_fa_secret FROM users WHERE id = ?`,
+        req.authUser!.id,
+      );
+      if (!row || !password || !verifyPassword(password, row.password_hash)) {
+        res.status(401).json({
+          code: 'INVALID_PASSWORD',
+          message: 'Неверный текущий пароль',
+        });
+        return;
+      }
+      if (row.two_fa_enabled && row.two_fa_secret && !verifyTotpCode(row.two_fa_secret, code || '')) {
+        res.status(400).json({
+          code: 'INVALID_2FA_CODE',
+          message: 'Введите корректный 6-значный код 2FA для отключения',
+        });
+        return;
+      }
+      await dbRun(
+        `UPDATE users SET two_fa_enabled = 0, two_fa_secret = NULL WHERE id = ?`,
+        req.authUser!.id,
+      );
+      res.json({ok: true, two_fa_enabled: 0});
     }),
   );
 
@@ -929,6 +1168,96 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  app.get(
+    `${apiPrefix}/users/me/teams`,
+    requireAuth,
+    ah(async (req, res) => {
+      const userId = req.authUser!.id;
+      const myTeams = await dbAll<{
+        id: number;
+        event_id: number;
+        name: string;
+        captain_user_id: number;
+      }>(
+        `SELECT DISTINCT t.id, t.event_id, t.name, t.captain_user_id
+         FROM teams t
+         JOIN team_members tm ON tm.team_id = t.id
+         WHERE tm.user_id = ?
+         ORDER BY t.created_at DESC`,
+        userId,
+      );
+
+      if (myTeams.length === 0) {
+        res.json({items: []});
+        return;
+      }
+
+      const teamIds = myTeams.map((t) => t.id);
+      const placeholders = teamIds.map(() => '?').join(',');
+      const captainTeamIds = myTeams
+        .filter((t) => t.captain_user_id === userId)
+        .map((t) => t.id);
+
+      const [memberRows, inviteRows] = await Promise.all([
+        dbAll<{
+          id: number;
+          team_id: number;
+          user_id: number;
+          source: string;
+          joined_at: string;
+          full_name: string;
+          email: string;
+        }>(
+          `SELECT tm.id, tm.team_id, tm.user_id, tm.source, tm.joined_at, u.full_name, u.email
+           FROM team_members tm
+           JOIN users u ON u.id = tm.user_id
+           WHERE tm.team_id IN (${placeholders})
+           ORDER BY tm.joined_at ASC`,
+          ...teamIds,
+        ),
+        captainTeamIds.length > 0
+          ? dbAll<{
+              id: number;
+              team_id: number;
+              token: string;
+              expires_at: string;
+              usage_limit: number;
+              used_count: number;
+              created_at: string;
+            }>(
+              `SELECT id, team_id, token, expires_at, usage_limit, used_count, created_at
+               FROM invites
+               WHERE team_id IN (${captainTeamIds.map(() => '?').join(',')})
+               ORDER BY created_at DESC`,
+              ...captainTeamIds,
+            )
+          : Promise.resolve([]),
+      ]);
+
+      const membersByTeam = new Map<number, typeof memberRows>();
+      for (const m of memberRows) {
+        const list = membersByTeam.get(m.team_id) ?? [];
+        list.push(m);
+        membersByTeam.set(m.team_id, list);
+      }
+
+      const invitesByTeam = new Map<number, typeof inviteRows>();
+      for (const inv of inviteRows) {
+        const list = invitesByTeam.get(inv.team_id) ?? [];
+        list.push(inv);
+        invitesByTeam.set(inv.team_id, list);
+      }
+
+      res.json({
+        items: myTeams.map((team) => ({
+          team,
+          members: membersByTeam.get(team.id) ?? [],
+          invites: invitesByTeam.get(team.id) ?? [],
+        })),
+      });
+    }),
+  );
+
   // ---------------- EVENTS & CATALOG ----------------
   app.get(
     `${apiPrefix}/events`,
@@ -938,8 +1267,52 @@ export function registerApiRoutes(app: Express): void {
       const cityId = req.query.city_id ? Number(req.query.city_id) : null;
       const format = req.query.format ? String(req.query.format) : null;
       const search = req.query.q ? String(req.query.q).trim().toLowerCase() : null;
-      const owner = req.authUser ? await isPortalOwner(req.authUser.id) : false;
-      const includeAll = req.query.include_all === '1' && owner;
+      const wantsMine = req.query.mine === '1';
+      const wantsAll = req.query.include_all === '1';
+
+      // Fast cached path for public catalog requests
+      if (!wantsMine && !wantsAll) {
+        let publishedRows = getCached<Array<Record<string, unknown>>>('catalog:published:all');
+        if (!publishedRows) {
+          const rawRows = await dbAll<Record<string, unknown>>(
+            `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
+                    ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
+                    u.full_name AS organizer_name,
+                    (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
+                    (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
+             FROM events e
+             JOIN countries co ON co.id = e.country_id
+             JOIN cities ci ON ci.id = e.city_id
+             JOIN users u ON u.id = e.owner_id
+             WHERE e.status = 'published'
+             ORDER BY e.start_date ASC`,
+          );
+          publishedRows = rawRows.map((rawEv) => ({
+            ...rawEv,
+            applications_count: Number(rawEv.applications_count ?? 0),
+            stages_count: Number(rawEv.stages_count ?? 0),
+          }));
+          setCached('catalog:published:all', publishedRows, 30_000);
+        }
+
+        const filtered = publishedRows.filter((ev) => {
+          if (countryId && Number(ev.country_id) !== countryId) return false;
+          if (cityId && Number(ev.city_id) !== cityId) return false;
+          if (format && format !== 'all' && String(ev.format) !== format) return false;
+          if (search) {
+            const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''}`.toLowerCase();
+            if (!hay.includes(search)) return false;
+          }
+          return true;
+        });
+
+        res.json({items: filtered});
+        return;
+      }
+
+      const batchAccess = req.authUser ? await getUserAccessBatch(req.authUser.id) : null;
+      const owner = Boolean(batchAccess?.isOwner);
+      const includeAll = wantsAll && owner;
 
       const rows = await dbAll<Record<string, unknown>>(
         `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
@@ -956,20 +1329,29 @@ export function registerApiRoutes(app: Express): void {
 
       const filtered: Array<Record<string, unknown>> = [];
       for (const rawEv of rows) {
+        const evId = Number(rawEv.id);
         const ev: Record<string, unknown> = {
           ...rawEv,
           applications_count: Number(rawEv.applications_count ?? 0),
           stages_count: Number(rawEv.stages_count ?? 0),
         };
+        const evStaffSet = batchAccess?.eventRolesMap.get(evId);
+        const canObserveEv = Boolean(
+          batchAccess &&
+            req.authUser &&
+            (owner ||
+              Number(rawEv.owner_id) === req.authUser.id ||
+              batchAccess.globalStaff.has('event_admin') ||
+              batchAccess.globalStaff.has('judge') ||
+              batchAccess.globalStaff.has('observer') ||
+              evStaffSet?.has('event_admin') ||
+              evStaffSet?.has('judge') ||
+              evStaffSet?.has('observer')),
+        );
+
         const status = String(ev.status);
-        let cachedAccess: Awaited<ReturnType<typeof getEffectiveEventAccess>> | null = null;
         if (!includeAll && status !== 'published') {
-          if (req.query.mine === '1' && req.authUser) {
-            cachedAccess = await getEffectiveEventAccess(req.authUser.id, Number(ev.id));
-            if (!cachedAccess.canObserve) continue;
-          } else {
-            continue;
-          }
+          if (!(wantsMine && canObserveEv)) continue;
         }
         if (countryId && Number(ev.country_id) !== countryId) continue;
         if (cityId && Number(ev.city_id) !== cityId) continue;
@@ -978,11 +1360,7 @@ export function registerApiRoutes(app: Express): void {
           const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
-        if (req.query.mine === '1' && req.authUser) {
-          const access =
-            cachedAccess ?? (await getEffectiveEventAccess(req.authUser.id, Number(ev.id)));
-          if (!access.canObserve && !owner) continue;
-        }
+        if (wantsMine && req.authUser && !canObserveEv) continue;
         filtered.push(ev);
       }
 
@@ -995,57 +1373,86 @@ export function registerApiRoutes(app: Express): void {
     optionalAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
-      const event = await dbGet<Record<string, unknown>>(
-        `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
-                ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
-                u.full_name AS organizer_name
-         FROM events e
-         JOIN countries co ON co.id = e.country_id
-         JOIN cities ci ON ci.id = e.city_id
-         JOIN users u ON u.id = e.owner_id
-         WHERE e.id = ?`,
-        eventId,
-      );
+      const cacheKey = `event:${eventId}:detail`;
+      let core = getCached<{
+        event: Record<string, unknown>;
+        stages: unknown[];
+        fields: unknown[];
+        teams: unknown[];
+      }>(cacheKey);
 
-      if (!event) {
-        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
-        return;
-      }
+      const authUserId = req.authUser?.id;
+      const [access, myApplication] = await Promise.all([
+        getEffectiveEventAccess(authUserId, eventId),
+        authUserId
+          ? dbGet(
+              `SELECT * FROM applications WHERE event_id = ? AND user_id = ?`,
+              eventId,
+              authUserId,
+            ).then((row) => row ?? null)
+          : Promise.resolve(null),
+      ]);
 
-      const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
-      if (event.status !== 'published' && !access.canObserve) {
+      if (!core) {
+        const event = await dbGet<Record<string, unknown>>(
+          `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
+                  ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
+                  u.full_name AS organizer_name
+           FROM events e
+           JOIN countries co ON co.id = e.country_id
+           JOIN cities ci ON ci.id = e.city_id
+           JOIN users u ON u.id = e.owner_id
+           WHERE e.id = ?`,
+          eventId,
+        );
+
+        if (!event) {
+          res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+          return;
+        }
+
+        if (event.status !== 'published' && !access.canObserve) {
+          res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+          return;
+        }
+
+        const [stages, fields, rawTeams] = await Promise.all([
+          dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`, eventId),
+          dbAll(
+            `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+            eventId,
+          ),
+          dbAll<Record<string, unknown>>(
+            `SELECT t.*, u.full_name AS captain_name,
+                    (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count
+             FROM teams t
+             JOIN users u ON u.id = t.captain_user_id
+             WHERE t.event_id = ?
+             ORDER BY t.created_at ASC`,
+            eventId,
+          ),
+        ]);
+
+        const teams = rawTeams.map((t) => ({
+          ...t,
+          members_count: Number(t.members_count ?? 0),
+        }));
+
+        core = {event, stages, fields, teams};
+        if (event.status === 'published') {
+          setCached(cacheKey, core, 30_000);
+        }
+      } else if (core.event.status !== 'published' && !access.canObserve) {
         res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
         return;
       }
 
-      const [stages, fields, rawTeams] = await Promise.all([
-        dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`, eventId),
-        dbAll(
-          `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
-          eventId,
-        ),
-        dbAll<Record<string, unknown>>(
-          `SELECT t.*, u.full_name AS captain_name,
-                  (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count
-           FROM teams t
-           JOIN users u ON u.id = t.captain_user_id
-           WHERE t.event_id = ?
-           ORDER BY t.created_at ASC`,
-          eventId,
-        ),
-      ]);
-
-      const teams = rawTeams.map((t) => ({
-        ...t,
-        members_count: Number(t.members_count ?? 0),
-      }));
-
       res.json({
-        event,
-        stages,
-        fields,
-        teams,
-        myAccess: access,
+        event: core.event,
+        stages: core.stages,
+        fields: core.fields,
+        teams: core.teams,
+        myAccess: {...access, myApplication},
       });
     }),
   );
@@ -1593,6 +2000,7 @@ export function registerApiRoutes(app: Express): void {
         String(metricType),
         Math.max(1, Number(judgesCount || 1)),
       );
+      invalidateEventCache(eventId);
       res.status(201).json({id: Number(r.lastInsertRowid)});
     }),
   );
@@ -1850,6 +2258,7 @@ export function registerApiRoutes(app: Express): void {
           email_verified: 0,
           banned: 0,
           is_demo: 0,
+          two_fa_enabled: 0,
         };
         issuedToken = issueToken({id: newUid, email: cleanEmail});
       }
@@ -2827,17 +3236,19 @@ export function registerApiRoutes(app: Express): void {
         ),
       ]);
 
-      if (event && stage) {
-        for (const r of recipients) {
-          await queueEmailNotification({
-            userId: r.id,
-            recipientEmail: r.email,
-            type: 'stage_published',
-            subject: `Опубликованы результаты этапа: ${event.title}`,
-            body: `Итоги этапа «${stage.title}» мероприятия «${event.title}» доступны в публичной таблице.`,
-            eventId,
-          });
-        }
+      if (event && stage && recipients.length > 0) {
+        await Promise.all(
+          recipients.map((r) =>
+            queueEmailNotification({
+              userId: r.id,
+              recipientEmail: r.email,
+              type: 'stage_published',
+              subject: `Опубликованы результаты этапа: ${event.title}`,
+              body: `Итоги этапа «${stage.title}» мероприятия «${event.title}» доступны в публичной таблице.`,
+              eventId,
+            }),
+          ),
+        );
       }
 
       invalidateEventCache(eventId);
@@ -2915,17 +3326,19 @@ export function registerApiRoutes(app: Express): void {
         ),
       ]);
 
-      if (event) {
-        for (const r of recipients) {
-          await queueEmailNotification({
-            userId: r.id,
-            recipientEmail: r.email,
-            type: 'season_published',
-            subject: `Опубликован итог сезона: ${event.title}`,
-            body: `Итоговая таблица сезона мероприятия «${event.title}» (версия правила v${calc.ruleVersion}) опубликована.`,
-            eventId,
-          });
-        }
+      if (event && recipients.length > 0) {
+        await Promise.all(
+          recipients.map((r) =>
+            queueEmailNotification({
+              userId: r.id,
+              recipientEmail: r.email,
+              type: 'season_published',
+              subject: `Опубликован итог сезона: ${event.title}`,
+              body: `Итоговая таблица сезона мероприятия «${event.title}» (версия правила v${calc.ruleVersion}) опубликована.`,
+              eventId,
+            }),
+          ),
+        );
       }
 
       invalidateEventCache(eventId);
@@ -3031,15 +3444,19 @@ export function registerApiRoutes(app: Express): void {
       const filtered = recipients.filter(
         (r) => targetStatus === 'all' || r.status === targetStatus,
       );
-      for (const r of filtered) {
-        await queueEmailNotification({
-          userId: r.id,
-          recipientEmail: r.email,
-          type: 'organizer_broadcast',
-          subject: subject.trim(),
-          body: body.trim(),
-          eventId,
-        });
+      if (filtered.length > 0) {
+        await Promise.all(
+          filtered.map((r) =>
+            queueEmailNotification({
+              userId: r.id,
+              recipientEmail: r.email,
+              type: 'organizer_broadcast',
+              subject: subject.trim(),
+              body: body.trim(),
+              eventId,
+            }),
+          ),
+        );
       }
       res.json({ok: true, sentCount: filtered.length});
     }),
@@ -3050,37 +3467,40 @@ export function registerApiRoutes(app: Express): void {
     `${apiPrefix}/analytics/events`,
     requireAuth,
     ah(async (req, res) => {
-      const owner = await isPortalOwner(req.authUser!.id);
+      const [batchAccess, allEvents] = await Promise.all([
+        getUserAccessBatch(req.authUser!.id),
+        dbAll<{
+          id: number;
+          owner_id: number;
+          title: string;
+          format: string;
+          status: string;
+          start_date: string;
+          city_name: string;
+          city_name_en: string | null;
+          country_name: string;
+          country_name_en: string | null;
+        }>(
+          `SELECT e.id, e.owner_id, e.title, e.format, e.status, e.start_date,
+                  ci.name_ru AS city_name, ci.name_en AS city_name_en,
+                  co.name_ru AS country_name, co.name_en AS country_name_en
+           FROM events e
+           JOIN cities ci ON ci.id = e.city_id
+           JOIN countries co ON co.id = e.country_id`,
+        ),
+      ]);
+      const owner = batchAccess.isOwner;
       const filterEventId = req.query.event_id ? Number(req.query.event_id) : null;
-
-      const allEvents = await dbAll<{
-        id: number;
-        title: string;
-        format: string;
-        status: string;
-        start_date: string;
-        city_name: string;
-        city_name_en: string | null;
-        country_name: string;
-        country_name_en: string | null;
-      }>(
-        `SELECT e.id, e.title, e.format, e.status, e.start_date,
-                ci.name_ru AS city_name, ci.name_en AS city_name_en,
-                co.name_ru AS country_name, co.name_en AS country_name_en
-         FROM events e
-         JOIN cities ci ON ci.id = e.city_id
-         JOIN countries co ON co.id = e.country_id`,
-      );
 
       const visibleEvents: typeof allEvents = [];
       for (const ev of allEvents) {
         if (filterEventId && ev.id !== filterEventId) continue;
-        if (owner) {
-          visibleEvents.push(ev);
-          continue;
-        }
-        const access = await getEffectiveEventAccess(req.authUser!.id, ev.id);
-        if (access.canViewAnalytics) {
+        const canView =
+          owner ||
+          Number(ev.owner_id) === req.authUser!.id ||
+          batchAccess.globalStaff.has('event_admin') ||
+          Boolean(batchAccess.eventRolesMap.get(ev.id)?.has('event_admin'));
+        if (canView) {
           visibleEvents.push(ev);
         }
       }
@@ -3195,18 +3615,220 @@ export function registerApiRoutes(app: Express): void {
         res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
         return;
       }
-      const users = await dbAll<{id: number; email: string; full_name: string; banned: number}>(
-        `SELECT id, email, full_name, email_verified, banned, is_demo, created_at
-         FROM users ORDER BY id ASC`,
-      );
+      const [users, globalRoleRows, eventRoleRows] = await Promise.all([
+        dbAll<{
+          id: number;
+          email: string;
+          full_name: string;
+          email_verified: number;
+          banned: number;
+          two_fa_enabled: number;
+          is_demo: number;
+          created_at: string;
+        }>(
+          `SELECT id, email, full_name, email_verified, banned, two_fa_enabled, is_demo, created_at
+           FROM users ORDER BY id ASC`,
+        ),
+        dbAll<{user_id: number; role_code: string; scope: string; name_ru: string}>(
+          `SELECT ur.user_id, ur.role_code, ur.scope, r.name_ru
+           FROM user_roles ur
+           JOIN roles r ON r.code = ur.role_code
+           WHERE ur.scope = 'global'`,
+        ),
+        dbAll<{
+          user_id: number;
+          role_code: string;
+          scope: string;
+          event_id: number;
+          event_title: string;
+          event_status: string;
+          name_ru: string;
+        }>(
+          `SELECT ur.user_id, ur.role_code, ur.scope, ur.event_id, e.title AS event_title,
+                  e.status AS event_status, r.name_ru
+           FROM user_roles ur
+           JOIN roles r ON r.code = ur.role_code
+           JOIN events e ON e.id = ur.event_id
+           WHERE ur.scope = 'event'
+           ORDER BY e.start_date DESC`,
+        ),
+      ]);
 
-      const enriched = await Promise.all(
-        users.map(async (u) => ({
+      const globalByUser = new Map<number, typeof globalRoleRows>();
+      for (const row of globalRoleRows) {
+        const list = globalByUser.get(row.user_id) ?? [];
+        list.push(row);
+        globalByUser.set(row.user_id, list);
+      }
+
+      const eventByUser = new Map<number, typeof eventRoleRows>();
+      for (const row of eventRoleRows) {
+        const list = eventByUser.get(row.user_id) ?? [];
+        list.push(row);
+        eventByUser.set(row.user_id, list);
+      }
+
+      const enriched = users.map((u) => {
+        const gRoles = (globalByUser.get(u.id) ?? []).map(({user_id: _uid, ...rest}) => rest);
+        const eRoles = (eventByUser.get(u.id) ?? []).map(({user_id: _uid, ...rest}) => rest);
+        const userIsOwner = gRoles.some((r) => r.role_code === 'owner');
+        return {
           ...u,
-          roles: await getAllUserRolesWithScope(u.id),
-        })),
-      );
+          isOwner: userIsOwner,
+          roles: {
+            globalRoles: gRoles,
+            eventRoles: eRoles,
+            participationRoles: [],
+          },
+        };
+      });
       res.json({items: enriched});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/users`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const {email, fullName, password, roleCode, eventId} = req.body as {
+        email?: string;
+        fullName?: string;
+        password?: string;
+        roleCode?: string;
+        eventId?: number | string | null;
+      };
+      const cleanEmail = (email || '').trim().toLowerCase();
+      const cleanName = (fullName || '').trim();
+      const allowedStaffCreateRoles = new Set(['event_admin', 'organizer', 'judge']);
+
+      if (!cleanEmail || !cleanEmail.includes('@') || !cleanName) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Укажите корректный email и имя пользователя',
+        });
+        return;
+      }
+      if (!password || password.length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Пароль должен содержать минимум 6 символов',
+        });
+        return;
+      }
+      if (!roleCode || !allowedStaffCreateRoles.has(roleCode)) {
+        res.status(400).json({
+          code: 'INVALID_ROLE',
+          message: 'Выберите допустимую роль: администратор, организатор или судья',
+        });
+        return;
+      }
+
+      const existing = await dbGet<{id: number}>(
+        `SELECT id FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+      if (existing) {
+        res.status(409).json({
+          code: 'EMAIL_EXISTS',
+          message: 'Пользователь с таким email уже существует',
+        });
+        return;
+      }
+
+      const pwHash = hashPassword(password);
+      const inserted = await dbRun(
+        `INSERT INTO users (email, full_name, password_hash, email_verified, pdn_consent, two_fa_enabled)
+         VALUES (?, ?, ?, 1, 1, 0)`,
+        cleanEmail,
+        cleanName,
+        pwHash,
+      );
+      const uid = Number(inserted.lastInsertRowid);
+
+      await assignUserRole(uid, 'participant', 'global', null);
+      await assignUserRole(uid, roleCode, 'global', null);
+
+      const parsedEventId = eventId ? Number(eventId) : 0;
+      if (parsedEventId > 0) {
+        const eventExists = await dbGet<{id: number}>(
+          `SELECT id FROM events WHERE id = ?`,
+          parsedEventId,
+        );
+        if (eventExists) {
+          const eventRole = roleCode === 'organizer' ? 'event_admin' : roleCode;
+          await assignUserRole(uid, eventRole, 'event', parsedEventId);
+        }
+      }
+
+      const roles = await getAllUserRolesWithScope(uid);
+      res.status(201).json({
+        item: {
+          id: uid,
+          email: cleanEmail,
+          full_name: cleanName,
+          email_verified: 1,
+          banned: 0,
+          two_fa_enabled: 0,
+          isOwner: false,
+          roles,
+        },
+      });
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/admin/users/:id/role`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const targetId = Number(req.params.id);
+      const {roleCode} = req.body as {roleCode?: string};
+      const allowedEditableRoles = new Set([
+        'participant',
+        'organizer',
+        'event_admin',
+        'judge',
+        'observer',
+      ]);
+
+      if (!roleCode || !allowedEditableRoles.has(roleCode)) {
+        res.status(400).json({
+          code: 'INVALID_ROLE',
+          message: 'Указана недопустимая роль',
+        });
+        return;
+      }
+      if (targetId === req.authUser!.id || (await isPortalOwner(targetId))) {
+        res.status(403).json({
+          code: 'CANNOT_MODIFY_OWNER',
+          message: 'Роль владельца портала нельзя изменить',
+        });
+        return;
+      }
+      const target = await dbGet<{id: number}>(`SELECT id FROM users WHERE id = ?`, targetId);
+      if (!target) {
+        res.status(404).json({code: 'USER_NOT_FOUND', message: 'Пользователь не найден'});
+        return;
+      }
+
+      await dbRun(
+        `DELETE FROM user_roles
+         WHERE user_id = ? AND scope = 'global' AND role_code != 'owner'`,
+        targetId,
+      );
+      await assignUserRole(targetId, 'participant', 'global', null);
+      if (roleCode !== 'participant') {
+        await assignUserRole(targetId, roleCode, 'global', null);
+      }
+
+      res.json({ok: true, roles: await getAllUserRolesWithScope(targetId)});
     }),
   );
 
@@ -3219,8 +3841,11 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
       const targetId = Number(req.params.id);
-      if (targetId === req.authUser!.id) {
-        res.status(400).json({code: 'CANNOT_BAN_SELF', message: 'Нельзя заблокировать самого себя'});
+      if (targetId === req.authUser!.id || (await isPortalOwner(targetId))) {
+        res.status(400).json({
+          code: 'CANNOT_BAN_OWNER',
+          message: 'Нельзя заблокировать владельца портала',
+        });
         return;
       }
       await dbRun(`UPDATE users SET banned = 1 WHERE id = ?`, targetId);
@@ -3261,7 +3886,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const rows = eventId
-        ? await dbAll(
+        ? await dbAll<Record<string, unknown>>(
             `SELECT al.*, u.full_name AS actor_name, u.email AS actor_email, e.title AS event_title
              FROM audit_logs al
              LEFT JOIN users u ON u.id = al.user_id
@@ -3270,7 +3895,7 @@ export function registerApiRoutes(app: Express): void {
              ORDER BY al.created_at DESC, al.id DESC LIMIT 100`,
             eventId,
           )
-        : await dbAll(
+        : await dbAll<Record<string, unknown>>(
             `SELECT al.*, u.full_name AS actor_name, u.email AS actor_email, e.title AS event_title
              FROM audit_logs al
              LEFT JOIN users u ON u.id = al.user_id
@@ -3278,7 +3903,118 @@ export function registerApiRoutes(app: Express): void {
              ORDER BY al.created_at DESC, al.id DESC LIMIT 150`,
           );
 
-      res.json({items: rows});
+      // Enrich audit rows with human-readable stage title & participant/team context in batch
+      const safeParse = (raw: unknown): Record<string, unknown> | null => {
+        if (typeof raw !== 'string' || !raw.trim()) return null;
+        try {
+          const parsed = JSON.parse(raw);
+          return parsed && typeof parsed === 'object'
+            ? (parsed as Record<string, unknown>)
+            : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const stageIds = new Set<number>();
+      const appIds = new Set<number>();
+      const resultIds = new Set<number>();
+      const parsedMap = new Map<
+        number,
+        {oldObj: Record<string, unknown> | null; newObj: Record<string, unknown> | null}
+      >();
+
+      for (const r of rows) {
+        const id = Number(r.id);
+        const oldObj = safeParse(r.old_value);
+        const newObj = safeParse(r.new_value);
+        parsedMap.set(id, {oldObj, newObj});
+
+        const sId = Number(newObj?.stageId ?? newObj?.stage_id ?? oldObj?.stageId ?? oldObj?.stage_id ?? 0);
+        if (sId > 0) stageIds.add(sId);
+
+        const aId = Number(
+          newObj?.applicationId ?? newObj?.application_id ?? oldObj?.applicationId ?? oldObj?.application_id ?? 0,
+        );
+        if (aId > 0) appIds.add(aId);
+
+        const entity = String(r.entity ?? '');
+        const entityId = Number(r.entity_id ?? 0);
+        if (entity === 'stage_adjustment' && entityId > 0) {
+          appIds.add(entityId);
+        } else if (entity === 'result' && entityId > 0) {
+          resultIds.add(entityId);
+          // Seeded audit entries used applicationId directly as entity_id
+          if (aId === 0) appIds.add(entityId);
+        }
+      }
+
+      const resultLookup = new Map<number, {stage_id: number; application_id: number}>();
+      if (resultIds.size > 0) {
+        const rIds = Array.from(resultIds);
+        const rRows = await dbAll<{id: number; stage_id: number; application_id: number}>(
+          `SELECT id, stage_id, application_id FROM results WHERE id IN (${rIds.map(() => '?').join(',')})`,
+          ...rIds,
+        );
+        for (const rr of rRows) {
+          resultLookup.set(rr.id, rr);
+          if (rr.stage_id) stageIds.add(rr.stage_id);
+          if (rr.application_id) appIds.add(rr.application_id);
+        }
+      }
+
+      const [stageRows, appRows] = await Promise.all([
+        stageIds.size > 0
+          ? dbAll<{id: number; title: string; metric_type: string}>(
+              `SELECT id, title, metric_type FROM stages WHERE id IN (${Array.from(stageIds).map(() => '?').join(',')})`,
+              ...Array.from(stageIds),
+            )
+          : Promise.resolve([]),
+        appIds.size > 0
+          ? dbAll<{id: number; team_name: string | null; participant_name: string}>(
+              `SELECT a.id, a.team_name, u.full_name AS participant_name
+               FROM applications a
+               JOIN users u ON u.id = a.user_id
+               WHERE a.id IN (${Array.from(appIds).map(() => '?').join(',')})`,
+              ...Array.from(appIds),
+            )
+          : Promise.resolve([]),
+      ]);
+
+      const stageById = new Map(stageRows.map((s) => [s.id, s]));
+      const appById = new Map(appRows.map((a) => [a.id, a]));
+
+      const enrichedRows = rows.map((r) => {
+        const id = Number(r.id);
+        const {oldObj, newObj} = parsedMap.get(id) ?? {oldObj: null, newObj: null};
+        const entity = String(r.entity ?? '');
+        const entityId = Number(r.entity_id ?? 0);
+        const resRow = entity === 'result' ? resultLookup.get(entityId) : undefined;
+
+        const resolvedStageId =
+          Number(newObj?.stageId ?? newObj?.stage_id ?? oldObj?.stageId ?? oldObj?.stage_id ?? 0) ||
+          resRow?.stage_id ||
+          0;
+        const resolvedAppId =
+          Number(
+            newObj?.applicationId ?? newObj?.application_id ?? oldObj?.applicationId ?? oldObj?.application_id ?? 0,
+          ) ||
+          resRow?.application_id ||
+          (entity === 'stage_adjustment' ? entityId : entity === 'result' ? entityId : 0);
+
+        const stageInfo = resolvedStageId ? stageById.get(resolvedStageId) : undefined;
+        const appInfo = resolvedAppId ? appById.get(resolvedAppId) : undefined;
+
+        return {
+          ...r,
+          stage_title: stageInfo?.title ?? null,
+          metric_type: stageInfo?.metric_type ?? null,
+          participant_name: appInfo?.participant_name ?? null,
+          team_name: appInfo?.team_name ?? null,
+        };
+      });
+
+      res.json({items: enrichedRows});
     }),
   );
 

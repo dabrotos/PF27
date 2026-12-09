@@ -13,7 +13,6 @@ import {
   Users,
   Wind,
 } from 'lucide-react';
-import {motion} from 'motion/react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
@@ -80,22 +79,19 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
   const loadDetail = () => {
     setLoading(true);
     setError(null);
-    Promise.all([
-      apiRequest<{
-        event: EventItem;
-        stages: StageItem[];
-        fields: FormFieldItem[];
-        teams: TeamSummary[];
-        myAccess: EffectiveAccess;
-      }>(`/events/${eventId}`),
-      apiRequest<EffectiveAccess>(`/events/${eventId}/my-access`),
-    ])
-      .then(([detail, myAccess]) => {
+    apiRequest<{
+      event: EventItem;
+      stages: StageItem[];
+      fields: FormFieldItem[];
+      teams: TeamSummary[];
+      myAccess: EffectiveAccess;
+    }>(`/events/${eventId}`)
+      .then((detail) => {
         setEvent(detail.event);
         setStages(detail.stages);
         setFields(detail.fields);
         setTeams(detail.teams);
-        setAccess(myAccess);
+        setAccess(detail.myAccess);
       })
       .catch((err) => setError(err.message || t.detail.loadError))
       .finally(() => setLoading(false));
@@ -140,16 +136,11 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
   });
 
   return (
-    <motion.div
-      initial={{opacity: 0, y: 6}}
-      animate={{opacity: 1, y: 0}}
-      transition={{duration: 0.16}}
-      className="space-y-8"
-    >
+    <div className="space-y-8">
       <button
         type="button"
         onClick={onBack}
-        className="inline-flex min-h-[40px] items-center gap-2 text-sm font-semibold text-muted-foreground hover:text-brand transition-colors cursor-pointer"
+        className="inline-flex min-h-[40px] items-center gap-2 text-sm font-semibold text-muted-foreground hover:text-brand transition-colors cursor-pointer ios-press"
       >
         <ArrowLeft className="h-4 w-4" />
         {t.detail.backToCatalog}
@@ -157,12 +148,13 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
 
       {/* Hero Split */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
-        <div className="lg:col-span-7 relative overflow-hidden rounded-[28px] border border-white/65 dark:border-white/30 bg-[#141517] min-h-[280px] liquid-glass">
+        <div className="lg:col-span-7 relative overflow-hidden rounded-[28px] border border-white/65 dark:border-white/30 bg-[#141517] min-h-[280px] liquid-glass animate-ios-card">
           {event.image_url ? (
             <>
               <img
                 src={event.image_url}
                 alt={event.title}
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="h-72 sm:h-80 lg:h-full w-full object-cover"
               />
@@ -462,6 +454,6 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
           loadDetail();
         }}
       />
-    </motion.div>
+    </div>
   );
 };

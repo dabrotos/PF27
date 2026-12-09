@@ -11,7 +11,6 @@ import {
 } from 'recharts';
 import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
-import {exportToCsv, exportToExcel, exportToPdf} from '../lib/exportUtils';
 import type {AuthUser} from '../types';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
@@ -85,8 +84,9 @@ export const AnalyticsView: React.FC<{
     );
   }
 
-  const handleExport = (fmt: 'xlsx' | 'csv' | 'pdf') => {
+  const handleExport = async (fmt: 'xlsx' | 'csv' | 'pdf') => {
     if (!data) return;
+    const {exportToCsv, exportToExcel, exportToPdf} = await import('../lib/exportUtils');
     const headers =
       lang === 'en'
         ? ['Event', 'Format', 'City', 'Total', 'Accepted', 'Rejected', 'Pending']
@@ -185,12 +185,13 @@ export const AnalyticsView: React.FC<{
               {code: '03', label: t.analytics.kpiAccepted, val: data.summary.acceptedApplications, highlight: false},
               {code: '04', label: t.analytics.kpiConv, val: `${data.summary.conversionRate}%`, highlight: true},
               {code: '05', label: t.analytics.kpiTeams, val: data.summary.totalTeams, highlight: false},
-            ].map((kpi) => (
+            ].map((kpi, idx) => (
               <Card
                 key={kpi.code}
                 variant={kpi.highlight ? 'matte' : 'default'}
                 interactive
-                className="p-4 flex flex-col justify-between"
+                className="p-4 flex flex-col justify-between animate-ios-card"
+                style={{animationDelay: `${idx * 35}ms`}}
               >
                 <div className="font-mono text-[11px] text-muted-foreground">
                   {kpi.code} · {kpi.label}

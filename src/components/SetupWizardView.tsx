@@ -171,7 +171,7 @@ export function SetupWizardView({
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
             <img
-              src="/assets/aistudio/Gemini_Generated_Image_adygqdadygqdadyg_d91adb22.png"
+              src="/logo.png"
               alt="PlaceFest"
               className="h-12 w-12 rounded-2xl object-cover bg-white shadow-sm"
             />

@@ -2,7 +2,6 @@ import {Download, FileSpreadsheet, FileText, Trophy} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
-import {exportToCsv, exportToExcel, exportToPdf} from '../lib/exportUtils';
 import type {EventItem, StageItem} from '../types';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
@@ -110,7 +109,8 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
 
   const currentEvent = events.find((e) => e.id === selectedEventId);
 
-  const handleExport = (format: 'xlsx' | 'csv' | 'pdf') => {
+  const handleExport = async (format: 'xlsx' | 'csv' | 'pdf') => {
+    const {exportToCsv, exportToExcel, exportToPdf} = await import('../lib/exportUtils');
     const title = currentEvent?.title || `Event ${selectedEventId}`;
     if (activeTab === 'season') {
       const headers =
@@ -270,7 +270,8 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
                 key={row.id}
                 variant={isLeader ? 'matte' : 'default'}
                 interactive
-                className="p-5 sm:p-6 flex flex-col justify-between gap-4"
+                className="p-5 sm:p-6 flex flex-col justify-between gap-4 animate-ios-card"
+                style={{animationDelay: `${idx * 45}ms`}}
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -314,7 +315,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
         </div>
       )}
 
-      <Card className="overflow-hidden">
+      <Card key={String(activeTab)} className="overflow-hidden animate-ios-tab">
         {loading ? (
           <div className="p-8 text-sm text-muted-foreground">{t.standings.loading}</div>
         ) : activeTab === 'season' ? (
