@@ -1,8 +1,8 @@
-import {Download, FileSpreadsheet, FileText, Trophy} from 'lucide-react';
+import {Download, FileSpreadsheet, FileText, Lock, Trophy} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
-import type {EventItem, StageItem} from '../types';
+import type {AuthUser, EventItem, StageItem} from '../types';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
 import {Select} from './ui/input';
@@ -18,6 +18,8 @@ import {TabsList, TabsTrigger} from './ui/tabs';
 
 interface StandingsViewProps {
   initialEventId?: number | null;
+  user: AuthUser | null;
+  onOpenAuth: () => void;
 }
 
 interface StageStandingRow {
@@ -44,7 +46,11 @@ interface SeasonStandingRow {
   published_at: string;
 }
 
-export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) => {
+export const StandingsView: React.FC<StandingsViewProps> = ({
+  initialEventId,
+  user,
+  onOpenAuth,
+}) => {
   const {t, lang, formatDate, getFormatLabel, getMetricLabel, getCityName} = useLanguage();
   const [events, setEvents] = useState<EventItem[]>([]);
   const [selectedEventId, setSelectedEventId] = useState<number>(initialEventId || 1);
@@ -66,6 +72,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
   }, [initialEventId]);
 
   useEffect(() => {
+    if (!user) return;
     apiRequest<{items: EventItem[]}>('/events')
       .then((res) => {
         setEvents(res.items);
@@ -74,10 +81,10 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
         }
       })
       .catch(() => {});
-  }, [initialEventId]);
+  }, [initialEventId, user]);
 
   useEffect(() => {
-    if (!selectedEventId) return;
+    if (!user || !selectedEventId) return;
     setLoading(true);
     Promise.all([
       apiRequest<{items: StageItem[]}>(`/events/${selectedEventId}/stages`),
@@ -95,17 +102,31 @@ export const StandingsView: React.FC<StandingsViewProps> = ({initialEventId}) =>
           setActiveTab('season');
         }
       })
+      .catch(() => {})
       .finally(() => setLoading(false));
-  }, [selectedEventId]);
+  }, [selectedEventId, user]);
 
   useEffect(() => {
-    if (activeTab === 'season' || !selectedEventId) return;
+    if (!user || activeTab === 'season' || !selectedEventId) return;
     apiRequest<{published: boolean; stage: StageItem; standings: StageStandingRow[]}>(
       `/events/${selectedEventId}/stages/${activeTab}/standings`,
     )
       .then((res) => setStageStandings(res))
       .catch(() => {});
-  }, [activeTab, selectedEventId]);
+  }, [activeTab, selectedEventId, user]);
+
+  if (!user) {
+    return (
+      <Card variant="matte" className="mx-auto max-w-lg p-10 text-center">
+        <Lock className="mx-auto h-10 w-10 text-brand" />
+        <h2 className="mt-4 text-lg font-bold text-foreground">{t.standings.guestTitle}</h2>
+        <p className="mt-2 text-sm text-muted-foreground">{t.standings.guestDesc}</p>
+        <Button type="button" size="lg" onClick={onOpenAuth} className="mt-5">
+          {t.standings.loginBtn}
+        </Button>
+      </Card>
+    );
+  }
 
   const currentEvent = events.find((e) => e.id === selectedEventId);
 

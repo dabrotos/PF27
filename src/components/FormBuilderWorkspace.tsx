@@ -981,7 +981,7 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
                                   {t.organizer.validationSectionTitle}
                                 </div>
                                 {draft.type === 'number' && (
-                                  <div className="grid grid-cols-2 gap-2.5">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                                     <Input
                                       type="number"
                                       value={draft.validationRule.min ?? ''}
@@ -1038,7 +1038,7 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
                                   />
                                 )}
                                 {draft.type === 'date' && (
-                                  <div className="grid grid-cols-2 gap-2.5">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                                     <Input
                                       type="date"
                                       value={draft.validationRule.dateMin ?? ''}

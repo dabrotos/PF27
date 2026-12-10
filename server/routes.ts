@@ -8,9 +8,11 @@ import {
   optionalAuth,
   requireAuth,
   verifyPassword,
+  verifyToken,
   verifyTwoFaPendingToken,
 } from './auth.ts';
 import {assignUserRole, dbAll, dbGet, dbRun} from './db.ts';
+import {isSmtpConfigured, sendMailIfConfigured} from './mailer.ts';
 import {
   getAllUserRolesWithScope,
   getEffectiveEventAccess,
@@ -107,7 +109,7 @@ async function queueEmailNotification(params: {
   subject: string;
   body: string;
   eventId?: number | null;
-}): Promise<void> {
+}): Promise<boolean> {
   await dbRun(
     `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id)
      VALUES (?, ?, ?, 'email', ?, ?, ?)`,
@@ -118,6 +120,16 @@ async function queueEmailNotification(params: {
     params.body,
     params.eventId ?? null,
   );
+  try {
+    return await sendMailIfConfigured({
+      to: params.recipientEmail,
+      subject: params.subject,
+      text: params.body,
+    });
+  } catch (err) {
+    console.error('SMTP delivery error:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }
 
 async function logResultAudit(params: {
@@ -208,6 +220,139 @@ async function syncTeamMembershipOnAccept(
 
 export function registerApiRoutes(app: Express): void {
   const apiPrefix = '/api/v1';
+
+  // ---------------- IDEMPOTENCY MIDDLEWARE ----------------
+  const IDEMPOTENCY_MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+  const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+  const inFlightIdempotency = new Set<string>();
+
+  app.use(
+    apiPrefix,
+    ah(async (req, res, next) => {
+      if (!IDEMPOTENCY_MUTATION_METHODS.has(req.method)) {
+        next();
+        return;
+      }
+      if (req.path.startsWith('/auth/')) {
+        next();
+        return;
+      }
+      const rawKey = req.header('idempotency-key')?.trim();
+      if (!rawKey) {
+        next();
+        return;
+      }
+      if (rawKey.length > 128 || /[\r\n\0]/.test(rawKey)) {
+        res.status(400).json({
+          code: 'INVALID_IDEMPOTENCY_KEY',
+          message: 'Некорректный заголовок Idempotency-Key',
+        });
+        return;
+      }
+
+      const authHeader = req.headers.authorization;
+      let actorKey = `ip:${req.ip || 'anon'}`;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const decoded = verifyToken(authHeader.slice(7).trim());
+        if (decoded) {
+          actorKey = `user:${decoded.sub}`;
+        }
+      }
+
+      const fullPath = `${apiPrefix}${req.path}`;
+      const requestHash = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(req.body ?? {}))
+        .digest('hex');
+
+      const lockKey = `${req.method}:${fullPath}:${actorKey}:${rawKey}`;
+      if (inFlightIdempotency.has(lockKey)) {
+        res.status(409).json({
+          code: 'IDEMPOTENCY_IN_PROGRESS',
+          message: 'Идентичный запрос уже обрабатывается',
+        });
+        return;
+      }
+
+      const existing = await dbGet<{
+        request_hash: string;
+        status_code: number;
+        response_json: string;
+        created_at: string;
+      }>(
+        `SELECT request_hash, status_code, response_json, created_at
+         FROM idempotency_keys
+         WHERE idempotency_key = ? AND method = ? AND path = ? AND actor_key = ?`,
+        rawKey,
+        req.method,
+        fullPath,
+        actorKey,
+      );
+
+      if (existing) {
+        const createdMs = Date.parse(existing.created_at);
+        if (Number.isFinite(createdMs) && Date.now() - createdMs > IDEMPOTENCY_TTL_MS) {
+          await dbRun(
+            `DELETE FROM idempotency_keys
+             WHERE idempotency_key = ? AND method = ? AND path = ? AND actor_key = ?`,
+            rawKey,
+            req.method,
+            fullPath,
+            actorKey,
+          );
+        } else if (existing.request_hash !== requestHash) {
+          res.status(422).json({
+            code: 'IDEMPOTENCY_CONFLICT',
+            message: 'Ключ идемпотентности уже использовался с другими параметрами запроса',
+          });
+          return;
+        } else {
+          res.setHeader('Idempotent-Replayed', 'true');
+          let parsed: unknown = {};
+          try {
+            parsed = JSON.parse(existing.response_json);
+          } catch {
+            parsed = {};
+          }
+          res.status(existing.status_code).json(parsed);
+          return;
+        }
+      }
+
+      inFlightIdempotency.add(lockKey);
+      let persisted = false;
+      const origJson = res.json.bind(res);
+
+      const cleanup = () => {
+        inFlightIdempotency.delete(lockKey);
+      };
+      res.once('finish', cleanup);
+      res.once('close', cleanup);
+
+      res.json = ((body: unknown) => {
+        if (!persisted && res.statusCode < 500) {
+          persisted = true;
+          const serialized = JSON.stringify(body ?? {});
+          dbRun(
+            `INSERT INTO idempotency_keys (
+               idempotency_key, method, path, actor_key, request_hash, status_code, response_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (idempotency_key, method, path, actor_key) DO NOTHING`,
+            rawKey,
+            req.method,
+            fullPath,
+            actorKey,
+            requestHash,
+            res.statusCode,
+            serialized,
+          ).catch(() => {});
+        }
+        return origJson(body);
+      }) as Response['json'];
+
+      next();
+    }),
+  );
 
   registerSetupRoutes(app);
 
@@ -769,7 +914,6 @@ export function registerApiRoutes(app: Express): void {
       res.status(201).json({
         token,
         roles,
-        verificationCodePreview: verifyToken,
         user: {
           id: userId,
           email: cleanEmail,
@@ -782,11 +926,143 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  const LOGIN_MAX_FREE_ATTEMPTS = 3;
+  const LOGIN_BASE_COOLDOWN_MINUTES = 5;
+
+  const formatCooldownText = (seconds: number): string => {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    if (mins > 0 && secs > 0) return `${mins} мин. ${secs} сек.`;
+    if (mins > 0) return `${mins} мин.`;
+    return `${secs} сек.`;
+  };
+
+  async function recordFailedLoginAttempt(cleanEmail: string): Promise<{
+    locked: boolean;
+    failedAttempts: number;
+    lockoutLevel: number;
+    cooldownMinutes: number;
+    retryAfterSeconds: number;
+    lockedUntil: string | null;
+    remainingAttempts: number;
+  }> {
+    if (!cleanEmail) {
+      return {
+        locked: false,
+        failedAttempts: 1,
+        lockoutLevel: 0,
+        cooldownMinutes: 0,
+        retryAfterSeconds: 0,
+        lockedUntil: null,
+        remainingAttempts: LOGIN_MAX_FREE_ATTEMPTS - 1,
+      };
+    }
+    const existing = await dbGet<{
+      failed_attempts: number;
+      lockout_level: number;
+      locked_until: string | null;
+    }>(
+      `SELECT failed_attempts, lockout_level, locked_until FROM login_attempts WHERE email = ?`,
+      cleanEmail,
+    );
+    const prevFailed = Number(existing?.failed_attempts ?? 0);
+    const prevLevel = Number(existing?.lockout_level ?? 0);
+    const nextFailed = prevFailed + 1;
+
+    if (nextFailed < LOGIN_MAX_FREE_ATTEMPTS && prevLevel === 0) {
+      await dbRun(
+        `INSERT INTO login_attempts (email, failed_attempts, lockout_level, locked_until, updated_at)
+         VALUES (?, ?, 0, NULL, datetime('now'))
+         ON CONFLICT (email) DO UPDATE SET
+           failed_attempts = EXCLUDED.failed_attempts,
+           lockout_level = 0,
+           locked_until = NULL,
+           updated_at = EXCLUDED.updated_at`,
+        cleanEmail,
+        nextFailed,
+      );
+      return {
+        locked: false,
+        failedAttempts: nextFailed,
+        lockoutLevel: 0,
+        cooldownMinutes: 0,
+        retryAfterSeconds: 0,
+        lockedUntil: null,
+        remainingAttempts: Math.max(0, LOGIN_MAX_FREE_ATTEMPTS - nextFailed),
+      };
+    }
+
+    const nextLevel = prevLevel + 1;
+    const cooldownMinutes = LOGIN_BASE_COOLDOWN_MINUTES * Math.pow(3, nextLevel - 1);
+    const retryAfterSeconds = cooldownMinutes * 60;
+    const lockedUntil = new Date(Date.now() + retryAfterSeconds * 1000).toISOString();
+
+    await dbRun(
+      `INSERT INTO login_attempts (email, failed_attempts, lockout_level, locked_until, updated_at)
+       VALUES (?, ?, ?, ?, datetime('now'))
+       ON CONFLICT (email) DO UPDATE SET
+         failed_attempts = EXCLUDED.failed_attempts,
+         lockout_level = EXCLUDED.lockout_level,
+         locked_until = EXCLUDED.locked_until,
+         updated_at = EXCLUDED.updated_at`,
+      cleanEmail,
+      nextFailed,
+      nextLevel,
+      lockedUntil,
+    );
+
+    return {
+      locked: true,
+      failedAttempts: nextFailed,
+      lockoutLevel: nextLevel,
+      cooldownMinutes,
+      retryAfterSeconds,
+      lockedUntil,
+      remainingAttempts: 0,
+    };
+  }
+
+  async function resetLoginAttempts(cleanEmail: string): Promise<void> {
+    if (!cleanEmail) return;
+    await dbRun(`DELETE FROM login_attempts WHERE email = ?`, cleanEmail);
+  }
+
   app.post(
     `${apiPrefix}/auth/login`,
     ah(async (req, res) => {
       const {email, password} = req.body as {email?: string; password?: string};
       const cleanEmail = (email || '').trim().toLowerCase();
+
+      if (cleanEmail) {
+        const attemptRow = await dbGet<{
+          failed_attempts: number;
+          lockout_level: number;
+          locked_until: string | null;
+        }>(
+          `SELECT failed_attempts, lockout_level, locked_until FROM login_attempts WHERE email = ?`,
+          cleanEmail,
+        );
+        if (attemptRow?.locked_until) {
+          const lockedUntilMs = Date.parse(attemptRow.locked_until);
+          if (Number.isFinite(lockedUntilMs) && lockedUntilMs > Date.now()) {
+            const retryAfterSeconds = Math.max(1, Math.ceil((lockedUntilMs - Date.now()) / 1000));
+            const cooldownMinutes =
+              LOGIN_BASE_COOLDOWN_MINUTES * Math.pow(3, Math.max(0, Number(attemptRow.lockout_level) - 1));
+            res.setHeader('Retry-After', String(retryAfterSeconds));
+            res.status(429).json({
+              code: 'ACCOUNT_LOCKED_COOLDOWN',
+              message: `Превышено число попыток входа. Повторите через ${formatCooldownText(retryAfterSeconds)} или восстановите пароль через email.`,
+              retryAfterSeconds,
+              lockedUntil: attemptRow.locked_until,
+              cooldownMinutes,
+              failedAttempts: Number(attemptRow.failed_attempts),
+              lockoutLevel: Number(attemptRow.lockout_level),
+            });
+            return;
+          }
+        }
+      }
+
       const user = await dbGet<{
         id: number;
         email: string;
@@ -805,9 +1081,24 @@ export function registerApiRoutes(app: Express): void {
       );
 
       if (!user || !password || !verifyPassword(password, user.password_hash)) {
+        const state = await recordFailedLoginAttempt(cleanEmail);
+        if (state.locked) {
+          res.setHeader('Retry-After', String(state.retryAfterSeconds));
+          res.status(429).json({
+            code: 'ACCOUNT_LOCKED_COOLDOWN',
+            message: `Слишком много неверных попыток входа. Вход временно ограничен на ${state.cooldownMinutes} мин. Воспользуйтесь восстановлением пароля по email.`,
+            retryAfterSeconds: state.retryAfterSeconds,
+            lockedUntil: state.lockedUntil,
+            cooldownMinutes: state.cooldownMinutes,
+            failedAttempts: state.failedAttempts,
+            lockoutLevel: state.lockoutLevel,
+          });
+          return;
+        }
         res.status(401).json({
           code: 'INVALID_CREDENTIALS',
-          message: 'Неверный email или пароль',
+          message: `Неверный email или пароль. Осталось попыток до блокировки: ${state.remainingAttempts}`,
+          remainingAttempts: state.remainingAttempts,
         });
         return;
       }
@@ -828,6 +1119,8 @@ export function registerApiRoutes(app: Express): void {
         });
         return;
       }
+
+      await resetLoginAttempts(cleanEmail);
 
       const token = issueToken({id: user.id, email: user.email});
       const roles = await getAllUserRolesWithScope(user.id);
@@ -886,13 +1179,52 @@ export function registerApiRoutes(app: Express): void {
         });
         return;
       }
+      const attemptRow = await dbGet<{
+        failed_attempts: number;
+        lockout_level: number;
+        locked_until: string | null;
+      }>(
+        `SELECT failed_attempts, lockout_level, locked_until FROM login_attempts WHERE email = ?`,
+        user.email,
+      );
+      if (attemptRow?.locked_until) {
+        const lockedUntilMs = Date.parse(attemptRow.locked_until);
+        if (Number.isFinite(lockedUntilMs) && lockedUntilMs > Date.now()) {
+          const retryAfterSeconds = Math.max(1, Math.ceil((lockedUntilMs - Date.now()) / 1000));
+          const cooldownMinutes =
+            LOGIN_BASE_COOLDOWN_MINUTES * Math.pow(3, Math.max(0, Number(attemptRow.lockout_level) - 1));
+          res.setHeader('Retry-After', String(retryAfterSeconds));
+          res.status(429).json({
+            code: 'ACCOUNT_LOCKED_COOLDOWN',
+            message: `Превышено число попыток проверки. Повторите через ${formatCooldownText(retryAfterSeconds)} или восстановите пароль через email.`,
+            retryAfterSeconds,
+            lockedUntil: attemptRow.locked_until,
+            cooldownMinutes,
+          });
+          return;
+        }
+      }
       if (!user.two_fa_enabled || !user.two_fa_secret || !verifyTotpCode(user.two_fa_secret, code)) {
+        const state = await recordFailedLoginAttempt(user.email);
+        if (state.locked) {
+          res.setHeader('Retry-After', String(state.retryAfterSeconds));
+          res.status(429).json({
+            code: 'ACCOUNT_LOCKED_COOLDOWN',
+            message: `Превышено число попыток 2FA. Повторный вход возможен через ${state.cooldownMinutes} мин.`,
+            retryAfterSeconds: state.retryAfterSeconds,
+            lockedUntil: state.lockedUntil,
+            cooldownMinutes: state.cooldownMinutes,
+          });
+          return;
+        }
         res.status(401).json({
           code: 'INVALID_2FA_CODE',
           message: 'Неверный код двухфакторной аутентификации',
         });
         return;
       }
+
+      await resetLoginAttempts(user.email);
 
       const token = issueToken({id: user.id, email: user.email});
       const roles = await getAllUserRolesWithScope(user.id);
@@ -1016,6 +1348,18 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const {email} = req.body as {email?: string};
       const cleanEmail = (email || '').trim().toLowerCase();
+      const genericMessage =
+        'Если аккаунт с таким email зарегистрирован, код восстановления отправлен на вашу почту (действует 30 минут).';
+
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        res.json({
+          ok: true,
+          deliveryMethod: isSmtpConfigured() ? 'smtp' : 'inbox',
+          message: genericMessage,
+        });
+        return;
+      }
+
       const user = await dbGet<{id: number; email: string}>(
         `SELECT id, email FROM users WHERE email = ?`,
         cleanEmail,
@@ -1024,31 +1368,32 @@ export function registerApiRoutes(app: Express): void {
       if (!user) {
         res.json({
           ok: true,
-          message: 'Если аккаунт существует, инструкция отправлена на email',
+          deliveryMethod: isSmtpConfigured() ? 'smtp' : 'inbox',
+          message: genericMessage,
         });
         return;
       }
       const resetToken = crypto.randomBytes(6).toString('hex').toUpperCase();
       const expires = new Date(Date.now() + 30 * 60_000).toISOString();
       await dbRun(
-        `UPDATE users SET reset_token = ?, reset_expires_at = ? WHERE id = ?`,
+        `UPDATE users SET reset_token = ?, reset_expires_at = ?, reset_attempts = 0 WHERE id = ?`,
         resetToken,
         expires,
         user.id,
       );
 
-      await queueEmailNotification({
+      const deliveredViaSmtp = await queueEmailNotification({
         userId: user.id,
         recipientEmail: user.email,
         type: 'password_reset',
         subject: 'Восстановление пароля — PlaceFest',
-        body: `Код для сброса пароля: ${resetToken} (действует 30 минут).`,
+        body: `Код для сброса пароля в PlaceFest: ${resetToken}\nКод действует 30 минут. Если вы не запрашивали сброс пароля, проигнорируйте это письмо.`,
       });
 
       res.json({
         ok: true,
-        resetCodePreview: resetToken,
-        message: 'Код восстановления отправлен на email',
+        deliveryMethod: deliveredViaSmtp ? 'smtp' : 'inbox',
+        message: genericMessage,
       });
     }),
   );
@@ -1071,17 +1416,19 @@ export function registerApiRoutes(app: Express): void {
       }
       const user = await dbGet<{
         id: number;
+        email: string;
         reset_token: string | null;
         reset_expires_at: string | null;
+        reset_attempts: number;
       }>(
-        `SELECT id, reset_token, reset_expires_at FROM users WHERE email = ?`,
+        `SELECT id, email, reset_token, reset_expires_at, COALESCE(reset_attempts, 0) AS reset_attempts
+         FROM users WHERE email = ?`,
         cleanEmail,
       );
 
       if (
         !user ||
         !user.reset_token ||
-        user.reset_token !== (code || '').trim().toUpperCase() ||
         (user.reset_expires_at && user.reset_expires_at < new Date().toISOString())
       ) {
         res.status(400).json({
@@ -1091,12 +1438,40 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      if (user.reset_token !== (code || '').trim().toUpperCase()) {
+        const nextAttempts = Number(user.reset_attempts || 0) + 1;
+        if (nextAttempts >= 5) {
+          await dbRun(
+            `UPDATE users SET reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0 WHERE id = ?`,
+            user.id,
+          );
+          res.status(429).json({
+            code: 'RESET_ATTEMPTS_EXCEEDED',
+            message: 'Превышено число неверных попыток ввода кода. Запросите новый код по email.',
+          });
+          return;
+        }
+        await dbRun(
+          `UPDATE users SET reset_attempts = ? WHERE id = ?`,
+          nextAttempts,
+          user.id,
+        );
+        res.status(400).json({
+          code: 'INVALID_RESET_CODE',
+          message: 'Неверный код восстановления из письма',
+        });
+        return;
+      }
+
       await dbRun(
-        `UPDATE users SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL WHERE id = ?`,
+        `UPDATE users
+         SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0
+         WHERE id = ?`,
         hashPassword(newPassword),
         user.id,
       );
-      res.json({ok: true, message: 'Пароль обновлён'});
+      await resetLoginAttempts(user.email);
+      res.json({ok: true, message: 'Пароль обновлён. Ограничения на вход сброшены.'});
     }),
   );
 
@@ -1276,7 +1651,9 @@ export function registerApiRoutes(app: Express): void {
         if (!publishedRows) {
           const rawRows = await dbAll<Record<string, unknown>>(
             `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
-                    ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
+                    ci.name_ru AS city_name, ci.name_en AS city_name_en,
+                    COALESCE(e.venue_lat, ci.lat) AS lat,
+                    COALESCE(e.venue_lng, ci.lng) AS lng,
                     u.full_name AS organizer_name,
                     (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
                     (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
@@ -1310,13 +1687,17 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const wantsManage = req.query.manage === '1';
+
       const batchAccess = req.authUser ? await getUserAccessBatch(req.authUser.id) : null;
       const owner = Boolean(batchAccess?.isOwner);
       const includeAll = wantsAll && owner;
 
       const rows = await dbAll<Record<string, unknown>>(
         `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
-                ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
+                ci.name_ru AS city_name, ci.name_en AS city_name_en,
+                COALESCE(e.venue_lat, ci.lat) AS lat,
+                COALESCE(e.venue_lng, ci.lng) AS lng,
                 u.full_name AS organizer_name,
                 (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
                 (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
@@ -1336,22 +1717,24 @@ export function registerApiRoutes(app: Express): void {
           stages_count: Number(rawEv.stages_count ?? 0),
         };
         const evStaffSet = batchAccess?.eventRolesMap.get(evId);
-        const canObserveEv = Boolean(
+        const canManageEv = Boolean(
           batchAccess &&
             req.authUser &&
             (owner ||
               Number(rawEv.owner_id) === req.authUser.id ||
-              batchAccess.globalStaff.has('event_admin') ||
-              batchAccess.globalStaff.has('judge') ||
-              batchAccess.globalStaff.has('observer') ||
               evStaffSet?.has('event_admin') ||
-              evStaffSet?.has('judge') ||
-              evStaffSet?.has('observer')),
+              evStaffSet?.has('organizer')),
         );
+        const canObserveEv = Boolean(
+          batchAccess &&
+            req.authUser &&
+            (canManageEv || evStaffSet?.has('judge') || evStaffSet?.has('observer')),
+        );
+        const matchesMine = wantsManage ? canManageEv : canObserveEv;
 
         const status = String(ev.status);
         if (!includeAll && status !== 'published') {
-          if (!(wantsMine && canObserveEv)) continue;
+          if (!(wantsMine && matchesMine)) continue;
         }
         if (countryId && Number(ev.country_id) !== countryId) continue;
         if (cityId && Number(ev.city_id) !== cityId) continue;
@@ -1360,7 +1743,7 @@ export function registerApiRoutes(app: Express): void {
           const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
-        if (wantsMine && req.authUser && !canObserveEv) continue;
+        if (wantsMine && (!req.authUser || !matchesMine)) continue;
         filtered.push(ev);
       }
 
@@ -1396,7 +1779,9 @@ export function registerApiRoutes(app: Express): void {
       if (!core) {
         const event = await dbGet<Record<string, unknown>>(
           `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
-                  ci.name_ru AS city_name, ci.name_en AS city_name_en, ci.lat, ci.lng,
+                  ci.name_ru AS city_name, ci.name_en AS city_name_en,
+                  COALESCE(e.venue_lat, ci.lat) AS lat,
+                  COALESCE(e.venue_lng, ci.lng) AS lng,
                   u.full_name AS organizer_name
            FROM events e
            JOIN countries co ON co.id = e.country_id
@@ -1476,6 +1861,55 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  const DEFAULT_EVENT_IMAGES: Record<string, string> = {
+    car_audio: '/src/assets/images/event_car_audio_1796582853863.jpg',
+    tuning_expo: '/src/assets/images/event_auto_exhibition_1796582855289.jpg',
+    city_quest: '/src/assets/images/event_city_quest_1796582855138.jpg',
+    quiz: '/src/assets/images/event_quiz_arena_1796582855751.jpg',
+    sport: '/src/assets/images/event_motorsport_sprint_1796582854963.jpg',
+  };
+
+  function sanitizeEventImageUrl(
+    raw: unknown,
+  ): {ok: true; value: string | null} | {ok: false; message: string} {
+    if (raw === undefined || raw === null) {
+      return {ok: true, value: null};
+    }
+    if (typeof raw !== 'string') {
+      return {ok: false, message: 'Некорректный формат обложки мероприятия'};
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return {ok: true, value: null};
+    }
+    if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+      if (trimmed.length > 1_400_000) {
+        return {
+          ok: false,
+          message: 'Размер загруженной обложки слишком большой (максимум ~1 МБ)',
+        };
+      }
+      return {ok: true, value: trimmed};
+    }
+    if (/^\/(src\/assets|assets)\/[A-Za-z0-9/_\-.]+$/.test(trimmed) && !trimmed.includes('..')) {
+      return {ok: true, value: trimmed};
+    }
+    if (trimmed.length <= 600) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return {ok: true, value: parsed.toString()};
+        }
+      } catch {
+        // reject invalid URL below
+      }
+    }
+    return {
+      ok: false,
+      message: 'Укажите корректную http/https ссылку или загрузите изображение JPG/PNG/WebP',
+    };
+  }
+
   app.post(
     `${apiPrefix}/events`,
     requireAuth,
@@ -1493,6 +1927,11 @@ export function registerApiRoutes(app: Express): void {
         teamLimit,
         allowStaffParticipation,
         inviteOnly,
+        venueAddress,
+        venueLat,
+        venueLng,
+        imageUrl,
+        imageMobileUrl,
       } = req.body as Record<string, unknown>;
 
       if (!title || !format || !countryId || !cityId || !startDate || !endDate || !applicationDeadline) {
@@ -1503,20 +1942,64 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const defaultImages: Record<string, string> = {
-        car_audio: '/src/assets/images/event_car_audio_1796582853863.jpg',
-        tuning_expo: '/src/assets/images/event_auto_exhibition_1796582855289.jpg',
-        city_quest: '/src/assets/images/event_city_quest_1796582855138.jpg',
-        quiz: '/src/assets/images/event_quiz_arena_1796582855751.jpg',
-        sport: '/src/assets/images/event_motorsport_sprint_1796582854963.jpg',
-      };
+      const imageCheck = sanitizeEventImageUrl(imageUrl);
+      if (!imageCheck.ok) {
+        res.status(400).json({
+          code: 'INVALID_IMAGE_URL',
+          message: imageCheck.message,
+        });
+        return;
+      }
+
+      const mobileImageCheck = sanitizeEventImageUrl(imageMobileUrl);
+      if (!mobileImageCheck.ok) {
+        res.status(400).json({
+          code: 'INVALID_MOBILE_IMAGE_URL',
+          message: mobileImageCheck.message,
+        });
+        return;
+      }
+
+      const cleanVenueAddress =
+        typeof venueAddress === 'string' && venueAddress.trim()
+          ? venueAddress.trim().slice(0, 300)
+          : null;
+      const hasVenueLat = venueLat !== undefined && venueLat !== null && venueLat !== '';
+      const hasVenueLng = venueLng !== undefined && venueLng !== null && venueLng !== '';
+      let cleanVenueLat: number | null = null;
+      let cleanVenueLng: number | null = null;
+      if (hasVenueLat || hasVenueLng) {
+        const parsedLat = Number(venueLat);
+        const parsedLng = Number(venueLng);
+        if (
+          !Number.isFinite(parsedLat) ||
+          !Number.isFinite(parsedLng) ||
+          parsedLat < -90 ||
+          parsedLat > 90 ||
+          parsedLng < -180 ||
+          parsedLng > 180
+        ) {
+          res.status(400).json({
+            code: 'INVALID_VENUE_COORDS',
+            message: 'Некорректные координаты места проведения',
+          });
+          return;
+        }
+        cleanVenueLat = Number(parsedLat.toFixed(6));
+        cleanVenueLng = Number(parsedLng.toFixed(6));
+      }
+
+      const resolvedImageUrl =
+        imageCheck.value ?? DEFAULT_EVENT_IMAGES[String(format)] ?? DEFAULT_EVENT_IMAGES.sport;
+      const resolvedMobileImageUrl = mobileImageCheck.value ?? null;
 
       const result = await dbRun(
         `INSERT INTO events (
           owner_id, title, description, format, country_id, city_id,
           start_date, end_date, application_deadline, auto_accept, team_limit,
-          allow_staff_participation, status, invite_only, image_url
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?)`,
+          allow_staff_participation, status, invite_only, image_url, image_mobile_url,
+          venue_address, venue_lat, venue_lng
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?)`,
         req.authUser!.id,
         String(title).trim(),
         String(description || '').trim(),
@@ -1532,7 +2015,11 @@ export function registerApiRoutes(app: Express): void {
           : Math.max(0, Math.floor(Number(teamLimit))),
         allowStaffParticipation ? 1 : 0,
         inviteOnly ? 1 : 0,
-        defaultImages[String(format)] ?? defaultImages.sport,
+        resolvedImageUrl,
+        resolvedMobileImageUrl,
+        cleanVenueAddress,
+        cleanVenueLat,
+        cleanVenueLng,
       );
 
       const eventId = Number(result.lastInsertRowid);
@@ -1584,15 +2071,91 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const nextFormat = body.format !== undefined ? String(body.format) : String(existing.format);
+      let nextImageUrl = existing.image_url ? String(existing.image_url) : null;
+      if (body.imageUrl !== undefined) {
+        const imageCheck = sanitizeEventImageUrl(body.imageUrl);
+        if (!imageCheck.ok) {
+          res.status(400).json({
+            code: 'INVALID_IMAGE_URL',
+            message: imageCheck.message,
+          });
+          return;
+        }
+        nextImageUrl =
+          imageCheck.value ?? DEFAULT_EVENT_IMAGES[nextFormat] ?? DEFAULT_EVENT_IMAGES.sport;
+      }
+
+      let nextImageMobileUrl = existing.image_mobile_url
+        ? String(existing.image_mobile_url)
+        : null;
+      if (body.imageMobileUrl !== undefined) {
+        const mobileImageCheck = sanitizeEventImageUrl(body.imageMobileUrl);
+        if (!mobileImageCheck.ok) {
+          res.status(400).json({
+            code: 'INVALID_MOBILE_IMAGE_URL',
+            message: mobileImageCheck.message,
+          });
+          return;
+        }
+        nextImageMobileUrl = mobileImageCheck.value ?? null;
+      }
+
+      const nextVenueAddress =
+        body.venueAddress !== undefined
+          ? typeof body.venueAddress === 'string' && body.venueAddress.trim()
+            ? body.venueAddress.trim().slice(0, 300)
+            : null
+          : existing.venue_address;
+
+      let nextVenueLat: number | null =
+        existing.venue_lat !== null && existing.venue_lat !== undefined
+          ? Number(existing.venue_lat)
+          : null;
+      let nextVenueLng: number | null =
+        existing.venue_lng !== null && existing.venue_lng !== undefined
+          ? Number(existing.venue_lng)
+          : null;
+
+      if (body.venueLat !== undefined || body.venueLng !== undefined) {
+        if (
+          (body.venueLat === null || body.venueLat === '') &&
+          (body.venueLng === null || body.venueLng === '')
+        ) {
+          nextVenueLat = null;
+          nextVenueLng = null;
+        } else {
+          const parsedLat = Number(body.venueLat);
+          const parsedLng = Number(body.venueLng);
+          if (
+            !Number.isFinite(parsedLat) ||
+            !Number.isFinite(parsedLng) ||
+            parsedLat < -90 ||
+            parsedLat > 90 ||
+            parsedLng < -180 ||
+            parsedLng > 180
+          ) {
+            res.status(400).json({
+              code: 'INVALID_VENUE_COORDS',
+              message: 'Некорректные координаты места проведения',
+            });
+            return;
+          }
+          nextVenueLat = Number(parsedLat.toFixed(6));
+          nextVenueLng = Number(parsedLng.toFixed(6));
+        }
+      }
+
       await dbRun(
         `UPDATE events SET
           title = ?, description = ?, format = ?, country_id = ?, city_id = ?,
           start_date = ?, end_date = ?, application_deadline = ?,
-          auto_accept = ?, team_limit = ?, allow_staff_participation = ?, invite_only = ?
+          auto_accept = ?, team_limit = ?, allow_staff_participation = ?, invite_only = ?,
+          image_url = ?, image_mobile_url = ?, venue_address = ?, venue_lat = ?, venue_lng = ?
          WHERE id = ?`,
         body.title !== undefined ? String(body.title).trim() : existing.title,
         body.description !== undefined ? String(body.description).trim() : existing.description,
-        body.format !== undefined ? String(body.format) : existing.format,
+        nextFormat,
         body.countryId !== undefined ? Number(body.countryId) : existing.country_id,
         body.cityId !== undefined ? Number(body.cityId) : existing.city_id,
         body.startDate !== undefined ? String(body.startDate) : existing.start_date,
@@ -1611,6 +2174,11 @@ export function registerApiRoutes(app: Express): void {
             : 0
           : existing.allow_staff_participation,
         body.inviteOnly !== undefined ? (body.inviteOnly ? 1 : 0) : existing.invite_only,
+        nextImageUrl,
+        nextImageMobileUrl,
+        nextVenueAddress,
+        nextVenueLat,
+        nextVenueLng,
         eventId,
       );
 
@@ -1687,7 +2255,7 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const {email, roleCode} = req.body as {email?: string; roleCode?: StaffRoleCode};
-      if (!email || !roleCode || !['event_admin', 'judge', 'observer'].includes(roleCode)) {
+      if (!email || !roleCode || !['event_admin', 'organizer', 'judge', 'observer'].includes(roleCode)) {
         res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите email и корректную роль'});
         return;
       }
@@ -2090,6 +2658,98 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  app.get(
+    `${apiPrefix}/events/:id/applications/export`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageEvent) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message:
+            'Выгружать заявки могут только создатель, администратор или организатор этого мероприятия, а также владелец портала',
+        });
+        return;
+      }
+
+      const [apps, eventFields, values] = await Promise.all([
+        dbAll<Record<string, unknown>>(
+          `SELECT a.*, u.full_name AS participant_name, u.email AS participant_email
+           FROM applications a
+           JOIN users u ON u.id = a.user_id
+           WHERE a.event_id = ?
+           ORDER BY a.created_at DESC`,
+          eventId,
+        ),
+        dbAll<{id: number; label: string}>(
+          `SELECT id, label FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+          eventId,
+        ),
+        dbAll<{application_id: number; form_field_id: number; value: string}>(
+          `SELECT av.application_id, av.form_field_id, av.value
+           FROM application_values av
+           JOIN applications a ON a.id = av.application_id
+           WHERE a.event_id = ?`,
+          eventId,
+        ),
+      ]);
+
+      const byAppField = new Map<string, string>();
+      for (const v of values) {
+        byAppField.set(`${v.application_id}:${v.form_field_id}`, v.value);
+      }
+
+      const escapeCsvCell = (raw: unknown): string => {
+        let s = String(raw ?? '');
+        if (/^[=+\-@\t\r]/.test(s)) {
+          s = `'${s}`;
+        }
+        if (/[";\n\r,]/.test(s)) {
+          return `"${s.replace(/"/g, '""')}"`;
+        }
+        return s;
+      };
+
+      const headers = [
+        'ID',
+        'Участник',
+        'Email',
+        'Статус',
+        'Команда',
+        'Капитан',
+        'Дата подачи',
+        'Причина отклонения',
+        ...eventFields.map((f) => f.label),
+      ];
+
+      const lines = [
+        headers.map(escapeCsvCell).join(';'),
+        ...apps.map((a) => {
+          const row = [
+            a.id,
+            a.participant_name,
+            a.participant_email,
+            a.status,
+            a.team_name ?? '',
+            a.is_captain ? 'Да' : 'Нет',
+            a.submitted_at ?? a.created_at ?? '',
+            a.rejection_reason ?? '',
+            ...eventFields.map((f) => byAppField.get(`${a.id}:${f.id}`) ?? ''),
+          ];
+          return row.map(escapeCsvCell).join(';');
+        }),
+      ];
+
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="applications_event_${eventId}.csv"`,
+      );
+      res.send(`\uFEFF${lines.join('\n')}`);
+    }),
+  );
+
   app.post(
     `${apiPrefix}/events/:id/applications`,
     optionalAuth,
@@ -2379,17 +3039,24 @@ export function registerApiRoutes(app: Express): void {
         res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена'});
         return;
       }
-      if (Number(appRow.user_id) !== req.authUser!.id) {
-        res.status(403).json({code: 'FORBIDDEN', message: 'Можно редактировать только свою заявку'});
+
+      const eventId = Number(appRow.event_id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      const isApplicant = Number(appRow.user_id) === req.authUser!.id;
+      if (!isApplicant && !access.canManageEvent) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Нет прав для редактирования этой заявки',
+        });
         return;
       }
 
       const event = (await dbGet<Record<string, unknown>>(
         `SELECT * FROM events WHERE id = ?`,
-        Number(appRow.event_id),
+        eventId,
       ))!;
       const today = new Date().toISOString().slice(0, 10);
-      if (today > String(event.application_deadline)) {
+      if (!access.canManageEvent && today > String(event.application_deadline)) {
         res.status(409).json({
           code: 'DEADLINE_PASSED',
           message: 'Срок приёма заявок истёк',
@@ -2397,16 +3064,54 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const {values = {}, teamName, isCaptain} = req.body as {
+      const {
+        values,
+        teamName,
+        isCaptain,
+        status,
+        rejectionReason,
+      } = req.body as {
         values?: Record<string, string>;
-        teamName?: string;
+        teamName?: string | null;
         isCaptain?: boolean;
+        status?: 'draft' | 'submitted' | 'accepted' | 'rejected';
+        rejectionReason?: string | null;
       };
 
+      let nextStatus = String(appRow.status) as 'draft' | 'submitted' | 'accepted' | 'rejected';
+      if (status !== undefined) {
+        if (!access.canManageEvent) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'Только администратор или организатор может менять статус заявки',
+          });
+          return;
+        }
+        if (!['draft', 'submitted', 'accepted', 'rejected'].includes(status)) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Недопустимый статус заявки'});
+          return;
+        }
+        nextStatus = status;
+      }
+
+      const existingValRows = await dbAll<{form_field_id: number; value: string}>(
+        `SELECT form_field_id, value FROM application_values WHERE application_id = ?`,
+        appId,
+      );
+      const mergedValues: Record<string, string> = {};
+      for (const row of existingValRows) {
+        mergedValues[String(row.form_field_id)] = row.value;
+      }
+      if (values && typeof values === 'object') {
+        for (const [fid, val] of Object.entries(values)) {
+          mergedValues[String(fid)] = String(val ?? '');
+        }
+      }
+
       const validationErrors = await validateApplicationValues(
-        Number(appRow.event_id),
-        values,
-        appRow.status === 'draft',
+        eventId,
+        mergedValues,
+        nextStatus === 'draft' || access.canManageEvent,
       );
       if (validationErrors.length > 0) {
         res.status(400).json({
@@ -2417,24 +3122,87 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const nextTeamName =
+        teamName !== undefined
+          ? teamName && String(teamName).trim()
+            ? String(teamName).trim()
+            : null
+          : appRow.team_name
+            ? String(appRow.team_name)
+            : null;
+      const nextIsCaptain =
+        isCaptain !== undefined ? (isCaptain ? 1 : 0) : Number(appRow.is_captain ?? 0);
+
+      if (nextStatus === 'accepted' && nextTeamName) {
+        const sync = await syncTeamMembershipOnAccept(
+          eventId,
+          Number(appRow.user_id),
+          nextTeamName,
+          Boolean(nextIsCaptain),
+        );
+        if (!sync.ok) {
+          res.status(409).json(sync.error);
+          return;
+        }
+      }
+
+      let nextRejectionReason = appRow.rejection_reason
+        ? String(appRow.rejection_reason)
+        : null;
+      if (access.canManageEvent) {
+        if (rejectionReason !== undefined) {
+          nextRejectionReason =
+            rejectionReason && String(rejectionReason).trim()
+              ? String(rejectionReason).trim()
+              : null;
+        } else if (nextStatus !== 'rejected') {
+          nextRejectionReason = null;
+        }
+      }
+
+      const nextSubmittedAt =
+        nextStatus !== 'draft' && !appRow.submitted_at
+          ? new Date().toISOString()
+          : appRow.submitted_at;
+
       await dbRun(
-        `UPDATE applications SET team_name = ?, is_captain = ? WHERE id = ?`,
-        teamName !== undefined ? (teamName ? teamName.trim() : null) : appRow.team_name,
-        isCaptain !== undefined ? (isCaptain ? 1 : 0) : appRow.is_captain,
+        `UPDATE applications
+         SET team_name = ?, is_captain = ?, status = ?, rejection_reason = ?, submitted_at = ?
+         WHERE id = ?`,
+        nextTeamName,
+        nextIsCaptain,
+        nextStatus,
+        nextRejectionReason,
+        nextSubmittedAt,
         appId,
       );
 
-      for (const [fid, val] of Object.entries(values)) {
-        await dbRun(
-          `INSERT INTO application_values (application_id, form_field_id, value)
-           VALUES (?, ?, ?)
-           ON CONFLICT (application_id, form_field_id) DO UPDATE SET value = EXCLUDED.value`,
-          appId,
-          Number(fid),
-          String(val ?? '').trim(),
-        );
+      if (values && typeof values === 'object') {
+        for (const [fid, val] of Object.entries(values)) {
+          const fieldId = Number(fid);
+          if (!Number.isFinite(fieldId) || fieldId <= 0) continue;
+          const cleanVal = String(val ?? '').trim();
+          if (!cleanVal) {
+            await dbRun(
+              `DELETE FROM application_values WHERE application_id = ? AND form_field_id = ?`,
+              appId,
+              fieldId,
+            );
+          } else {
+            await dbRun(
+              `INSERT INTO application_values (application_id, form_field_id, value)
+               VALUES (?, ?, ?)
+               ON CONFLICT (application_id, form_field_id) DO UPDATE SET value = EXCLUDED.value`,
+              appId,
+              fieldId,
+              cleanVal,
+            );
+          }
+        }
       }
-      res.json({ok: true});
+
+      invalidateEventCache(eventId);
+      res.json({ok: true, status: nextStatus});
     }),
   );
 
@@ -3004,11 +3772,22 @@ export function registerApiRoutes(app: Express): void {
         req.authUser!.id,
       );
 
+      const cleanNote = note ? String(note).trim() : null;
+      const numericMetric = Number(metricValue);
+
       if (existing) {
+        if (
+          Number(existing.metric_value) === numericMetric &&
+          (existing.note ?? null) === cleanNote
+        ) {
+          res.json({ok: true, idempotent: true});
+          return;
+        }
+
         await dbRun(
           `UPDATE results SET metric_value = ?, note = ?, updated_at = datetime('now') WHERE id = ?`,
-          Number(metricValue),
-          note ? String(note).trim() : null,
+          numericMetric,
+          cleanNote,
           existing.id,
         );
 
@@ -3019,7 +3798,7 @@ export function registerApiRoutes(app: Express): void {
           userId: req.authUser!.id,
           action: 'UPDATE',
           oldValue: {stageId, applicationId, metric_value: existing.metric_value, note: existing.note},
-          newValue: {stageId, applicationId, metric_value: Number(metricValue), note: note ?? null},
+          newValue: {stageId, applicationId, metric_value: numericMetric, note: cleanNote},
         });
       } else {
         const ins = await dbRun(
@@ -3028,8 +3807,8 @@ export function registerApiRoutes(app: Express): void {
           stageId,
           Number(applicationId),
           req.authUser!.id,
-          Number(metricValue),
-          note ? String(note).trim() : null,
+          numericMetric,
+          cleanNote,
         );
 
         await logResultAudit({
@@ -3039,7 +3818,7 @@ export function registerApiRoutes(app: Express): void {
           userId: req.authUser!.id,
           action: 'CREATE',
           oldValue: null,
-          newValue: {stageId, applicationId, metric_value: Number(metricValue), note: note ?? null},
+          newValue: {stageId, applicationId, metric_value: numericMetric, note: cleanNote},
         });
       }
 
@@ -3047,6 +3826,13 @@ export function registerApiRoutes(app: Express): void {
       res.json({ok: true});
     }),
   );
+
+  app.all(`${apiPrefix}/stages/:id/results`, requireAuth, (_req, res) => {
+    res.status(405).json({
+      code: 'METHOD_NOT_ALLOWED',
+      message: 'Метод не поддерживается для результатов этапа',
+    });
+  });
 
   app.patch(
     `${apiPrefix}/results/:id`,
@@ -3081,10 +3867,20 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const numericMetric = Number(metricValue);
+      const nextNote = note !== undefined ? String(note) : existing.note;
+      if (
+        Number(existing.metric_value) === numericMetric &&
+        (existing.note ?? null) === (nextNote ?? null)
+      ) {
+        res.json({ok: true, idempotent: true});
+        return;
+      }
+
       await dbRun(
         `UPDATE results SET metric_value = ?, note = ?, updated_at = datetime('now') WHERE id = ?`,
-        Number(metricValue),
-        note !== undefined ? String(note) : existing.note,
+        numericMetric,
+        nextNote,
         resultId,
       );
 
@@ -3095,13 +3891,27 @@ export function registerApiRoutes(app: Express): void {
         userId: req.authUser!.id,
         action: 'UPDATE',
         oldValue: {metric_value: existing.metric_value, note: existing.note},
-        newValue: {metric_value: Number(metricValue), note: note ?? existing.note},
+        newValue: {metric_value: numericMetric, note: nextNote},
       });
 
       invalidateEventCache(existing.event_id);
       res.json({ok: true});
     }),
   );
+
+  app.all(`${apiPrefix}/results`, requireAuth, (_req, res) => {
+    res.status(405).json({
+      code: 'METHOD_NOT_ALLOWED',
+      message: 'Операция с результатами запрещена',
+    });
+  });
+
+  app.all(`${apiPrefix}/results/:id`, requireAuth, (_req, res) => {
+    res.status(405).json({
+      code: 'METHOD_NOT_ALLOWED',
+      message: 'Операция с результатами запрещена',
+    });
+  });
 
   app.post(
     `${apiPrefix}/stages/:id/adjust`,
@@ -3132,11 +3942,31 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const prev = await dbGet(
+      const prev = await dbGet<{
+        adjusted_score: number | null;
+        manual_place: number | null;
+        note: string | null;
+      }>(
         `SELECT * FROM stage_adjustments WHERE stage_id = ? AND application_id = ?`,
         stageId,
         Number(applicationId),
       );
+
+      const nextAdjScore =
+        adjustedScore !== undefined && adjustedScore !== null ? Number(adjustedScore) : null;
+      const nextManualPlace =
+        manualPlace !== undefined && manualPlace !== null ? Number(manualPlace) : null;
+      const nextNote = note ? String(note) : 'Корректировка организатора';
+
+      if (
+        prev &&
+        (prev.adjusted_score ?? null) === nextAdjScore &&
+        (prev.manual_place ?? null) === nextManualPlace &&
+        (prev.note ?? null) === nextNote
+      ) {
+        res.json({ok: true, idempotent: true});
+        return;
+      }
 
       await dbRun(
         `INSERT INTO stage_adjustments (stage_id, application_id, adjusted_score, manual_place, note, updated_by, updated_at)
@@ -3149,9 +3979,9 @@ export function registerApiRoutes(app: Express): void {
            updated_at = EXCLUDED.updated_at`,
         stageId,
         Number(applicationId),
-        adjustedScore !== undefined && adjustedScore !== null ? Number(adjustedScore) : null,
-        manualPlace !== undefined && manualPlace !== null ? Number(manualPlace) : null,
-        note ? String(note) : 'Корректировка организатора',
+        nextAdjScore,
+        nextManualPlace,
+        nextNote,
         req.authUser!.id,
       );
 
@@ -3162,7 +3992,7 @@ export function registerApiRoutes(app: Express): void {
         userId: req.authUser!.id,
         action: prev ? 'UPDATE' : 'CREATE',
         oldValue: prev ?? null,
-        newValue: {stageId, adjustedScore, manualPlace, note},
+        newValue: {stageId, adjustedScore: nextAdjScore, manualPlace: nextManualPlace, note: nextNote},
       });
 
       invalidateEventCache(stage.event_id);
@@ -3170,10 +4000,17 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
-  // ---------------- STANDINGS (PUBLIC) & PUBLISHING ----------------
+  app.all(`${apiPrefix}/stages/:id/adjust`, requireAuth, (_req, res) => {
+    res.status(405).json({
+      code: 'METHOD_NOT_ALLOWED',
+      message: 'Метод не поддерживается для корректировки',
+    });
+  });
+
+  // ---------------- STANDINGS (AUTHENTICATED) & PUBLISHING ----------------
   app.get(
     `${apiPrefix}/events/:id/stages/:stageId/standings`,
-    optionalAuth,
+    requireAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const stageId = Number(req.params.stageId);
@@ -3188,7 +4025,7 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
       if (stage.status !== 'published' && !access.canObserve) {
         res.json({published: false, stage, standings: []});
         return;
@@ -3207,6 +4044,13 @@ export function registerApiRoutes(app: Express): void {
       res.json(payload);
     }),
   );
+
+  app.all(`${apiPrefix}/events/:id/stages/:stageId/standings`, requireAuth, (_req, res) => {
+    res.status(405).json({
+      code: 'METHOD_NOT_ALLOWED',
+      message: 'Операция со сводной таблицей этапа запрещена',
+    });
+  });
 
   app.post(
     `${apiPrefix}/events/:id/stages/:stageId/publish`,
@@ -3244,7 +4088,7 @@ export function registerApiRoutes(app: Express): void {
               recipientEmail: r.email,
               type: 'stage_published',
               subject: `Опубликованы результаты этапа: ${event.title}`,
-              body: `Итоги этапа «${stage.title}» мероприятия «${event.title}» доступны в публичной таблице.`,
+              body: `Итоги этапа «${stage.title}» мероприятия «${event.title}» доступны в сводной таблице после входа на портал.`,
               eventId,
             }),
           ),
@@ -3258,7 +4102,7 @@ export function registerApiRoutes(app: Express): void {
 
   app.get(
     `${apiPrefix}/events/:id/standings`,
-    optionalAuth,
+    requireAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const cacheKey = `event:${eventId}:season`;
@@ -3290,6 +4134,13 @@ export function registerApiRoutes(app: Express): void {
       res.json(payload);
     }),
   );
+
+  app.all(`${apiPrefix}/events/:id/standings`, requireAuth, (_req, res) => {
+    res.status(405).json({
+      code: 'METHOD_NOT_ALLOWED',
+      message: 'Операция со сводной таблицей сезона запрещена',
+    });
+  });
 
   app.post(
     `${apiPrefix}/events/:id/standings/publish`,
@@ -3375,20 +4226,39 @@ export function registerApiRoutes(app: Express): void {
           return;
         }
 
+        const serializedDef = JSON.stringify(ruleDefinition);
+        const activeRule = await dbGet<{version: number; name: string; rule_definition: string}>(
+          `SELECT version, name, rule_definition
+           FROM season_rules
+           WHERE event_id = ? AND active = 1
+           ORDER BY version DESC LIMIT 1`,
+          eventId,
+        );
+
         const maxVer = await dbGet<{v: number | string}>(
           `SELECT COALESCE(MAX(version), 0) AS v FROM season_rules WHERE event_id = ?`,
           eventId,
         );
         const currentMaxVer = Number(maxVer?.v ?? 0);
         const nextVersion = currentMaxVer + 1;
+        const cleanRuleName = (name || `Правило сезона v${nextVersion}`).trim();
+
+        if (
+          activeRule &&
+          activeRule.rule_definition === serializedDef &&
+          (!name || activeRule.name === cleanRuleName)
+        ) {
+          res.json({ok: true, idempotent: true, version: Number(activeRule.version), ...preview});
+          return;
+        }
 
         await dbRun(`UPDATE season_rules SET active = 0 WHERE event_id = ?`, eventId);
         const ins = await dbRun(
           `INSERT INTO season_rules (event_id, name, rule_definition, version, active)
            VALUES (?, ?, ?, ?, 1)`,
           eventId,
-          (name || `Правило сезона v${nextVersion}`).trim(),
-          JSON.stringify(ruleDefinition),
+          cleanRuleName,
+          serializedDef,
           nextVersion,
         );
 
@@ -3495,11 +4365,11 @@ export function registerApiRoutes(app: Express): void {
       const visibleEvents: typeof allEvents = [];
       for (const ev of allEvents) {
         if (filterEventId && ev.id !== filterEventId) continue;
+        const evRoles = batchAccess.eventRolesMap.get(ev.id);
         const canView =
           owner ||
           Number(ev.owner_id) === req.authUser!.id ||
-          batchAccess.globalStaff.has('event_admin') ||
-          Boolean(batchAccess.eventRolesMap.get(ev.id)?.has('event_admin'));
+          Boolean(evRoles?.has('event_admin') || evRoles?.has('organizer'));
         if (canView) {
           visibleEvents.push(ev);
         }
@@ -3759,8 +4629,7 @@ export function registerApiRoutes(app: Express): void {
           parsedEventId,
         );
         if (eventExists) {
-          const eventRole = roleCode === 'organizer' ? 'event_admin' : roleCode;
-          await assignUserRole(uid, eventRole, 'event', parsedEventId);
+          await assignUserRole(uid, roleCode, 'event', parsedEventId);
         }
       }
 
@@ -4353,6 +5222,198 @@ export function registerApiRoutes(app: Express): void {
       }
 
       res.status(502).end();
+    }),
+  );
+
+  // ---------------- VENUE GEOCODING (FORWARD & REVERSE) ----------------
+  function formatNominatimAddress(raw: {
+    display_name?: string;
+    address?: Record<string, string | undefined>;
+  }): string {
+    const a = raw.address || {};
+    const locality =
+      a.city || a.town || a.village || a.hamlet || a.municipality || a.state || '';
+    const road = a.road || a.pedestrian || a.square || a.neighbourhood || a.suburb || '';
+    const house = a.house_number || '';
+    const poi = a.amenity || a.stadium || a.leisure || a.building || '';
+
+    const streetPart = road ? (house ? `${road}, ${house}` : road) : '';
+    const parts: string[] = [];
+    if (locality) parts.push(locality);
+    if (streetPart) parts.push(streetPart);
+    if (poi && poi !== streetPart && poi !== locality) parts.push(`(${poi})`);
+
+    if (parts.length > 0) return parts.join(', ').slice(0, 280);
+    return String(raw.display_name || '').slice(0, 280);
+  }
+
+  app.get(
+    `${apiPrefix}/geo/address-search`,
+    ah(async (req, res) => {
+      const q = String(req.query.q || '').trim();
+      const lang = String(req.query.lang || 'ru') === 'en' ? 'en' : 'ru';
+      if (q.length < 2 || q.length > 160) {
+        res.json({items: []});
+        return;
+      }
+
+      const biasLat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
+      const biasLng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
+      const hasBias =
+        Number.isFinite(biasLat) &&
+        Number.isFinite(biasLng) &&
+        biasLat >= -90 &&
+        biasLat <= 90 &&
+        biasLng >= -180 &&
+        biasLng <= 180;
+
+      const cacheKey = `geo:search:${lang}:${q.toLowerCase()}:${hasBias ? `${biasLat.toFixed(2)},${biasLng.toFixed(2)}` : 'nobias'}`;
+      const hit = getCached<Array<{address: string; subtitle: string; lat: number; lng: number}>>(cacheKey);
+      if (hit) {
+        res.json({items: hit});
+        return;
+      }
+
+      try {
+        const params = new URLSearchParams({
+          q,
+          format: 'jsonv2',
+          addressdetails: '1',
+          limit: '7',
+          countrycodes: 'ru,by,kz,rs',
+          'accept-language': lang,
+        });
+        if (hasBias) {
+          const dLng = 0.65;
+          const dLat = 0.45;
+          params.set(
+            'viewbox',
+            `${(biasLng - dLng).toFixed(4)},${(biasLat + dLat).toFixed(4)},${(biasLng + dLng).toFixed(4)},${(biasLat - dLat).toFixed(4)}`,
+          );
+        }
+
+        const upstream = await fetch(
+          `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+          {
+            headers: {
+              'User-Agent': 'PlaceFest-Portal/1.0 (venue-picker)',
+              'Accept-Language': lang,
+            },
+            signal: AbortSignal.timeout(4500),
+          },
+        );
+        if (!upstream.ok) {
+          res.json({items: []});
+          return;
+        }
+        const json = (await upstream.json()) as Array<{
+          lat: string;
+          lon: string;
+          display_name?: string;
+          address?: Record<string, string | undefined>;
+        }>;
+
+        const items = (Array.isArray(json) ? json : [])
+          .map((row) => {
+            const lat = Number(row.lat);
+            const lng = Number(row.lon);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+            const formatted = formatNominatimAddress(row);
+            return {
+              address: formatted || String(row.display_name || ''),
+              subtitle: String(row.display_name || ''),
+              lat: Number(lat.toFixed(6)),
+              lng: Number(lng.toFixed(6)),
+            };
+          })
+          .filter(Boolean) as Array<{address: string; subtitle: string; lat: number; lng: number}>;
+
+        setCached(cacheKey, items, 10 * 60 * 1000);
+        res.json({items});
+      } catch {
+        res.json({items: []});
+      }
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/geo/reverse`,
+    ah(async (req, res) => {
+      const lat = Number(req.query.lat);
+      const lng = Number(req.query.lng);
+      const lang = String(req.query.lang || 'ru') === 'en' ? 'en' : 'ru';
+
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180
+      ) {
+        res.status(400).json({
+          code: 'INVALID_COORDS',
+          message: 'Некорректные координаты',
+        });
+        return;
+      }
+
+      const rLat = Number(lat.toFixed(6));
+      const rLng = Number(lng.toFixed(6));
+      const cacheKey = `geo:rev:${lang}:${rLat.toFixed(4)},${rLng.toFixed(4)}`;
+      const hit = getCached<{address: string | null; lat: number; lng: number}>(cacheKey);
+      if (hit) {
+        res.json({...hit, lat: rLat, lng: rLng});
+        return;
+      }
+
+      try {
+        const params = new URLSearchParams({
+          lat: String(rLat),
+          lon: String(rLng),
+          format: 'jsonv2',
+          addressdetails: '1',
+          zoom: '18',
+          'accept-language': lang,
+        });
+
+        const upstream = await fetch(
+          `https://nominatim.openstreetmap.org/reverse?${params.toString()}`,
+          {
+            headers: {
+              'User-Agent': 'PlaceFest-Portal/1.0 (venue-picker)',
+              'Accept-Language': lang,
+            },
+            signal: AbortSignal.timeout(4500),
+          },
+        );
+
+        if (!upstream.ok) {
+          res.json({address: null, lat: rLat, lng: rLng});
+          return;
+        }
+
+        const json = (await upstream.json()) as {
+          error?: string;
+          display_name?: string;
+          address?: Record<string, string | undefined>;
+        };
+        if (json.error) {
+          res.json({address: null, lat: rLat, lng: rLng});
+          return;
+        }
+
+        const formatted = formatNominatimAddress(json);
+        const payload = {
+          address: formatted || json.display_name || null,
+          lat: rLat,
+          lng: rLng,
+        };
+        setCached(cacheKey, payload, 15 * 60 * 1000);
+        res.json(payload);
+      } catch {
+        res.json({address: null, lat: rLat, lng: rLng});
+      }
     }),
   );
 }

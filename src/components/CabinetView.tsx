@@ -244,16 +244,16 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       <Card
         variant="matte"
         interactive
-        className="p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-5 animate-ios-card"
+        className="p-6 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-5 animate-ios-card"
       >
-        <div>
+        <div className="min-w-0 flex-1 break-words">
           <div className="font-mono text-xs font-semibold text-brand">
             {t.cabinet.badge}
           </div>
-          <h1 className="mt-1.5 font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground">
+          <h1 className="mt-1.5 font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground break-words">
             {user.full_name}
           </h1>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-muted-foreground">
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-muted-foreground break-all">
             <span>{user.email}</span>
             <span aria-hidden="true">·</span>
             <span
@@ -268,8 +268,8 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-          <div className="flex items-center gap-4 border-r border-slate-900/12 dark:border-white/20 pr-4 text-right">
+        <div className="flex flex-wrap items-center gap-3 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-4 sm:border-r sm:border-slate-900/12 dark:sm:border-white/20 sm:pr-4 text-left sm:text-right">
             <div>
               <div className="font-mono text-[11px] text-muted-foreground">
                 {t.cabinet.appsStat}

@@ -380,8 +380,6 @@ export default function App() {
             setOrganizerStartCreate(false);
             pushAndNavigate(next, selectedEventId);
           }}
-          canGoBack={swipeEnabled}
-          onBack={goBack}
           user={user}
           isOwner={isOwner}
           hasOrganizerAccess={hasOrganizerAccess}
@@ -500,7 +498,14 @@ export default function App() {
         )}
 
         {view === 'standings' && (
-          <StandingsView initialEventId={selectedEventId} />
+          <StandingsView
+            initialEventId={selectedEventId}
+            user={user}
+            onOpenAuth={() => {
+              setAuthModalMode('login');
+              setAuthModalOpen(true);
+            }}
+          />
         )}
 
         {view === 'cabinet' && (
@@ -594,7 +599,7 @@ export default function App() {
       </main>
 
       <footer className="relative hidden md:block mx-auto w-full max-w-6xl px-4 sm:px-6 pb-8">
-        <div className="liquid-glass w-full h-14 flex items-center justify-between gap-3 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-4 sm:px-5 text-xs text-muted-foreground backdrop-blur-2xl">
+        <div className="liquid-glass w-full min-h-14 flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-3 gap-y-2 rounded-[28px] lg:rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-4 sm:px-5 py-2 lg:py-0 text-xs text-muted-foreground backdrop-blur-2xl">
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="inline-flex items-center gap-2 font-bold tracking-tight text-foreground shrink-0">
               <img
@@ -605,7 +610,7 @@ export default function App() {
               PlaceFest
             </span>
           </div>
-          <div className="flex items-center gap-2.5 lg:gap-3 shrink-0 whitespace-nowrap">
+          <div className="flex flex-wrap items-center justify-end gap-2 lg:gap-3 min-w-0">
             <div className="inline-flex items-center rounded-full border border-white/60 dark:border-white/25 bg-white/45 dark:bg-white/10 p-0.5 backdrop-blur-xl">
               <button
                 type="button"

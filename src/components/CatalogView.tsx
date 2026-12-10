@@ -260,15 +260,23 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               onMouseEnter={() => setSelectedWeatherEvent(spotlight)}
               className="relative overflow-hidden rounded-[20px] border border-white/40 dark:border-white/22 bg-[#141517] min-h-[260px] sm:min-h-[300px] flex flex-col justify-end"
             >
-              {spotlight.image_url && (
+              {(spotlight.image_url || spotlight.image_mobile_url) && (
                 <>
-                  <img
-                    src={spotlight.image_url}
-                    alt={spotlight.title}
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    className="absolute inset-0 h-full w-full object-cover"
-                  />
+                  <picture className="contents">
+                    {spotlight.image_mobile_url && (
+                      <source
+                        media="(max-width: 639px)"
+                        srcSet={spotlight.image_mobile_url}
+                      />
+                    )}
+                    <img
+                      src={spotlight.image_url || spotlight.image_mobile_url || ''}
+                      alt={spotlight.title}
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      className="absolute inset-0 h-full w-full object-cover"
+                    />
+                  </picture>
                   <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/92 via-[#121316]/45 to-[#121316]/15" />
                 </>
               )}
@@ -420,8 +428,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       {/* Filter Bar */}
       <Card className="p-4 sm:p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 flex-1">
-            <div className="md:col-span-5 relative">
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 flex-1 min-w-0">
+            <div className="sm:col-span-12 lg:col-span-5 relative min-w-0">
               <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 type="text"
@@ -431,7 +439,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 className="min-h-[42px] pl-10"
               />
             </div>
-            <div className="md:col-span-3 relative">
+            <div className="sm:col-span-6 lg:col-span-3 relative min-w-0">
               <Globe className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Select
                 aria-label={t.catalog.countryFilterAria}
@@ -450,7 +458,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 ))}
               </Select>
             </div>
-            <div className="md:col-span-4">
+            <div className="sm:col-span-6 lg:col-span-4 min-w-0">
               <CityAutocomplete
                 mode="filter"
                 countryId={countryId}
@@ -556,8 +564,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       ) : displayMode === 'map' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <Card className="lg:col-span-8 p-5 sm:p-6">
-            <div className="flex items-center justify-between mb-4">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+              <div className="min-w-0">
                 <h2 className="text-sm font-bold text-foreground">
                   {t.catalog.mapTitle}
                 </h2>
@@ -565,8 +573,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   {t.catalog.mapSubtitle}
                 </p>
               </div>
-              <span className="text-xs font-mono text-brand tabular-nums">
-                {t.catalog.mapPoints}: {events.length}
+              <span className="text-xs font-mono text-brand tabular-nums shrink-0">
+                {t.catalog.mapPoints}: {liveMetrics.citiesCount}
               </span>
             </div>
             <Suspense
@@ -590,7 +598,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </Card>
 
           <div className="lg:col-span-4 space-y-3 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1">
-            {events.map((ev, idx) => {
+            {events.map((ev) => {
               const active = hoveredMapEventId === ev.id;
               return (
                 <button
@@ -612,14 +620,18 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     <span>
                       {getCityName(ev)} · {getFormatLabel(ev.format)}
                     </span>
-                    <span className="font-mono font-semibold text-brand">
-                      {String(idx + 1).padStart(2, '0')}
+                    <span className="font-mono font-semibold text-brand tabular-nums">
+                      {formatDate(ev.start_date)}
                     </span>
                   </div>
                   <div className="mt-1 text-sm font-bold text-foreground">{ev.title}</div>
+                  {ev.venue_address && (
+                    <div className="mt-0.5 text-xs text-muted-foreground truncate">
+                      {ev.venue_address}
+                    </div>
+                  )}
                   <div className="mt-1.5 text-xs font-mono text-muted-foreground tabular-nums">
-                    {formatDate(ev.start_date)} · {t.catalog.deadlineUntil}{' '}
-                    {formatDate(ev.application_deadline)}
+                    {t.catalog.deadlineUntil} {formatDate(ev.application_deadline)}
                   </div>
                 </button>
               );
@@ -639,20 +651,32 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 interactive
                 className="group relative flex h-full flex-col overflow-hidden"
               >
-                <div className="relative aspect-[16/9] w-full bg-[#141517] overflow-hidden">
-                  {ev.image_url ? (
+                <div
+                  className={`relative w-full bg-[#141517] overflow-hidden ${
+                    ev.image_mobile_url ? 'aspect-[4/3] sm:aspect-[16/9]' : 'aspect-[16/9]'
+                  }`}
+                >
+                  {ev.image_url || ev.image_mobile_url ? (
                     <>
-                      <img
-                        src={ev.image_url}
-                        alt={ev.title}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.03]"
-                        onError={(e) => {
-                          (e.currentTarget as HTMLImageElement).style.display = 'none';
-                        }}
-                      />
+                      <picture className="contents">
+                        {ev.image_mobile_url && (
+                          <source
+                            media="(max-width: 639px)"
+                            srcSet={ev.image_mobile_url}
+                          />
+                        )}
+                        <img
+                          src={ev.image_url || ev.image_mobile_url || ''}
+                          alt={ev.title}
+                          loading="lazy"
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.03]"
+                          onError={(e) => {
+                            (e.currentTarget as HTMLImageElement).style.display = 'none';
+                          }}
+                        />
+                      </picture>
                       <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/80 via-[#121316]/20 to-transparent" />
                     </>
                   ) : (
@@ -680,6 +704,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   <h2 className="mt-2 font-display text-lg font-bold leading-snug text-foreground">
                     {ev.title}
                   </h2>
+
+                  {ev.venue_address && (
+                    <div className="mt-1 text-xs font-medium text-foreground/80 truncate">
+                      {ev.venue_address}
+                    </div>
+                  )}
 
                   <p className="mt-2 line-clamp-2 text-sm text-muted-foreground leading-relaxed">
                     {ev.description}

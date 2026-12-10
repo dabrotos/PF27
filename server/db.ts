@@ -129,7 +129,12 @@ function normalizeSqlForPg(sql: string): string {
   return normalized;
 }
 
-const TABLES_WITHOUT_ID = new Set(['application_values', 'portal_config']);
+const TABLES_WITHOUT_ID = new Set([
+  'application_values',
+  'portal_config',
+  'login_attempts',
+  'idempotency_keys',
+]);
 
 function shouldAppendReturningId(sql: string): boolean {
   if (!/^\s*INSERT\b/i.test(sql)) return false;
@@ -259,6 +264,7 @@ const POSTGRES_SCHEMA_SQL = `
     verification_token TEXT,
     reset_token TEXT,
     reset_expires_at TEXT,
+    reset_attempts INTEGER NOT NULL DEFAULT 0,
     pdn_consent INTEGER NOT NULL DEFAULT 1,
     banned INTEGER NOT NULL DEFAULT 0,
     is_demo INTEGER NOT NULL DEFAULT 0,
@@ -326,6 +332,10 @@ const POSTGRES_SCHEMA_SQL = `
     status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden')),
     invite_only INTEGER NOT NULL DEFAULT 0,
     image_url TEXT,
+    image_mobile_url TEXT,
+    venue_address TEXT,
+    venue_lat DOUBLE PRECISION,
+    venue_lng DOUBLE PRECISION,
     created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
@@ -487,6 +497,26 @@ const POSTGRES_SCHEMA_SQL = `
     sent_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
+  CREATE TABLE IF NOT EXISTS login_attempts (
+    email TEXT PRIMARY KEY,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    lockout_level INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT,
+    updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
+  CREATE TABLE IF NOT EXISTS idempotency_keys (
+    idempotency_key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    PRIMARY KEY (idempotency_key, method, path, actor_key)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
@@ -514,6 +544,7 @@ const SQLITE_SCHEMA_SQL = `
     verification_token TEXT,
     reset_token TEXT,
     reset_expires_at TEXT,
+    reset_attempts INTEGER NOT NULL DEFAULT 0,
     pdn_consent INTEGER NOT NULL DEFAULT 1,
     banned INTEGER NOT NULL DEFAULT 0,
     is_demo INTEGER NOT NULL DEFAULT 0,
@@ -581,6 +612,10 @@ const SQLITE_SCHEMA_SQL = `
     status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden')),
     invite_only INTEGER NOT NULL DEFAULT 0,
     image_url TEXT,
+    image_mobile_url TEXT,
+    venue_address TEXT,
+    venue_lat REAL,
+    venue_lng REAL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -739,6 +774,26 @@ const SQLITE_SCHEMA_SQL = `
     sent_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS login_attempts (
+    email TEXT PRIMARY KEY,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    lockout_level INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS idempotency_keys (
+    idempotency_key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (idempotency_key, method, path, actor_key)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
@@ -759,6 +814,11 @@ export async function initSchema(): Promise<void> {
       ALTER TABLE cities ADD COLUMN IF NOT EXISTS name_en TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_enabled INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_secret TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS image_mobile_url TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lng DOUBLE PRECISION;
     `);
     return;
   }
@@ -776,6 +836,22 @@ export async function initSchema(): Promise<void> {
     }
     if (!userCols.some((c) => c.name === 'two_fa_secret')) {
       sqliteDb.exec(`ALTER TABLE users ADD COLUMN two_fa_secret TEXT;`);
+    }
+    if (!userCols.some((c) => c.name === 'reset_attempts')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN reset_attempts INTEGER NOT NULL DEFAULT 0;`);
+    }
+    const eventCols = sqliteDb.prepare(`PRAGMA table_info(events)`).all() as Array<{name: string}>;
+    if (!eventCols.some((c) => c.name === 'image_mobile_url')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN image_mobile_url TEXT;`);
+    }
+    if (!eventCols.some((c) => c.name === 'venue_address')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN venue_address TEXT;`);
+    }
+    if (!eventCols.some((c) => c.name === 'venue_lat')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN venue_lat REAL;`);
+    }
+    if (!eventCols.some((c) => c.name === 'venue_lng')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN venue_lng REAL;`);
     }
   }
 }
@@ -880,6 +956,10 @@ export async function activatePostgresAndWriteEnv(
     await nextPool.query(`
       ALTER TABLE countries ADD COLUMN IF NOT EXISTS name_en TEXT;
       ALTER TABLE cities ADD COLUMN IF NOT EXISTS name_en TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS image_mobile_url TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lng DOUBLE PRECISION;
     `);
   } catch (err) {
     await nextPool.end().catch(() => undefined);

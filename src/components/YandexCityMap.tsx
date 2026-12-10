@@ -3,6 +3,11 @@ import 'leaflet/dist/leaflet.css';
 import {Crosshair, Layers, Map as MapIcon} from 'lucide-react';
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
+import {
+  buildNavigatorLinks,
+  getCurrentUserCoords,
+  triggerAnchorNavigation,
+} from '../lib/navigation';
 import type {EventItem} from '../types';
 
 interface YandexCityMapProps {
@@ -13,9 +18,17 @@ interface YandexCityMapProps {
   isDark: boolean;
 }
 
-function createPinIcon(index: number, active: boolean): L.DivIcon {
-  const num = String(index + 1).padStart(2, '0');
-  const size = active ? 36 : 30;
+interface CityMarkerGroup {
+  key: string;
+  cityName: string;
+  lat: number;
+  lng: number;
+  events: EventItem[];
+}
+
+function createCityPinIcon(plannedCount: number, active: boolean): L.DivIcon {
+  const baseSize = plannedCount >= 10 ? 40 : plannedCount > 1 ? 34 : 30;
+  const size = active ? baseSize + 5 : baseSize;
   const ringClass = active
     ? 'scale-110 ring-4 ring-[#FF5F00]/35 bg-[#FF5F00] text-[#111214] border-white'
     : 'bg-[#FF5F00] text-[#111214] border-white/90 hover:scale-105';
@@ -25,7 +38,7 @@ function createPinIcon(index: number, active: boolean): L.DivIcon {
     iconSize: [size, size],
     iconAnchor: [size / 2, size / 2],
     popupAnchor: [0, -(size / 2 + 4)],
-    html: `<div class="flex h-full w-full items-center justify-center rounded-full border-2 font-mono text-[11px] font-extrabold shadow-lg transition-transform ${ringClass}">${num}</div>`,
+    html: `<div class="flex h-full w-full items-center justify-center rounded-full border-2 font-mono text-xs font-extrabold shadow-lg transition-transform ${ringClass}">${plannedCount}</div>`,
   });
 }
 
@@ -41,7 +54,9 @@ export const YandexCityMap: React.FC<YandexCityMapProps> = ({
   const mapRef = useRef<L.Map | null>(null);
   const tileLayersRef = useRef<L.TileLayer[]>([]);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
-  const markersByIdRef = useRef<Map<number, {marker: L.Marker; index: number}>>(new Map());
+  const markersByCityRef = useRef<
+    Map<string, {marker: L.Marker; count: number; eventIds: Set<number>}>
+  >(new Map());
   const onHoverRef = useRef(onHoverEvent);
   const onSelectRef = useRef(onSelectEvent);
 
@@ -52,31 +67,35 @@ export const YandexCityMap: React.FC<YandexCityMapProps> = ({
     onSelectRef.current = onSelectEvent;
   }, [onHoverEvent, onSelectEvent]);
 
-  // Compute slightly separated positions when multiple events share identical city coordinates
-  const positionedEvents = useMemo(() => {
-    const coordCount = new Map<string, number>();
-    return events.map((ev, index) => {
+  // Group events by city so each city displays the count of planned competitions
+  const cityGroups = useMemo<CityMarkerGroup[]>(() => {
+    const groups = new Map<string, CityMarkerGroup>();
+    for (const ev of events) {
       const baseLat = Number(ev.lat);
       const baseLng = Number(ev.lng);
       const valid = Number.isFinite(baseLat) && Number.isFinite(baseLng);
       const lat = valid ? baseLat : 55.7558;
       const lng = valid ? baseLng : 37.6173;
-      const key = `${lat.toFixed(4)},${lng.toFixed(4)}`;
-      const dupIndex = coordCount.get(key) ?? 0;
-      coordCount.set(key, dupIndex + 1);
-      if (dupIndex === 0) {
-        return {ev, index, lat, lng};
+      const cityName = getCityName(ev);
+      const key = ev.city_id
+        ? `city:${ev.city_id}`
+        : `coord:${cityName.toLowerCase()}:${lat.toFixed(3)},${lng.toFixed(3)}`;
+
+      const existing = groups.get(key);
+      if (existing) {
+        existing.events.push(ev);
+      } else {
+        groups.set(key, {
+          key,
+          cityName,
+          lat,
+          lng,
+          events: [ev],
+        });
       }
-      const angle = (dupIndex * 137.5 * Math.PI) / 180;
-      const radius = 0.015 * Math.ceil(dupIndex / 2);
-      return {
-        ev,
-        index,
-        lat: lat + Math.sin(angle) * radius * 0.65,
-        lng: lng + Math.cos(angle) * radius,
-      };
-    });
-  }, [events]);
+    }
+    return Array.from(groups.values());
+  }, [events, getCityName]);
 
   // Initialize Leaflet map with Yandex EPSG:3395 CRS
   useEffect(() => {
@@ -114,7 +133,7 @@ export const YandexCityMap: React.FC<YandexCityMapProps> = ({
       mapRef.current = null;
       markersLayerRef.current = null;
       tileLayersRef.current = [];
-      markersByIdRef.current.clear();
+      markersByCityRef.current.clear();
     };
   }, []);
 
@@ -129,8 +148,7 @@ export const YandexCityMap: React.FC<YandexCityMapProps> = ({
     tileLayersRef.current = [];
 
     const yandexLang = lang === 'en' ? 'en_US' : 'ru_RU';
-    const attribution =
-      lang === 'en' ? '© Yandex Maps' : '© Яндекс Карты';
+    const attribution = lang === 'en' ? '© Yandex Maps' : '© Яндекс Карты';
 
     if (layerMode === 'scheme') {
       const schemeLayer = L.tileLayer(
@@ -162,91 +180,150 @@ export const YandexCityMap: React.FC<YandexCityMapProps> = ({
     }
   }, [lang, layerMode]);
 
-  const fitAllEvents = () => {
+  const fitAllCities = () => {
     const map = mapRef.current;
-    if (!map || positionedEvents.length === 0) return;
-    if (positionedEvents.length === 1) {
-      map.setView([positionedEvents[0].lat, positionedEvents[0].lng], 10, {
+    if (!map || cityGroups.length === 0) return;
+    if (cityGroups.length === 1) {
+      map.setView([cityGroups[0].lat, cityGroups[0].lng], 10, {
         animate: true,
       });
       return;
     }
     const bounds = L.latLngBounds(
-      positionedEvents.map((p) => [p.lat, p.lng] as [number, number]),
+      cityGroups.map((g) => [g.lat, g.lng] as [number, number]),
     );
     map.fitBounds(bounds, {padding: [42, 42], maxZoom: 12, animate: true});
   };
 
-  // Sync markers whenever filtered events or language changes
+  // Sync city markers whenever filtered events or language changes
   useEffect(() => {
     const map = mapRef.current;
     const markersLayer = markersLayerRef.current;
     if (!map || !markersLayer) return;
 
     markersLayer.clearLayers();
-    markersByIdRef.current.clear();
+    markersByCityRef.current.clear();
 
-    for (const item of positionedEvents) {
-      const {ev, index, lat, lng} = item;
-      const marker = L.marker([lat, lng], {
-        icon: createPinIcon(index, hoveredEventId === ev.id),
+    for (const group of cityGroups) {
+      const count = group.events.length;
+      const eventIds = new Set(group.events.map((e) => e.id));
+      const isActive = hoveredEventId !== null && eventIds.has(hoveredEventId);
+
+      const marker = L.marker([group.lat, group.lng], {
+        icon: createCityPinIcon(count, isActive),
       });
 
-      // Safe DOM-built popup content (no raw HTML string interpolation)
+      // Safe DOM-built popup content showing planned events count and list
       const popupRoot = document.createElement('div');
-      popupRoot.className = 'p-3.5 space-y-2';
+      popupRoot.className = 'p-3.5 space-y-2.5';
 
-      const meta = document.createElement('div');
-      meta.className = 'text-[11px] font-medium opacity-75';
-      meta.textContent = `${getCityName(ev)} · ${getFormatLabel(ev.format)}`;
-      popupRoot.appendChild(meta);
+      const headerRow = document.createElement('div');
+      headerRow.className = 'border-b border-black/10 pb-2';
 
-      const title = document.createElement('div');
-      title.className = 'text-xs font-bold leading-snug';
-      title.textContent = ev.title;
-      popupRoot.appendChild(title);
+      const cityTitle = document.createElement('div');
+      cityTitle.className = 'text-sm font-bold leading-snug';
+      cityTitle.textContent = group.cityName;
+      headerRow.appendChild(cityTitle);
 
-      const dateRow = document.createElement('div');
-      dateRow.className = 'font-mono text-[11px] text-[#FF5F00] font-semibold';
-      dateRow.textContent = formatDate(ev.start_date);
-      popupRoot.appendChild(dateRow);
+      const countMeta = document.createElement('div');
+      countMeta.className = 'text-[11px] font-semibold text-[#FF5F00] mt-0.5';
+      countMeta.textContent = `${t.catalog.mapPlannedPrefix} ${count}`;
+      headerRow.appendChild(countMeta);
+      popupRoot.appendChild(headerRow);
 
-      const openBtn = document.createElement('button');
-      openBtn.type = 'button';
-      openBtn.className =
-        'mt-1 w-full rounded-xl bg-[#FF5F00] px-3 py-1.5 text-xs font-bold text-[#111214] cursor-pointer hover:opacity-90 transition-opacity';
-      openBtn.textContent = t.catalog.mapOpenEvent;
-      openBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        onSelectRef.current(ev.id);
-      });
-      popupRoot.appendChild(openBtn);
+      const listWrap = document.createElement('div');
+      listWrap.className = 'max-h-56 overflow-y-auto space-y-2 pr-0.5';
 
-      marker.bindPopup(popupRoot, {closeButton: true, maxWidth: 260});
-      marker.on('mouseover', () => onHoverRef.current(ev));
+      for (const ev of group.events) {
+        const card = document.createElement('div');
+        card.className = 'rounded-xl border border-black/10 p-2 space-y-1';
+
+        const meta = document.createElement('div');
+        meta.className = 'text-[10px] font-medium opacity-75';
+        meta.textContent = `${getFormatLabel(ev.format)} · ${formatDate(ev.start_date)}`;
+        card.appendChild(meta);
+
+        const title = document.createElement('div');
+        title.className = 'text-xs font-bold leading-snug';
+        title.textContent = ev.title;
+        card.appendChild(title);
+
+        if (ev.venue_address) {
+          const addr = document.createElement('div');
+          addr.className = 'text-[10px] opacity-75 leading-snug';
+          addr.textContent = ev.venue_address;
+          card.appendChild(addr);
+        }
+
+        const btnRow = document.createElement('div');
+        btnRow.className = 'mt-1.5 flex items-center gap-1.5';
+
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className =
+          'flex-1 rounded-xl bg-[#FF5F00] px-2.5 py-1.5 text-[11px] font-bold text-[#111214] cursor-pointer hover:opacity-90 transition-opacity';
+        openBtn.textContent = t.catalog.mapOpenEvent;
+        openBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          onSelectRef.current(ev.id);
+        });
+        btnRow.appendChild(openBtn);
+
+        const routeBtn = document.createElement('button');
+        routeBtn.type = 'button';
+        routeBtn.className =
+          'rounded-xl border border-black/15 px-2.5 py-1.5 text-[11px] font-bold cursor-pointer hover:border-[#FF5F00] transition-colors';
+        routeBtn.textContent = t.catalog.mapBuildRoute;
+        routeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const tLat = Number(ev.venue_lat ?? ev.lat);
+          const tLng = Number(ev.venue_lng ?? ev.lng);
+          if (!Number.isFinite(tLat) || !Number.isFinite(tLng)) return;
+          void getCurrentUserCoords(2500).then((coords) => {
+            const links = buildNavigatorLinks({
+              lat: tLat,
+              lng: tLng,
+              address: ev.venue_address || group.cityName,
+              title: ev.title,
+              fromCoords: coords,
+            });
+            triggerAnchorNavigation(links.primaryUrl);
+          });
+        });
+        btnRow.appendChild(routeBtn);
+
+        card.appendChild(btnRow);
+
+        listWrap.appendChild(card);
+      }
+
+      popupRoot.appendChild(listWrap);
+
+      marker.bindPopup(popupRoot, {closeButton: true, maxWidth: 280});
+      marker.on('mouseover', () => onHoverRef.current(group.events[0] ?? null));
       marker.on('mouseout', () => onHoverRef.current(null));
-      marker.on('click', () => onHoverRef.current(ev));
+      marker.on('click', () => onHoverRef.current(group.events[0] ?? null));
 
       marker.addTo(markersLayer);
-      markersByIdRef.current.set(ev.id, {marker, index});
+      markersByCityRef.current.set(group.key, {marker, count, eventIds});
     }
 
-    if (positionedEvents.length === 1) {
-      map.setView([positionedEvents[0].lat, positionedEvents[0].lng], 10);
-    } else if (positionedEvents.length > 1) {
+    if (cityGroups.length === 1) {
+      map.setView([cityGroups[0].lat, cityGroups[0].lng], 10);
+    } else if (cityGroups.length > 1) {
       const bounds = L.latLngBounds(
-        positionedEvents.map((p) => [p.lat, p.lng] as [number, number]),
+        cityGroups.map((g) => [g.lat, g.lng] as [number, number]),
       );
       map.fitBounds(bounds, {padding: [42, 42], maxZoom: 12});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [positionedEvents, lang]);
+  }, [cityGroups, lang]);
 
-  // Highlight hovered marker when list item or map pin is hovered
+  // Highlight hovered city marker when a list item or map pin is hovered
   useEffect(() => {
-    for (const [id, entry] of markersByIdRef.current.entries()) {
-      const isHovered = id === hoveredEventId;
-      entry.marker.setIcon(createPinIcon(entry.index, isHovered));
+    for (const entry of markersByCityRef.current.values()) {
+      const isHovered = hoveredEventId !== null && entry.eventIds.has(hoveredEventId);
+      entry.marker.setIcon(createCityPinIcon(entry.count, isHovered));
       entry.marker.setZIndexOffset(isHovered ? 1000 : 0);
     }
   }, [hoveredEventId]);
@@ -283,7 +360,7 @@ export const YandexCityMap: React.FC<YandexCityMapProps> = ({
 
         <button
           type="button"
-          onClick={fitAllEvents}
+          onClick={fitAllCities}
           className="inline-flex items-center gap-1.5 rounded-full border border-slate-900/12 dark:border-white/20 bg-white/55 dark:bg-white/10 px-3 py-1 text-xs font-semibold text-foreground hover:border-brand transition-colors cursor-pointer"
         >
           <Crosshair className="h-3.5 w-3.5 text-brand" />

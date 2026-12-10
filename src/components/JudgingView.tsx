@@ -1,7 +1,7 @@
 import {CheckCircle2, Gavel, Save, Sliders} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
-import {ApiError, apiRequest} from '../lib/api';
+import {ApiError, apiRequest, createIdempotencyKey} from '../lib/api';
 import type {AuthUser, EffectiveAccess, EventItem, StageItem} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
@@ -136,6 +136,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
     try {
       await apiRequest(`/stages/${selectedStageId}/results`, {
         method: 'POST',
+        idempotencyKey: createIdempotencyKey('score'),
         body: JSON.stringify({
           applicationId,
           metricValue: Number(entry.value),
@@ -154,7 +155,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
     try {
       await apiRequest(
         `/events/${selectedEventId}/stages/${selectedStageId}/publish`,
-        {method: 'POST'},
+        {method: 'POST', idempotencyKey: createIdempotencyKey('pub-stage')},
       );
       setFeedback(t.judging.msgPublished);
       loadStageResults(selectedStageId);
@@ -170,6 +171,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
     try {
       await apiRequest(`/stages/${selectedStageId}/adjust`, {
         method: 'POST',
+        idempotencyKey: createIdempotencyKey('adjust'),
         body: JSON.stringify({
           applicationId: adjTarget.application_id,
           adjustedScore: adjScore ? Number(adjScore) : null,

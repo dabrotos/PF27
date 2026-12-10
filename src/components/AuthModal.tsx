@@ -1,4 +1,4 @@
-import {ArrowLeft, KeyRound, ShieldAlert, ShieldCheck} from 'lucide-react';
+import {ArrowLeft, Clock, KeyRound, MailCheck, ShieldAlert, ShieldCheck} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
@@ -71,6 +71,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSeconds]);
 
   useEffect(() => {
     if (!open) return;
@@ -78,6 +87,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setInfo(null);
     setTwoFaChallenge(null);
     setTwoFaCode('');
+    setCooldownSeconds(0);
+    setResetStep('request');
+    setResetCode('');
     setMode(initialMode === 'owner' ? 'login' : initialMode);
 
     apiRequest<{items: DemoAccount[]}>('/auth/demo-accounts')
@@ -93,6 +105,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       .catch(() => {});
   }, [initialMode, open]);
 
+  const formatCountdown = (sec: number): string => {
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  };
+
+  const switchToPasswordReset = () => {
+    setTwoFaChallenge(null);
+    setTwoFaCode('');
+    setMode('reset');
+    setResetStep('request');
+    setResetCode('');
+    setPassword('');
+    setError(null);
+    setInfo(null);
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
@@ -103,6 +132,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         body: JSON.stringify({email, password}),
       });
       if ('requires2fa' in res && res.requires2fa) {
+        setCooldownSeconds(0);
         setTwoFaChallenge({
           tempToken: res.tempToken,
           userPreview: res.userPreview,
@@ -111,11 +141,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
       if ('token' in res) {
+        setCooldownSeconds(0);
         onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
         onClose();
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.auth.loginError);
+      if (err instanceof ApiError) {
+        setError(err.message);
+        if (err.code === 'ACCOUNT_LOCKED_COOLDOWN') {
+          const secs = Number(err.data?.retryAfterSeconds || 300);
+          setCooldownSeconds(Math.max(1, Math.round(secs)));
+        }
+      } else {
+        setError(t.auth.loginError);
+      }
     } finally {
       setLoading(false);
     }
@@ -135,10 +174,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         method: 'POST',
         body: JSON.stringify({tempToken: twoFaChallenge.tempToken, code: twoFaCode}),
       });
+      setCooldownSeconds(0);
       onAuthenticated(res.token, res.user, {roles: res.roles, fromLogin: true});
       onClose();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.auth.twoFaError);
+      if (err instanceof ApiError) {
+        setError(err.message);
+        if (err.code === 'ACCOUNT_LOCKED_COOLDOWN') {
+          const secs = Number(err.data?.retryAfterSeconds || 300);
+          setCooldownSeconds(Math.max(1, Math.round(secs)));
+        }
+      } else {
+        setError(t.auth.twoFaError);
+      }
     } finally {
       setLoading(false);
     }
@@ -153,7 +201,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         token: string;
         user: AuthUser;
         roles?: UserRolesPayload;
-        verificationCodePreview?: string;
       }>('/auth/register', {
         method: 'POST',
         body: JSON.stringify({email, fullName, password, pdnConsent}),
@@ -172,15 +219,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{message: string; resetCodePreview?: string}>(
-        '/auth/password-reset',
-        {method: 'POST', body: JSON.stringify({email})},
-      );
-      setInfo(
-        res.resetCodePreview
-          ? `${res.message}. ${t.auth.codeLogPrefix} ${res.resetCodePreview}`
-          : res.message,
-      );
+      const res = await apiRequest<{message: string}>('/auth/password-reset', {
+        method: 'POST',
+        body: JSON.stringify({email}),
+      });
+      setInfo(res.message || t.auth.resetEmailNotice);
       setResetStep('confirm');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.resetError);
@@ -198,9 +241,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         method: 'POST',
         body: JSON.stringify({email, code: resetCode, newPassword: password}),
       });
+      setCooldownSeconds(0);
       setInfo(t.auth.resetSuccess);
       setMode('login');
       setResetStep('request');
+      setResetCode('');
+      setPassword('');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.confirmError);
     } finally {
@@ -316,6 +362,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </Alert>
         )}
 
+        {cooldownSeconds > 0 && mode === 'login' && (
+          <div className="mt-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs space-y-2">
+            <div className="flex items-center justify-between gap-2 font-semibold text-amber-700 dark:text-amber-300">
+              <span className="inline-flex items-center gap-1.5">
+                <Clock className="h-4 w-4 shrink-0" />
+                {t.auth.cooldownLockedTitle}
+              </span>
+              <span className="font-mono tabular-nums">
+                {t.auth.cooldownCountdownPrefix}: {formatCountdown(cooldownSeconds)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={switchToPasswordReset}
+              className="inline-flex items-center gap-1.5 font-semibold text-brand hover:underline cursor-pointer"
+            >
+              <MailCheck className="h-3.5 w-3.5" />
+              {t.auth.recoverViaEmailBtn}
+            </button>
+          </div>
+        )}
+
         {twoFaChallenge && (
           <form onSubmit={handleVerifyTwoFa} className="mt-5 space-y-4">
             <p className="text-xs leading-relaxed text-muted-foreground">
@@ -346,7 +414,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <Button
                 type="submit"
                 size="lg"
-                disabled={loading || twoFaCode.length < 6}
+                disabled={loading || cooldownSeconds > 0 || twoFaCode.length < 6}
                 className="flex-1"
               >
                 <ShieldCheck className="h-4 w-4" />
@@ -387,9 +455,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                {t.auth.password}
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-semibold text-foreground/85">
+                  {t.auth.password}
+                </label>
+                <button
+                  type="button"
+                  onClick={switchToPasswordReset}
+                  className="text-xs font-medium text-brand hover:underline cursor-pointer"
+                >
+                  {t.auth.forgotPasswordLink}
+                </button>
+              </div>
               <Input
                 type="password"
                 required
@@ -398,8 +475,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 placeholder="••••••••"
               />
             </div>
-            <Button type="submit" size="lg" disabled={loading} className="w-full">
-              {loading ? t.auth.loggingIn : t.auth.loginBtn}
+            <Button
+              type="submit"
+              size="lg"
+              disabled={loading || cooldownSeconds > 0}
+              className="w-full"
+            >
+              {cooldownSeconds > 0
+                ? `${t.auth.cooldownCountdownPrefix} ${formatCountdown(cooldownSeconds)}`
+                : loading
+                  ? t.auth.loggingIn
+                  : t.auth.loginBtn}
             </Button>
             {!ownerStatus.ownerClaimed && (
               <div className="text-center pt-1">

@@ -1,7 +1,7 @@
 import {AlertTriangle, CheckCircle2, Info} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
-import {ApiError, apiRequest} from '../lib/api';
+import {ApiError, apiRequest, createIdempotencyKey} from '../lib/api';
 import {isFieldVisible, parseFieldOptions} from '../lib/formScenarios';
 import type {
   AuthUser,
@@ -116,6 +116,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
         user?: AuthUser;
       }>(`/events/${event.id}/applications`, {
         method: 'POST',
+        idempotencyKey: createIdempotencyKey('app'),
         body: JSON.stringify({
           values,
           teamName: teamName.trim() || undefined,

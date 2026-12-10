@@ -1,7 +1,12 @@
 import {
   Check,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  FileText,
   Mail,
   Plus,
+  Search,
   Send,
   Shield,
   Sliders,
@@ -9,9 +14,10 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
-import {ApiError, apiRequest} from '../lib/api';
+import {ApiError, apiRequest, createIdempotencyKey} from '../lib/api';
+import {exportToCsv, exportToExcel, exportToPdf} from '../lib/exportUtils';
 import type {
   ApplicationRow,
   AuthUser,
@@ -22,10 +28,19 @@ import type {
   StageItem,
 } from '../types';
 import {CityAutocomplete} from './CityAutocomplete';
+import {EventCoverPicker} from './EventCoverPicker';
 import {FormBuilderWorkspace} from './FormBuilderWorkspace';
+import {VenuePicker} from './VenuePicker';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
 import {Input, Select, Textarea} from './ui/input';
 import {
   Table,
@@ -118,13 +133,27 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
   const [newAutoAccept, setNewAutoAccept] = useState(false);
   const [newAllowStaff, setNewAllowStaff] = useState(false);
   const [newInviteOnly, setNewInviteOnly] = useState(false);
+  const [newVenueAddress, setNewVenueAddress] = useState('');
+  const [newVenueLat, setNewVenueLat] = useState<number | null>(null);
+  const [newVenueLng, setNewVenueLng] = useState<number | null>(null);
+  const [newImageUrl, setNewImageUrl] = useState('');
+  const [newMobileImageUrl, setNewMobileImageUrl] = useState('');
 
   const [stTitle, setStTitle] = useState('');
   const [stMetric, setStMetric] = useState('points');
   const [stJudges, setStJudges] = useState(1);
 
+  const [appSearch, setAppSearch] = useState('');
+  const [editingApp, setEditingApp] = useState<ApplicationRow | null>(null);
+  const [editAppStatus, setEditAppStatus] = useState<ApplicationRow['status']>('submitted');
+  const [editAppRejection, setEditAppRejection] = useState('');
+  const [editAppTeamName, setEditAppTeamName] = useState('');
+  const [editAppIsCaptain, setEditAppIsCaptain] = useState(false);
+  const [editAppValues, setEditAppValues] = useState<Record<string, string>>({});
+  const [savingAppEdit, setSavingAppEdit] = useState(false);
+
   const [staffEmail, setStaffEmail] = useState('');
-  const [staffRole, setStaffRole] = useState<'event_admin' | 'judge' | 'observer'>('judge');
+  const [staffRole, setStaffRole] = useState<'event_admin' | 'organizer' | 'judge' | 'observer'>('judge');
 
   const [ruleName, setRuleName] = useState('Season rule v2');
   const [ruleMode, setRuleMode] = useState<'sum' | 'average' | 'best_n' | 'drop_worst' | 'formula'>('sum');
@@ -170,12 +199,12 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
 
   const loadManagedEvents = () => {
     if (!user) return;
-    apiRequest<{items: EventItem[]}>('/events?mine=1')
+    apiRequest<{items: EventItem[]}>('/events?mine=1&manage=1')
       .then((res) => {
         setEvents(res.items);
         if (initialEventId && res.items.some((e) => e.id === initialEventId)) {
           setSelectedEventId(initialEventId);
-        } else if (!selectedEventId && res.items.length > 0) {
+        } else if (res.items.length > 0 && (!selectedEventId || !res.items.some((e) => e.id === selectedEventId))) {
           setSelectedEventId(res.items[0].id);
         }
       })
@@ -245,11 +274,21 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           autoAccept: newAutoAccept,
           allowStaffParticipation: newAllowStaff,
           inviteOnly: newInviteOnly,
+          venueAddress: newVenueAddress || null,
+          venueLat: newVenueLat,
+          venueLng: newVenueLng,
+          imageUrl: newImageUrl.trim() || null,
+          imageMobileUrl: newMobileImageUrl.trim() || null,
         }),
       });
       setCreatingNew(false);
       setNewTitle('');
       setNewDesc('');
+      setNewVenueAddress('');
+      setNewVenueLat(null);
+      setNewVenueLng(null);
+      setNewImageUrl('');
+      setNewMobileImageUrl('');
       setFeedback(t.organizer.msgCreated);
       loadManagedEvents();
       setSelectedEventId(res.id);
@@ -276,6 +315,11 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           allowStaffParticipation: Boolean(eventDetail.allow_staff_participation),
           inviteOnly: Boolean(eventDetail.invite_only),
           applicationDeadline: eventDetail.application_deadline,
+          venueAddress: eventDetail.venue_address ?? null,
+          venueLat: eventDetail.venue_lat ?? null,
+          venueLng: eventDetail.venue_lng ?? null,
+          imageUrl: eventDetail.image_url?.trim() || null,
+          imageMobileUrl: eventDetail.image_mobile_url?.trim() || null,
         }),
       });
       setFeedback(t.organizer.msgSettingsSaved);
@@ -304,6 +348,122 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       loadSelectedEvent(eventDetail.id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.organizer.errStage);
+    }
+  };
+
+  const filteredApplications = useMemo(() => {
+    const q = appSearch.trim().toLowerCase();
+    if (!q) return applications;
+    return applications.filter((a) => {
+      const hay = [
+        String(a.id),
+        a.participant_name || '',
+        a.participant_email || '',
+        a.team_name || '',
+        getAppStatusLabel(a.status),
+        ...(a.values || []).map((v) => `${v.label} ${v.value}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [applications, appSearch, getAppStatusLabel]);
+
+  const openEditApplication = (app: ApplicationRow) => {
+    const initVals: Record<string, string> = {};
+    for (const f of fields) {
+      initVals[String(f.id)] = '';
+    }
+    for (const v of app.values || []) {
+      initVals[String(v.fieldId)] = v.value ?? '';
+    }
+    setEditingApp(app);
+    setEditAppStatus(app.status);
+    setEditAppRejection(app.rejection_reason || '');
+    setEditAppTeamName(app.team_name || '');
+    setEditAppIsCaptain(Boolean(app.is_captain));
+    setEditAppValues(initVals);
+    setError(null);
+  };
+
+  const handleSaveApplicationEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!eventDetail || !editingApp) return;
+    setSavingAppEdit(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/applications/${editingApp.id}`, {
+        method: 'PATCH',
+        idempotencyKey: createIdempotencyKey('app-edit'),
+        body: JSON.stringify({
+          status: editAppStatus,
+          rejectionReason: editAppStatus === 'rejected' ? editAppRejection : null,
+          teamName: editAppTeamName.trim() || null,
+          isCaptain: editAppIsCaptain,
+          values: editAppValues,
+        }),
+      });
+      setEditingApp(null);
+      setFeedback(t.organizer.msgAppSaved);
+      loadSelectedEvent(eventDetail.id);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.organizer.errAppSave);
+    } finally {
+      setSavingAppEdit(false);
+    }
+  };
+
+  const buildApplicationsExport = () => {
+    const yesWord = lang === 'en' ? 'Yes' : 'Да';
+    const noWord = lang === 'en' ? 'No' : 'Нет';
+    const headers = [
+      'ID',
+      t.standings.colParticipant,
+      'Email',
+      t.organizer.editAppStatusLabel,
+      t.organizer.teamPrefix,
+      t.detail.captainLabel,
+      lang === 'en' ? 'Submitted At' : 'Дата подачи',
+      t.organizer.editAppRejectionLabel,
+      ...fields.map((f) => f.label),
+    ];
+    const rows = filteredApplications.map((app) => {
+      const valueByFieldId = new Map<number, string>();
+      for (const v of app.values || []) {
+        valueByFieldId.set(v.fieldId, v.value);
+      }
+      return [
+        app.id,
+        app.participant_name || '',
+        app.participant_email || '',
+        getAppStatusLabel(app.status),
+        app.team_name || '',
+        app.is_captain ? yesWord : noWord,
+        app.submitted_at || app.created_at || '',
+        app.rejection_reason || '',
+        ...fields.map((f) => valueByFieldId.get(f.id) ?? ''),
+      ];
+    });
+    return {headers, rows};
+  };
+
+  const handleExportApplications = async (kind: 'xlsx' | 'csv' | 'pdf') => {
+    if (!eventDetail) return;
+    const {headers, rows} = buildApplicationsExport();
+    const baseName = `applications_${eventDetail.title || `event_${eventDetail.id}`}`;
+    if (kind === 'xlsx') {
+      exportToExcel(baseName, t.organizer.tabApps, headers, rows);
+    } else if (kind === 'csv') {
+      exportToCsv(baseName, headers, rows);
+    } else {
+      await exportToPdf(
+        baseName,
+        `${eventDetail.title} — ${t.organizer.appsTitle}`,
+        `${getCityName(eventDetail)} · ${applications.length}`,
+        headers,
+        rows,
+      );
     }
   };
 
@@ -369,6 +529,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         }>;
       }>(`/events/${eventDetail.id}/season-rules`, {
         method: 'POST',
+        idempotencyKey: previewOnly ? undefined : createIdempotencyKey('rule'),
         body: JSON.stringify({
           name: ruleName,
           previewOnly,
@@ -395,7 +556,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
     try {
       const res = await apiRequest<{ruleVersion: number}>(
         `/events/${eventDetail.id}/standings/publish`,
-        {method: 'POST'},
+        {method: 'POST', idempotencyKey: createIdempotencyKey('pub-season')},
       );
       setFeedback(
         t.organizer.msgSeasonPublished.replace('{v}', String(res.ruleVersion)),
@@ -570,6 +731,39 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
               </div>
             </div>
 
+            <EventCoverPicker
+              format={newFormat}
+              imageUrl={newImageUrl}
+              mobileImageUrl={newMobileImageUrl}
+              onChangeDesktop={setNewImageUrl}
+              onChangeMobile={setNewMobileImageUrl}
+            />
+
+            {(() => {
+              const selectedNewCity = cities.find((c) => c.id === newCityId);
+              return (
+                <VenuePicker
+                  address={newVenueAddress}
+                  lat={newVenueLat}
+                  lng={newVenueLng}
+                  fallbackLat={selectedNewCity?.lat ?? 55.7558}
+                  fallbackLng={selectedNewCity?.lng ?? 37.6173}
+                  cityName={
+                    selectedNewCity
+                      ? lang === 'en' && selectedNewCity.name_en
+                        ? selectedNewCity.name_en
+                        : selectedNewCity.name_ru
+                      : undefined
+                  }
+                  onChange={(next) => {
+                    setNewVenueAddress(next.address);
+                    setNewVenueLat(next.lat);
+                    setNewVenueLng(next.lng);
+                  }}
+                />
+              );
+            })()}
+
             <div className="flex flex-wrap gap-6 pt-2 text-xs font-medium text-foreground/85">
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -617,15 +811,15 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
         </Card>
       ) : (
         <>
-          <Card className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4">
+          <Card className="flex flex-col md:flex-row md:items-end justify-between gap-3 sm:gap-4 p-4">
             <div className="flex-1 min-w-0">
-              <label className="block text-xs font-semibold text-muted-foreground mb-1">
+              <label className="block text-xs font-semibold text-muted-foreground mb-1.5">
                 {t.organizer.managedEventLabel}
               </label>
               <Select
                 value={selectedEventId || ''}
                 onChange={(e) => setSelectedEventId(Number(e.target.value))}
-                className="font-semibold"
+                className="h-[42px] font-semibold"
               >
                 {events.map((ev) => (
                   <option key={ev.id} value={ev.id}>
@@ -640,6 +834,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   type="button"
                   variant="outline"
                   onClick={() => onOpenJudging(eventDetail.id)}
+                  className="h-[42px]"
                 >
                   {t.organizer.judgingBtn}
                 </Button>
@@ -647,6 +842,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   type="button"
                   variant="outline"
                   onClick={() => onOpenStandings(eventDetail.id)}
+                  className="h-[42px]"
                 >
                   {t.organizer.standingsBtn}
                 </Button>
@@ -771,6 +967,54 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     />
                   </div>
                 </div>
+
+                <EventCoverPicker
+                  format={eventDetail.format}
+                  imageUrl={eventDetail.image_url || ''}
+                  mobileImageUrl={eventDetail.image_mobile_url || ''}
+                  onChangeDesktop={(nextUrl) =>
+                    setEventDetail({
+                      ...eventDetail,
+                      image_url: nextUrl,
+                    })
+                  }
+                  onChangeMobile={(nextUrl) =>
+                    setEventDetail({
+                      ...eventDetail,
+                      image_mobile_url: nextUrl,
+                    })
+                  }
+                />
+
+                {(() => {
+                  const selectedCity = cities.find((c) => c.id === eventDetail.city_id);
+                  return (
+                    <VenuePicker
+                      address={eventDetail.venue_address || ''}
+                      lat={
+                        eventDetail.venue_lat !== undefined && eventDetail.venue_lat !== null
+                          ? Number(eventDetail.venue_lat)
+                          : null
+                      }
+                      lng={
+                        eventDetail.venue_lng !== undefined && eventDetail.venue_lng !== null
+                          ? Number(eventDetail.venue_lng)
+                          : null
+                      }
+                      fallbackLat={selectedCity?.lat ?? eventDetail.lat ?? 55.7558}
+                      fallbackLng={selectedCity?.lng ?? eventDetail.lng ?? 37.6173}
+                      cityName={getCityName(eventDetail)}
+                      onChange={(next) =>
+                        setEventDetail({
+                          ...eventDetail,
+                          venue_address: next.address,
+                          venue_lat: next.lat,
+                          venue_lng: next.lng,
+                        })
+                      }
+                    />
+                  );
+                })()}
 
                 <div className="flex flex-wrap gap-6 pt-2 text-xs font-medium text-foreground/85">
                   <label className="inline-flex items-center gap-2 cursor-pointer">
@@ -910,18 +1154,68 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           )}
 
           {eventDetail && activeSubTab === 'applications' && (
-            <Card className="p-6">
-              <h2 className="text-base font-bold text-foreground">
-                {t.organizer.appsTitle} ({applications.length})
-              </h2>
-              <div className="mt-4 divide-y divide-border">
-                {applications.map((app) => (
+            <Card className="p-6 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <h2 className="text-base font-bold text-foreground">
+                  {t.organizer.appsTitle} ({filteredApplications.length}
+                  {appSearch.trim() ? ` / ${applications.length}` : ''})
+                </h2>
+
+                <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                  <div className="relative w-full sm:w-64">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <Input
+                      type="search"
+                      value={appSearch}
+                      onChange={(e) => setAppSearch(e.target.value)}
+                      placeholder={t.organizer.appsSearchPlaceholder}
+                      className="h-9 pl-8 text-xs"
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={filteredApplications.length === 0}
+                    onClick={() => void handleExportApplications('xlsx')}
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    {t.organizer.exportXlsx}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={filteredApplications.length === 0}
+                    onClick={() => void handleExportApplications('csv')}
+                  >
+                    <Download className="h-3.5 w-3.5 text-brand" />
+                    {t.organizer.exportCsv}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={filteredApplications.length === 0}
+                    onClick={() => void handleExportApplications('pdf')}
+                  >
+                    <FileText className="h-3.5 w-3.5 text-brand" />
+                    {t.organizer.exportPdf}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="divide-y divide-border">
+                {filteredApplications.map((app) => (
                   <div
                     key={app.id}
                     className="flex flex-col md:flex-row md:items-center justify-between gap-4 py-4"
                   >
-                    <div>
+                    <div className="min-w-0 flex-1 break-words">
                       <div className="text-sm font-bold text-foreground">
+                        <span className="font-mono text-xs text-muted-foreground mr-1.5">
+                          #{app.id}
+                        </span>
                         {app.participant_name}{' '}
                         <span className="text-xs font-normal text-muted-foreground">
                           ({app.participant_email})
@@ -935,6 +1229,11 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                         {app.team_name ? ` · ${t.organizer.teamPrefix} «${app.team_name}»` : ''}
                         {app.is_captain ? ` ${t.organizer.captainTag}` : ''}
                       </div>
+                      {app.rejection_reason && app.status === 'rejected' && (
+                        <div className="mt-0.5 text-xs text-red-600 dark:text-red-400">
+                          {app.rejection_reason}
+                        </div>
+                      )}
                       {app.values && app.values.length > 0 && (
                         <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                           {app.values.map((v) => (
@@ -947,6 +1246,15 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => openEditApplication(app)}
+                      >
+                        <Edit3 className="h-3.5 w-3.5 text-brand" />
+                        {t.organizer.editAppBtn}
+                      </Button>
                       {app.status !== 'accepted' && (
                         <Button
                           type="button"
@@ -1034,6 +1342,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       onChange={(e) => setStaffRole(e.target.value as typeof staffRole)}
                     >
                       <option value="judge">{t.organizer.roleJudgeOpt}</option>
+                      <option value="organizer">{t.organizer.roleOrganizerOpt}</option>
                       <option value="event_admin">{t.organizer.roleAdminOpt}</option>
                       <option value="observer">{t.organizer.roleObserverOpt}</option>
                     </Select>
@@ -1209,6 +1518,205 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
           </div>
         </>
       )}
+
+      <Dialog open={Boolean(editingApp)} onOpenChange={(o) => !o && setEditingApp(null)}>
+        <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto">
+          {editingApp && (
+            <form onSubmit={handleSaveApplicationEdit} className="space-y-4">
+              <DialogHeader>
+                <DialogTitle>
+                  {t.organizer.editAppModalTitle}
+                  {editingApp.id}
+                </DialogTitle>
+                <DialogDescription>
+                  {editingApp.participant_name} ({editingApp.participant_email})
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className={labelCls}>{t.organizer.editAppStatusLabel}</label>
+                  <Select
+                    value={editAppStatus}
+                    onChange={(e) =>
+                      setEditAppStatus(e.target.value as ApplicationRow['status'])
+                    }
+                  >
+                    {(['draft', 'submitted', 'accepted', 'rejected'] as const).map((st) => (
+                      <option key={st} value={st}>
+                        {getAppStatusLabel(st)}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <div>
+                  <label className={labelCls}>{t.organizer.editAppTeamLabel}</label>
+                  <Input
+                    type="text"
+                    value={editAppTeamName}
+                    onChange={(e) => setEditAppTeamName(e.target.value)}
+                    placeholder={t.applicationModal.teamPlaceholder}
+                  />
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editAppIsCaptain}
+                  onChange={(e) => setEditAppIsCaptain(e.target.checked)}
+                  className="accent-primary"
+                />
+                {t.organizer.editAppCaptainCheck}
+              </label>
+
+              {editAppStatus === 'rejected' && (
+                <div>
+                  <label className={labelCls}>{t.organizer.editAppRejectionLabel}</label>
+                  <Input
+                    type="text"
+                    value={editAppRejection}
+                    onChange={(e) => setEditAppRejection(e.target.value)}
+                  />
+                </div>
+              )}
+
+              {fields.length > 0 && (
+                <div className="space-y-3 border-t border-border pt-3">
+                  {fields.map((field) => {
+                    const key = String(field.id);
+                    const val = editAppValues[key] ?? '';
+                    let opts: string[] = [];
+                    if (field.options_json) {
+                      try {
+                        const parsed = JSON.parse(field.options_json);
+                        if (Array.isArray(parsed)) opts = parsed.map(String);
+                      } catch {
+                        opts = [];
+                      }
+                    }
+
+                    if (field.type === 'select' || field.type === 'radio') {
+                      return (
+                        <div key={field.id}>
+                          <label className={labelCls}>{field.label}</label>
+                          <Select
+                            value={val}
+                            onChange={(e) =>
+                              setEditAppValues((prev) => ({...prev, [key]: e.target.value}))
+                            }
+                          >
+                            <option value="">{t.applicationModal.selectPlaceholder}</option>
+                            {opts.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+                      );
+                    }
+
+                    if (field.type === 'multiselect') {
+                      const selectedList = val
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      return (
+                        <div key={field.id}>
+                          <label className={labelCls}>{field.label}</label>
+                          <div className="flex flex-wrap gap-2">
+                            {opts.map((opt) => {
+                              const active = selectedList.includes(opt);
+                              return (
+                                <label
+                                  key={opt}
+                                  className="inline-flex items-center gap-1.5 rounded-full border border-border px-3 py-1 text-xs cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={active}
+                                    onChange={(e) => {
+                                      const next = e.target.checked
+                                        ? [...selectedList, opt]
+                                        : selectedList.filter((item) => item !== opt);
+                                      setEditAppValues((prev) => ({
+                                        ...prev,
+                                        [key]: next.join(', '),
+                                      }));
+                                    }}
+                                    className="accent-primary"
+                                  />
+                                  <span>{opt}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (field.type === 'checkbox') {
+                      return (
+                        <label
+                          key={field.id}
+                          className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={val === 'true'}
+                            onChange={(e) =>
+                              setEditAppValues((prev) => ({
+                                ...prev,
+                                [key]: e.target.checked ? 'true' : 'false',
+                              }))
+                            }
+                            className="accent-primary"
+                          />
+                          <span>{field.label}</span>
+                        </label>
+                      );
+                    }
+
+                    return (
+                      <div key={field.id}>
+                        <label className={labelCls}>{field.label}</label>
+                        <Input
+                          type={
+                            field.type === 'number'
+                              ? 'number'
+                              : field.type === 'date'
+                                ? 'date'
+                                : 'text'
+                          }
+                          value={val}
+                          onChange={(e) =>
+                            setEditAppValues((prev) => ({...prev, [key]: e.target.value}))
+                          }
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-border">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setEditingApp(null)}
+                >
+                  {t.organizer.editAppCancelBtn}
+                </Button>
+                <Button type="submit" disabled={savingAppEdit}>
+                  {t.organizer.editAppSaveBtn}
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

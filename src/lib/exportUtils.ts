@@ -205,8 +205,11 @@ export function exportToCsv(
 ) {
   const dateStamp = new Date().toISOString().slice(0, 10);
   const escapeCell = (val: string | number) => {
-    const s = String(val ?? '');
-    if (/[";\n,]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    let s = String(val ?? '');
+    if (typeof val === 'string' && /^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
+    if (/[";\n\r,]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
     return s;
   };
   const lines = [

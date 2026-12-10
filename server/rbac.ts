@@ -1,6 +1,6 @@
 import {dbAll, dbGet} from './db.ts';
 
-export type StaffRoleCode = 'event_admin' | 'judge' | 'observer';
+export type StaffRoleCode = 'event_admin' | 'organizer' | 'judge' | 'observer';
 
 export interface EffectiveEventAccess {
   isOwner: boolean;
@@ -31,7 +31,7 @@ export async function getEventStaffRoles(
   const rows = await dbAll<{role_code: StaffRoleCode}>(
     `SELECT role_code FROM user_roles
      WHERE user_id = ? AND scope = 'event' AND event_id = ?
-       AND role_code IN ('event_admin', 'judge', 'observer')`,
+       AND role_code IN ('event_admin', 'organizer', 'judge', 'observer')`,
     userId,
     eventId,
   );
@@ -71,28 +71,19 @@ export async function getEffectiveEventAccess(
     };
   }
 
-  const [owner, eventStaffRoles, globalStaffRoles] = await Promise.all([
+  const [owner, eventStaffRoles] = await Promise.all([
     isPortalOwner(userId),
     getEventStaffRoles(userId, eventId),
-    getGlobalStaffRoles(userId),
   ]);
   const isCreator = Boolean(event && event.owner_id === userId);
-  const isEventAdmin =
+  const isEventManager =
     eventStaffRoles.includes('event_admin') ||
-    globalStaffRoles.includes('event_admin') ||
+    eventStaffRoles.includes('organizer') ||
     isCreator;
-  const isJudge = eventStaffRoles.includes('judge') || globalStaffRoles.includes('judge');
-  const isObserver =
-    eventStaffRoles.includes('observer') || globalStaffRoles.includes('observer');
+  const isJudge = eventStaffRoles.includes('judge');
+  const isObserver = eventStaffRoles.includes('observer');
 
-  const mergedRoles = Array.from(
-    new Set([
-      ...eventStaffRoles,
-      ...(globalStaffRoles.filter((r): r is StaffRoleCode =>
-        r === 'event_admin' || r === 'judge' || r === 'observer',
-      )),
-    ]),
-  );
+  const mergedRoles = Array.from(new Set(eventStaffRoles));
 
   const hasEventStaffRole = eventStaffRoles.length > 0;
   const allowStaffParticipation = Boolean(event?.allow_staff_participation);
@@ -101,11 +92,11 @@ export async function getEffectiveEventAccess(
   return {
     isOwner: owner,
     staffRoles: mergedRoles,
-    canManageEvent: owner || isEventAdmin,
-    canJudge: owner || isEventAdmin || isJudge,
-    canObserve: owner || isEventAdmin || isJudge || isObserver,
-    canViewAnalytics: owner || isEventAdmin,
-    canViewAudit: owner || isEventAdmin,
+    canManageEvent: owner || isEventManager,
+    canJudge: owner || isEventManager || isJudge,
+    canObserve: owner || isEventManager || isJudge || isObserver,
+    canViewAnalytics: owner || isEventManager,
+    canViewAudit: owner || isEventManager,
     canParticipate: !staffConflictBlocked,
     staffConflictBlocked,
   };

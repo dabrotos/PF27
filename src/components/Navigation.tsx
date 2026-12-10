@@ -1,6 +1,5 @@
 import {
   BarChart3,
-  ChevronLeft,
   ClipboardList,
   Compass,
   Gavel,
@@ -21,8 +20,6 @@ import {Button} from './ui/button';
 interface TopBarProps {
   currentView: AppView;
   onNavigate: (view: AppView) => void;
-  canGoBack?: boolean;
-  onBack?: () => void;
   user: AuthUser | null;
   isOwner: boolean;
   hasOrganizerAccess: boolean;
@@ -38,8 +35,6 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   currentView,
   onNavigate,
-  canGoBack = false,
-  onBack,
   user,
   isOwner,
   hasOrganizerAccess,
@@ -67,36 +62,23 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="sticky top-4 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6">
-      <div className="liquid-glass flex h-14 items-center justify-between gap-2 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-3 sm:px-4 backdrop-blur-2xl">
-        {/* Logo & Mobile/Tablet Contextual Back */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {canGoBack && onBack && (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label={t.nav.swipeBackHint}
-              title={t.nav.swipeBackHint}
-              className="inline-flex lg:hidden h-9 w-9 items-center justify-center rounded-full border border-white/60 dark:border-white/25 bg-white/55 dark:bg-white/12 text-foreground hover:bg-white/80 dark:hover:bg-white/20 ios-press cursor-pointer shrink-0"
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onNavigate('catalog')}
-            className="inline-flex items-center gap-2 sm:gap-2.5 text-base sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-1 ios-press"
-          >
-            <img
-              src="/logo.png"
-              alt="PlaceFest"
-              className="h-7 w-7 rounded-full object-cover shrink-0 bg-white ring-1 ring-black/10"
-            />
-            <span>PlaceFest</span>
-          </button>
-        </div>
+      <div className="liquid-glass flex h-14 items-center justify-between gap-1.5 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-2 sm:px-4 backdrop-blur-2xl">
+        {/* Logo */}
+        <button
+          type="button"
+          onClick={() => onNavigate('catalog')}
+          className="inline-flex items-center gap-1.5 sm:gap-2.5 text-sm sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-0.5 sm:pl-1 ios-press"
+        >
+          <img
+            src="/logo.png"
+            alt="PlaceFest"
+            className="h-6 w-6 sm:h-7 sm:w-7 rounded-full object-cover shrink-0 bg-white ring-1 ring-black/10"
+          />
+          <span>PlaceFest</span>
+        </button>
 
         {/* Section Links */}
-        <nav className="hidden md:flex items-center gap-3 lg:gap-4 text-xs lg:text-[13px] font-medium text-muted-foreground min-w-0">
+        <nav className="hidden md:flex flex-1 min-w-0 items-center justify-start lg:justify-center gap-2.5 lg:gap-3.5 xl:gap-4 text-[11px] lg:text-xs xl:text-[13px] font-medium text-muted-foreground overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-1">
           {navItems.map((item) => {
             const active =
               currentView === item.id ||
@@ -122,8 +104,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         </nav>
 
         {/* Search + Lang + Theme + Profile */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
-          <div className="relative hidden sm:flex md:hidden lg:flex items-center">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0 min-w-0">
+          <div className="relative hidden sm:flex md:hidden xl:flex items-center">
             <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-muted-foreground" />
             <input
               type="search"
@@ -136,7 +118,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               }}
               placeholder={t.nav.searchPlaceholder}
               aria-label={t.nav.searchAria}
-              className="h-9 w-32 lg:w-40 xl:w-44 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all focus:w-40 xl:focus:w-48 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
+              className="h-9 w-32 xl:w-40 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all xl:focus:w-48 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
             />
           </div>
 
@@ -147,7 +129,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={toggleLang}
             aria-label={lang === 'ru' ? 'Switch to English' : 'Переключить на русский'}
             title={lang === 'ru' ? 'Switch to English (EN)' : 'Переключить на русский (RU)'}
-            className="h-9 min-h-[36px] px-2.5 shrink-0 font-mono text-[11px] font-bold uppercase tracking-wider"
+            className="h-8 sm:h-9 min-h-[32px] sm:min-h-[36px] gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 shrink-0 font-mono text-[11px] font-bold uppercase tracking-wider"
           >
             <Globe className="h-3.5 w-3.5 text-brand" />
             <span>{lang.toUpperCase()}</span>
@@ -160,7 +142,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? t.nav.switchToLight : t.nav.switchToDark}
             title={theme === 'dark' ? t.nav.lightTheme : t.nav.darkTheme}
-            className="h-9 w-9 shrink-0"
+            className="h-8 w-8 sm:h-9 sm:w-9 shrink-0"
           >
             {theme === 'dark' ? (
               <Sun className="h-4 w-4 text-primary" />
@@ -173,12 +155,16 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             variant="default"
             onClick={user ? () => onNavigate('cabinet') : onOpenAuth}
-            className="h-9 min-h-[36px] max-w-[105px] sm:max-w-[140px] px-3 sm:px-3.5"
+            aria-label={user ? t.nav.profileAuthedAria : t.nav.profile}
+            data-authenticated={user ? 'true' : 'false'}
+            className={`h-8 sm:h-9 min-h-[32px] sm:min-h-[36px] gap-1 sm:gap-1.5 px-2 sm:px-3.5 shrink-0 ${
+              user
+                ? 'ring-2 ring-[#FF5F00]/55 ring-offset-1 ring-offset-white/80 dark:ring-offset-[#141517] shadow-[inset_0_1px_1px_rgba(255,255,255,0.55),0_0_20px_rgba(255,95,0,0.55)]'
+                : ''
+            }`}
           >
             <User className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">
-              {user ? user.full_name.split(' ')[0] : t.nav.profile}
-            </span>
+            <span className="whitespace-nowrap">{t.nav.profile}</span>
           </Button>
         </div>
       </div>
@@ -224,7 +210,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
         aria-label={t.nav.mobileNavAria}
         className={`pointer-events-auto liquid-glass grid h-14 w-full ${
           tabs.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
-        } rounded-full border border-white/65 dark:border-white/30 bg-white/70 dark:bg-white/15 px-1.5 backdrop-blur-2xl`}
+        } gap-1 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 p-1 backdrop-blur-2xl`}
       >
         {tabs.map((tab) => {
           const active =
@@ -235,10 +221,10 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
               key={tab.id}
               type="button"
               onClick={() => onNavigate(tab.id)}
-              className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-[10px] sm:text-[11px] font-medium transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ios-press cursor-pointer rounded-full ${
+              className={`flex h-full min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 rounded-full px-1 text-[10px] sm:text-[11px] font-semibold transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ios-press cursor-pointer ${
                 active
-                  ? 'bg-primary/14 text-brand font-semibold scale-[1.02]'
-                  : 'text-muted-foreground hover:text-foreground'
+                  ? 'bg-primary text-primary-foreground shadow-[inset_0_1px_1px_rgba(255,255,255,0.45),0_6px_16px_-4px_rgba(255,95,0,0.4)]'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-white/45 dark:hover:bg-white/12'
               }`}
             >
               {tab.icon}
@@ -250,3 +236,4 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
     </div>
   );
 };
+

@@ -201,6 +201,23 @@ export async function seedDemoData(): Promise<void> {
       `UPDATE notifications SET recipient_email = replace(recipient_email, '@startliga.ru', '@placefest.ru')
        WHERE recipient_email LIKE '%@startliga.ru'`,
     );
+    const demoVenues: Array<[string, string, number, number]> = [
+      ['Кубок Поволжья по автозвуку SPL', 'г. Казань, пр-т Ямашева, 115А (Ак Барс Арена)', 55.8209, 49.1605],
+      ['Московский Тайм-Аттак Спринт', 'г. Москва, ул. Лужники, 24', 55.7158, 37.5537],
+      ['Ночной маршрут: Белые ночи', 'г. Санкт-Петербург, Дворцовая площадь, 1', 59.9390, 30.3159],
+      ['Выставка кастом-проектов «Юг-Авто»', 'г. Сочи, Триумфальная ул., 26', 43.4057, 39.9557],
+      ['Интеллектуальный кубок «Лига Эрудитов»', 'г. Минск, пр-т Победителей, 111 (Минск-Арена)', 53.9362, 27.4819],
+    ];
+    for (const [title, addr, lat, lng] of demoVenues) {
+      await dbRun(
+        `UPDATE events SET venue_address = ?, venue_lat = ?, venue_lng = ?
+         WHERE title = ? AND (venue_address IS NULL OR TRIM(venue_address) = '')`,
+        addr,
+        lat,
+        lng,
+        title,
+      );
+    }
     return;
   }
 
@@ -259,13 +276,17 @@ export async function seedDemoData(): Promise<void> {
     allowStaff: number,
     inviteOnly: number,
     imageUrl: string,
+    venueAddress: string,
+    venueLat: number,
+    venueLng: number,
   ) => {
     const res = await dbRun(
       `INSERT INTO events (
          owner_id, title, description, format, country_id, city_id,
          start_date, end_date, application_deadline, auto_accept, team_limit,
-         allow_staff_participation, status, invite_only, image_url
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?)`,
+         allow_staff_participation, status, invite_only, image_url,
+         venue_address, venue_lat, venue_lng
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?)`,
       ownerId,
       title,
       description,
@@ -280,6 +301,9 @@ export async function seedDemoData(): Promise<void> {
       allowStaff,
       inviteOnly,
       imageUrl,
+      venueAddress,
+      venueLat,
+      venueLng,
     );
     return res.lastInsertRowid;
   };
@@ -299,6 +323,9 @@ export async function seedDemoData(): Promise<void> {
     0,
     0,
     '/src/assets/images/event_car_audio_1796582853863.jpg',
+    'г. Казань, пр-т Ямашева, 115А (Ак Барс Арена)',
+    55.8209,
+    49.1605,
   );
 
   const event2Id = await insertEvent(
@@ -316,6 +343,9 @@ export async function seedDemoData(): Promise<void> {
     1,
     0,
     '/src/assets/images/event_motorsport_sprint_1796582854963.jpg',
+    'г. Москва, ул. Лужники, 24',
+    55.7158,
+    37.5537,
   );
 
   const event3Id = await insertEvent(
@@ -333,6 +363,9 @@ export async function seedDemoData(): Promise<void> {
     0,
     0,
     '/src/assets/images/event_city_quest_1796582855138.jpg',
+    'г. Санкт-Петербург, Дворцовая площадь, 1',
+    59.939,
+    30.3159,
   );
 
   const event4Id = await insertEvent(
@@ -350,6 +383,9 @@ export async function seedDemoData(): Promise<void> {
     0,
     0,
     '/src/assets/images/event_auto_exhibition_1796582855289.jpg',
+    'г. Сочи, Триумфальная ул., 26',
+    43.4057,
+    39.9557,
   );
 
   const event5Id = await insertEvent(
@@ -367,6 +403,9 @@ export async function seedDemoData(): Promise<void> {
     0,
     0,
     '/src/assets/images/event_quiz_arena_1796582855751.jpg',
+    'г. Минск, пр-т Победителей, 111 (Минск-Арена)',
+    53.9362,
+    27.4819,
   );
 
   await assignUserRole(alexeyId, 'event_admin', 'event', event1Id);

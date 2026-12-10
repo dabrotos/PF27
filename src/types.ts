@@ -67,6 +67,10 @@ export interface EventItem {
   status: 'draft' | 'published' | 'hidden';
   invite_only: number;
   image_url: string | null;
+  image_mobile_url?: string | null;
+  venue_address?: string | null;
+  venue_lat?: number | null;
+  venue_lng?: number | null;
   applications_count?: number;
   stages_count?: number;
 }
