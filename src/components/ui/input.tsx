@@ -7,14 +7,24 @@ const inputBaseClass =
 const Input = React.forwardRef<
   HTMLInputElement,
   React.InputHTMLAttributes<HTMLInputElement>
->(({className, type, ...props}, ref) => (
-  <input
-    type={type}
-    className={cn(inputBaseClass, 'min-h-[40px]', className)}
-    ref={ref}
-    {...props}
-  />
-));
+>(({className, type, ...props}, ref) => {
+  const isNativeDateOrTime =
+    type === 'date' || type === 'time' || type === 'datetime-local';
+  return (
+    <input
+      type={type}
+      className={cn(
+        inputBaseClass,
+        'min-h-[40px]',
+        isNativeDateOrTime &&
+          'block box-border appearance-none px-3 sm:px-4 overflow-hidden',
+        className,
+      )}
+      ref={ref}
+      {...props}
+    />
+  );
+});
 Input.displayName = 'Input';
 
 const Textarea = React.forwardRef<

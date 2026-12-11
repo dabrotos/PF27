@@ -614,11 +614,11 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
       )}
 
       {creatingNew ? (
-        <Card key="create-new-event" className="p-6 animate-ios-tab">
-          <form onSubmit={handleCreateEvent} className="space-y-5">
+        <Card key="create-new-event" className="p-4 sm:p-6 overflow-hidden animate-ios-tab">
+          <form onSubmit={handleCreateEvent} className="space-y-5 min-w-0">
             <h2 className="text-lg font-bold text-foreground">{t.organizer.newEventTitle}</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="md:col-span-2">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 min-w-0">
+              <div className="md:col-span-2 min-w-0">
                 <label className={labelCls}>{t.organizer.eventTitleLabel}</label>
                 <Input
                   type="text"
@@ -702,7 +702,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   }}
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className={labelCls}>{t.organizer.startDateLabel}</label>
                 <Input
                   type="date"
@@ -711,7 +711,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   className="font-mono"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className={labelCls}>{t.organizer.endDateLabel}</label>
                 <Input
                   type="date"
@@ -720,7 +720,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                   className="font-mono"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className={labelCls}>{t.organizer.deadlineLabel}</label>
                 <Input
                   type="date"
@@ -872,14 +872,14 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
 
           <div key={activeSubTab} className="animate-ios-tab">
           {eventDetail && activeSubTab === 'settings' && (
-            <Card className="p-6">
-              <form onSubmit={handleUpdateSettings} className="space-y-4">
+            <Card className="p-4 sm:p-6 overflow-hidden">
+              <form onSubmit={handleUpdateSettings} className="space-y-4 min-w-0">
                 <h2 className="text-base font-bold text-foreground flex items-center gap-2">
                   <Sliders className="h-4 w-4 text-brand" />
                   {t.organizer.settingsTitle}
                 </h2>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 min-w-0">
+                  <div className="min-w-0">
                     <label className={labelCls}>{t.organizer.nameLabel}</label>
                     <Input
                       type="text"
@@ -952,7 +952,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                       }}
                     />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <label className={labelCls}>{t.organizer.appDeadlineShort}</label>
                     <Input
                       type="date"
@@ -1533,8 +1533,8 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                 </DialogDescription>
               </DialogHeader>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 min-w-0">
+                <div className="min-w-0">
                   <label className={labelCls}>{t.organizer.editAppStatusLabel}</label>
                   <Select
                     value={editAppStatus}
@@ -1680,7 +1680,7 @@ export const OrganizerStudioView: React.FC<OrganizerStudioViewProps> = ({
                     }
 
                     return (
-                      <div key={field.id}>
+                      <div key={field.id} className="min-w-0">
                         <label className={labelCls}>{field.label}</label>
                         <Input
                           type={
