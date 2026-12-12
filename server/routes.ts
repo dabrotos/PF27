@@ -1653,7 +1653,7 @@ export function registerApiRoutes(app: Express): void {
         name: string;
         captain_user_id: number;
       }>(
-        `SELECT DISTINCT t.id, t.event_id, t.name, t.captain_user_id
+        `SELECT DISTINCT t.id, t.event_id, t.name, t.captain_user_id, t.created_at
          FROM teams t
          JOIN team_members tm ON tm.team_id = t.id
          WHERE tm.user_id = ?

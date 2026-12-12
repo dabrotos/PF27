@@ -1,7 +1,35 @@
-let authToken: string | null = null;
+const AUTH_TOKEN_STORAGE_KEY = 'placefest_auth_token';
+
+function readStoredAuthToken(): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+let authToken: string | null = readStoredAuthToken();
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
 
 export function setAuthToken(token: string | null) {
   authToken = token;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (token) {
+        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function createIdempotencyKey(prefix = 'pf'): string {
