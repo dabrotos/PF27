@@ -12,7 +12,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['logo.png', 'offline.html'],
+        includeAssets: ['logo.png', 'offline.html', 'theme-init.js', 'offline-recover.js'],
         manifest: {
           id: '/',
           name: 'PlaceFest — Портал мероприятий',

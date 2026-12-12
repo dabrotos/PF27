@@ -69,15 +69,145 @@ function gzipMiddleware(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
+const BLOCKED_PATH_PREFIXES = [
+  '/.git',
+  '/.env',
+  '/.ht',
+  '/.placefest',
+  '/.ds_store',
+  '/server',
+  '/scripts',
+  '/data',
+  '/node_modules',
+  '/docs',
+];
+
+const BLOCKED_EXTENSIONS_RE =
+  /\.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|sqlite3|db|bak|old|orig|swp|tmp|log|env|ini|conf|config|yml|yaml|toml|pem|key|crt|p12|pfx|php|asp|aspx|jsp|py|rb|sh|bat|ps1|ts|tsx|map)$/i;
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return proto === 'https';
+}
+
+function isAiStudioRuntime(req: Request): boolean {
+  if (process.env.DISABLE_HMR === 'true') return true;
+  if (process.env.K_SERVICE) return true;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  return /\.run\.app(?::\d+)?$/i.test(host) || /aistudio\.google\.com/i.test(String(req.headers.referer || ''));
+}
+
+function securityHeadersMiddleware(isProd: boolean) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(self), payment=(), usb=()',
+    );
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+
+    const aiStudio = isAiStudioRuntime(req);
+    if (isProd && !aiStudio) {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    }
+
+    const https = isHttpsRequest(req);
+    if (isProd && https) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    if (isProd) {
+      const directives = [
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        aiStudio ? "frame-ancestors 'self' https://aistudio.google.com https://*.google.com" : "frame-ancestors 'self'",
+        "form-action 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "img-src 'self' data: blob: https:",
+        "connect-src 'self'",
+        "manifest-src 'self'",
+        "worker-src 'self' blob:",
+      ];
+      if (https) {
+        directives.push('upgrade-insecure-requests');
+      }
+      res.setHeader('Content-Security-Policy', directives.join('; '));
+    }
+
+    next();
+  };
+}
+
+function blockSensitivePathsMiddleware(isProd: boolean) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    let cleanPath = req.path || '/';
+    try {
+      cleanPath = decodeURIComponent(cleanPath);
+    } catch {
+      res.status(400).type('text/plain').send('Bad Request');
+      return;
+    }
+    const lower = cleanPath.toLowerCase();
+
+    // Vite dev server serves bundled deps from /node_modules/.vite/deps/* and package assets from /node_modules/*
+    if (!isProd && (lower.startsWith('/node_modules/') || lower.startsWith('/.vite/'))) {
+      next();
+      return;
+    }
+
+    // Block hidden files/folders except ACME /.well-known
+    if (/\/\.[^/]+/.test(lower) && !lower.startsWith('/.well-known/')) {
+      res.status(404).setHeader('Cache-Control', 'no-store').type('text/plain').send('Not Found');
+      return;
+    }
+
+    if (
+      BLOCKED_PATH_PREFIXES.some(
+        (prefix) => lower === prefix || lower.startsWith(`${prefix}/`),
+      )
+    ) {
+      res.status(404).setHeader('Cache-Control', 'no-store').type('text/plain').send('Not Found');
+      return;
+    }
+
+    if (isProd) {
+      if (BLOCKED_EXTENSIONS_RE.test(lower)) {
+        res.status(404).setHeader('Cache-Control', 'no-store').type('text/plain').send('Not Found');
+        return;
+      }
+    } else if (
+      /\.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|sqlite3|db|bak|old|orig|swp|tmp|log|env|ini|conf|config|yml|yaml|toml|pem|key|crt|p12|pfx|php|asp|aspx|jsp|py|rb|sh|bat|ps1)$/i.test(
+        lower,
+      )
+    ) {
+      res.status(404).setHeader('Cache-Control', 'no-store').type('text/plain').send('Not Found');
+      return;
+    }
+
+    next();
+  };
+}
+
 async function startServer() {
   const mode = await initDatabase();
   if (mode !== 'pending') {
     await seedDictionariesAndDemoData();
   }
 
+  const isProd = process.env.NODE_ENV === 'production';
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use(securityHeadersMiddleware(isProd));
+  app.use(blockSensitivePathsMiddleware(isProd));
   app.use(gzipMiddleware);
   app.use(express.json({limit: '4mb'}));
 
@@ -106,7 +236,6 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
-  const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
     const {createServer: createViteServer} = await import('vite');
@@ -221,6 +350,13 @@ async function startServer() {
       app.use('/src/assets', express.static(srcAssetsDir, {maxAge: '30d'}));
     }
     app.get('*', (req, res) => {
+      // Never serve SPA index.html for missing file extensions (e.g. /backup.zip, /robots.txt, /missing.js)
+      const reqPath = req.path || '/';
+      if (/\.[a-z0-9]{1,10}$/i.test(reqPath) && !/\.html$/i.test(reqPath)) {
+        res.status(404).setHeader('Cache-Control', 'no-store').type('text/plain').send('Not Found');
+        return;
+      }
+
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
         res.setHeader('Cache-Control', 'no-cache');

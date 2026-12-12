@@ -548,6 +548,34 @@ else
   LISTEN_DIRECTIVE="listen 80 default_server;"
 fi
 
+cat > "/etc/nginx/conf.d/${SERVICE_NAME}-hardening.conf" <<'EOF'
+server_tokens off;
+
+map $scheme $pf_hsts_header {
+    https "max-age=31536000; includeSubDomains";
+    default "";
+}
+EOF
+
+mkdir -p /etc/nginx/snippets
+cat > "/etc/nginx/snippets/${SERVICE_NAME}-security.conf" <<'EOF'
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "SAMEORIGIN" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header Permissions-Policy "camera=(), microphone=(), geolocation=(self), payment=(), usb=()" always;
+add_header X-Permitted-Cross-Domain-Policies "none" always;
+add_header Strict-Transport-Security $pf_hsts_header always;
+add_header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self'; manifest-src 'self'; worker-src 'self' blob:" always;
+
+location ~ /\.(?!well-known) {
+    return 404;
+}
+
+location ~* \.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|sqlite3|db|bak|old|orig|swp|tmp|log|env|ini|conf|config|yml|yaml|toml|pem|key|crt|p12|pfx|php|asp|aspx|jsp|py|rb|sh|bat|ps1)$ {
+    return 404;
+}
+EOF
+
 cat > "/etc/nginx/sites-available/${SERVICE_NAME}" <<EOF
 server {
     ${LISTEN_DIRECTIVE}
@@ -567,9 +595,7 @@ server {
         application/manifest+json
         image/svg+xml;
 
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    include snippets/${SERVICE_NAME}-security.conf;
 
     location / {
         proxy_pass http://127.0.0.1:${APP_PORT};
@@ -579,6 +605,14 @@ server {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 60s;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header Permissions-Policy;
+        proxy_hide_header X-Permitted-Cross-Domain-Policies;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header Strict-Transport-Security;
     }
 }
 EOF

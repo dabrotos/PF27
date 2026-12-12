@@ -53,17 +53,6 @@
       </p>
       <button id="retry-btn" type="button">Повторить подключение</button>
     </main>
-    <script>
-      async function recoverConnection() {
-        try {
-          if ('serviceWorker' in navigator) {
-            const regs = await navigator.serviceWorker.getRegistrations();
-            await Promise.all(regs.map((r) => r.update().catch(() => r.unregister())));
-          }
-        } catch {}
-        window.location.replace('/');
-      }
-      document.getElementById('retry-btn')?.addEventListener('click', recoverConnection);
-    </script>
+    <script src="/offline-recover.js"></script>
   </body>
 </html>

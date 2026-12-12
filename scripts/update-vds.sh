@@ -251,6 +251,81 @@ if [[ -f "$APP_DIR/scripts/update-vds.sh" ]]; then
   ln -sf "$APP_DIR/scripts/update-vds.sh" /usr/local/bin/placefest-update
 fi
 
+# 4.5. Обновление защитных заголовков и блокировки скрытых/бэкап-файлов в Nginx (сохраняя SSL)
+if command -v nginx >/dev/null 2>&1 && [[ -d /etc/nginx/sites-available ]]; then
+  cat > "/etc/nginx/conf.d/${SERVICE_NAME}-hardening.conf" <<'EOF'
+server_tokens off;
+
+map $scheme $pf_hsts_header {
+    https "max-age=31536000; includeSubDomains";
+    default "";
+}
+EOF
+
+  mkdir -p /etc/nginx/snippets
+  cat > "/etc/nginx/snippets/${SERVICE_NAME}-security.conf" <<'EOF'
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "SAMEORIGIN" always;
+add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+add_header Permissions-Policy "camera=(), microphone=(), geolocation=(self), payment=(), usb=()" always;
+add_header X-Permitted-Cross-Domain-Policies "none" always;
+add_header Strict-Transport-Security $pf_hsts_header always;
+add_header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self'; manifest-src 'self'; worker-src 'self' blob:" always;
+
+location ~ /\.(?!well-known) {
+    return 404;
+}
+
+location ~* \.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|sqlite3|db|bak|old|orig|swp|tmp|log|env|ini|conf|config|yml|yaml|toml|pem|key|crt|p12|pfx|php|asp|aspx|jsp|py|rb|sh|bat|ps1)$ {
+    return 404;
+}
+EOF
+
+  NGINX_SITE="/etc/nginx/sites-available/${SERVICE_NAME}"
+  if [[ -f "$NGINX_SITE" ]]; then
+    NGINX_BAK="$(mktemp)"
+    cp -p "$NGINX_SITE" "$NGINX_BAK"
+    node -e '
+      const fs = require("fs");
+      const file = process.argv[1];
+      const svc = process.argv[2];
+      let text = fs.readFileSync(file, "utf8");
+      const incLine = `include snippets/${svc}-security.conf;`;
+      text = text.replace(/^[ \t]*add_header\s+(?:X-Content-Type-Options|X-Frame-Options|Referrer-Policy)\b[^\n]*\n?/gm, "");
+      if (!text.includes(incLine)) {
+        text = text.replace(/([ \t]*)location\s+\/\s*\{/, `$1${incLine}\n\n$1location / {`);
+      }
+      const hideHeaders = [
+        "X-Powered-By",
+        "X-Content-Type-Options",
+        "X-Frame-Options",
+        "Referrer-Policy",
+        "Permissions-Policy",
+        "X-Permitted-Cross-Domain-Policies",
+        "Content-Security-Policy",
+        "Strict-Transport-Security",
+      ];
+      const missingHides = hideHeaders
+        .filter((h) => !new RegExp(`proxy_hide_header\\s+${h}\\b`, "i").test(text))
+        .map((h) => `        proxy_hide_header ${h};`)
+        .join("\n");
+      if (missingHides) {
+        text = text.replace(/([ \t]*proxy_read_timeout[^\n]*\n)/, `$1${missingHides}\n`);
+      }
+      fs.writeFileSync(file, text, "utf8");
+    ' "$NGINX_SITE" "$SERVICE_NAME"
+
+    if nginx -t >/dev/null 2>&1; then
+      systemctl reload nginx || true
+      log_ok "Защитные заголовки и правила Nginx обновлены."
+    else
+      cp -p "$NGINX_BAK" "$NGINX_SITE"
+      log_warn "Не удалось применить конфиг Nginx — восстановлен прежний конфиг."
+    fi
+    rm -f "$NGINX_BAK"
+  fi
+fi
+
 # 5. Перезапуск службы и проверка работы PostgreSQL
 log_info "Перезапускаем сервис ${SERVICE_NAME}..."
 systemctl restart "$SERVICE_NAME"
