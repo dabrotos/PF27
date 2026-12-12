@@ -20,7 +20,7 @@ import {
 import {useSwipeBack} from './hooks/useSwipeBack';
 import {useTheme} from './hooks/useTheme';
 import {useLanguage} from './i18n/LanguageContext';
-import {ApiError, apiRequest, getAuthToken, setAuthToken} from './lib/api';
+import {ApiError, apiRequest, setAuthToken} from './lib/api';
 import type {AppView, AuthUser, UserRolesPayload} from './types';
 
 const AnalyticsView = lazy(() =>
@@ -110,14 +110,12 @@ export default function App() {
         setSetupStatus(res);
         if (res.setupRequired || wantsSetup) {
           setView('setup');
-        } else if (getAuthToken()) {
+        } else {
           void refreshRoles();
         }
       })
       .catch(() => {
-        if (getAuthToken()) {
-          void refreshRoles();
-        }
+        void refreshRoles();
       })
       .finally(() => {
         setSetupChecked(true);
@@ -227,6 +225,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    void apiRequest('/auth/logout', {method: 'POST'}).catch(() => {});
     setAuthToken(null);
     setUser(null);
     setRoles(null);

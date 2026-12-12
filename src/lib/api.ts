@@ -1,17 +1,4 @@
-const AUTH_TOKEN_STORAGE_KEY = 'placefest_auth_token';
-
-function readStoredAuthToken(): string | null {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return null;
-}
-
-let authToken: string | null = readStoredAuthToken();
+let authToken: string | null = null;
 
 export function getAuthToken(): string | null {
   return authToken;
@@ -19,17 +6,6 @@ export function getAuthToken(): string | null {
 
 export function setAuthToken(token: string | null) {
   authToken = token;
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      if (token) {
-        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
-      } else {
-        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export function createIdempotencyKey(prefix = 'pf'): string {
@@ -71,6 +47,7 @@ export async function apiRequest<T = unknown>(
   const {idempotencyKey, headers: customHeaders, ...fetchOptions} = options;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
     ...((customHeaders as Record<string, string>) || {}),
   };
 
@@ -83,6 +60,7 @@ export async function apiRequest<T = unknown>(
 
   const response = await fetch(`/api/v1${path}`, {
     ...fetchOptions,
+    credentials: 'include',
     headers,
   });
 

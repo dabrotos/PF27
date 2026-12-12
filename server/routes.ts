@@ -2,11 +2,14 @@ import crypto from 'node:crypto';
 import type {Express, NextFunction, Request, Response} from 'express';
 import QRCode from 'qrcode';
 import {
+  clearSessionCookie,
+  extractSessionToken,
   hashPassword,
   issueToken,
   issueTwoFaPendingToken,
   optionalAuth,
   requireAuth,
+  setSessionCookie,
   verifyPassword,
   verifyToken,
   verifyTwoFaPendingToken,
@@ -250,10 +253,10 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const authHeader = req.headers.authorization;
+      const extracted = extractSessionToken(req);
       let actorKey = `ip:${req.ip || 'anon'}`;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const decoded = verifyToken(authHeader.slice(7).trim());
+      if (extracted) {
+        const decoded = verifyToken(extracted.token);
         if (decoded) {
           actorKey = `user:${decoded.sub}`;
         }
@@ -732,8 +735,18 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      let user = await dbGet<{id: number; email: string; full_name: string; banned: number}>(
-        `SELECT id, email, full_name, banned FROM users WHERE email = ?`,
+      let user = await dbGet<{
+        id: number;
+        email: string;
+        full_name: string;
+        password_hash: string;
+        banned: number;
+        is_demo: number;
+        token_version: number;
+      }>(
+        `SELECT id, email, full_name, password_hash, banned, is_demo,
+                COALESCE(token_version, 0) AS token_version
+         FROM users WHERE email = ?`,
         cleanEmail,
       );
 
@@ -751,14 +764,37 @@ export function registerApiRoutes(app: Express): void {
           id: uid,
           email: cleanEmail,
           full_name: (fullName || 'Владелец портала').trim(),
+          password_hash: pwHash,
           banned: 0,
+          is_demo: 0,
+          token_version: 0,
         };
         await assignUserRole(uid, 'participant', 'global', null);
+      } else {
+        if (user.is_demo || !verifyPassword(password, user.password_hash)) {
+          res.status(401).json({
+            code: 'INVALID_CREDENTIALS',
+            message: 'Для существующей учётной записи укажите её действующий пароль',
+          });
+          return;
+        }
+        if (user.banned) {
+          res.status(403).json({
+            code: 'USER_BANNED',
+            message: 'Учётная запись заблокирована владельцем портала',
+          });
+          return;
+        }
       }
 
       await assignUserRole(user.id, 'owner', 'global', null);
 
-      const token = issueToken({id: user.id, email: user.email});
+      const token = issueToken({
+        id: user.id,
+        email: user.email,
+        token_version: user.token_version,
+      });
+      setSessionCookie(req, res, token);
       const [roles, fullUser] = await Promise.all([
         getAllUserRolesWithScope(user.id),
         dbGet<{two_fa_enabled: number; email_verified: number}>(
@@ -810,8 +846,10 @@ export function registerApiRoutes(app: Express): void {
         is_demo: number;
         two_fa_enabled: number;
         two_fa_secret: string | null;
+        token_version: number;
       }>(
-        `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled, two_fa_secret
+        `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled, two_fa_secret,
+                COALESCE(token_version, 0) AS token_version
          FROM users WHERE id = ? AND is_demo = 1`,
         Number(userId),
       );
@@ -839,7 +877,12 @@ export function registerApiRoutes(app: Express): void {
         });
         return;
       }
-      const token = issueToken({id: user.id, email: user.email});
+      const token = issueToken({
+        id: user.id,
+        email: user.email,
+        token_version: user.token_version,
+      });
+      setSessionCookie(req, res, token);
       const roles = await getAllUserRolesWithScope(user.id);
       res.json({
         token,
@@ -922,7 +965,8 @@ export function registerApiRoutes(app: Express): void {
         body: `Код подтверждения email: ${verifyToken}`,
       });
 
-      const token = issueToken({id: userId, email: cleanEmail});
+      const token = issueToken({id: userId, email: cleanEmail, token_version: 0});
+      setSessionCookie(req, res, token);
       const roles = await getAllUserRolesWithScope(userId);
       res.status(201).json({
         token,
@@ -1086,9 +1130,10 @@ export function registerApiRoutes(app: Express): void {
         is_demo: number;
         two_fa_enabled: number;
         two_fa_secret: string | null;
+        token_version: number;
       }>(
         `SELECT id, email, full_name, password_hash, email_verified, banned, is_demo,
-                two_fa_enabled, two_fa_secret
+                two_fa_enabled, two_fa_secret, COALESCE(token_version, 0) AS token_version
          FROM users WHERE email = ?`,
         cleanEmail,
       );
@@ -1135,7 +1180,12 @@ export function registerApiRoutes(app: Express): void {
 
       await resetLoginAttempts(cleanEmail);
 
-      const token = issueToken({id: user.id, email: user.email});
+      const token = issueToken({
+        id: user.id,
+        email: user.email,
+        token_version: user.token_version,
+      });
+      setSessionCookie(req, res, token);
       const roles = await getAllUserRolesWithScope(user.id);
       res.json({
         token,
@@ -1180,8 +1230,10 @@ export function registerApiRoutes(app: Express): void {
         is_demo: number;
         two_fa_enabled: number;
         two_fa_secret: string | null;
+        token_version: number;
       }>(
-        `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled, two_fa_secret
+        `SELECT id, email, full_name, email_verified, banned, is_demo, two_fa_enabled, two_fa_secret,
+                COALESCE(token_version, 0) AS token_version
          FROM users WHERE id = ?`,
         pending.sub,
       );
@@ -1239,7 +1291,12 @@ export function registerApiRoutes(app: Express): void {
 
       await resetLoginAttempts(user.email);
 
-      const token = issueToken({id: user.id, email: user.email});
+      const token = issueToken({
+        id: user.id,
+        email: user.email,
+        token_version: user.token_version,
+      });
+      setSessionCookie(req, res, token);
       const roles = await getAllUserRolesWithScope(user.id);
       res.json({
         token,
@@ -1256,10 +1313,22 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  app.post(`${apiPrefix}/auth/logout`, (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ok: true});
+  });
+
   app.post(
     `${apiPrefix}/auth/2fa/setup`,
     requireAuth,
     ah(async (req, res) => {
+      if (req.authUser!.two_fa_enabled) {
+        res.status(409).json({
+          code: 'TWO_FA_ALREADY_ENABLED',
+          message: 'Двухфакторная защита уже включена. Сначала отключите её в настройках.',
+        });
+        return;
+      }
       const secret = generateTotpSecret();
       await dbRun(`UPDATE users SET two_fa_secret = ? WHERE id = ?`, secret, req.authUser!.id);
       const otpauthUrl = buildOtpAuthUri(req.authUser!.email, secret, 'PlaceFest');
@@ -1478,12 +1547,14 @@ export function registerApiRoutes(app: Express): void {
 
       await dbRun(
         `UPDATE users
-         SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0
+         SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0,
+             token_version = COALESCE(token_version, 0) + 1
          WHERE id = ?`,
         hashPassword(newPassword),
         user.id,
       );
       await resetLoginAttempts(user.email);
+      clearSessionCookie(req, res);
       res.json({ok: true, message: 'Пароль обновлён. Ограничения на вход сброшены.'});
     }),
   );
@@ -1530,8 +1601,14 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const row = await dbGet<{id: number; email: string; password_hash: string}>(
-        `SELECT id, email, password_hash FROM users WHERE id = ?`,
+      const row = await dbGet<{
+        id: number;
+        email: string;
+        password_hash: string;
+        token_version: number;
+      }>(
+        `SELECT id, email, password_hash, COALESCE(token_version, 0) AS token_version
+         FROM users WHERE id = ?`,
         authUser.id,
       );
 
@@ -1544,11 +1621,14 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const nextHash = hashPassword(newPassword);
+      const nextTokenVersion = Number(row.token_version ?? 0) + 1;
       await dbRun(
         `UPDATE users
-         SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0
+         SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0,
+             token_version = ?
          WHERE id = ?`,
         nextHash,
+        nextTokenVersion,
         row.id,
       );
       await resetLoginAttempts(row.email);
@@ -1565,7 +1645,12 @@ export function registerApiRoutes(app: Express): void {
         JSON.stringify({changed: true}),
       );
 
-      const nextToken = issueToken({id: row.id, email: row.email});
+      const nextToken = issueToken({
+        id: row.id,
+        email: row.email,
+        token_version: nextTokenVersion,
+      });
+      setSessionCookie(req, res, nextToken);
       res.json({
         ok: true,
         token: nextToken,
@@ -2413,8 +2498,21 @@ export function registerApiRoutes(app: Express): void {
   // ---------------- FORM FIELDS BUILDER ----------------
   app.get(
     `${apiPrefix}/events/:id/fields`,
+    optionalAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
+      const ev = await dbGet<{status: string}>(`SELECT status FROM events WHERE id = ?`, eventId);
+      if (!ev) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (ev.status !== 'published') {
+        const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+        if (!access.canObserve) {
+          res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+          return;
+        }
+      }
       const fields = await dbAll(
         `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
         eventId,
@@ -2630,10 +2728,24 @@ export function registerApiRoutes(app: Express): void {
   // ---------------- STAGES ----------------
   app.get(
     `${apiPrefix}/events/:id/stages`,
+    optionalAuth,
     ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const ev = await dbGet<{status: string}>(`SELECT status FROM events WHERE id = ?`, eventId);
+      if (!ev) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (ev.status !== 'published') {
+        const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+        if (!access.canObserve) {
+          res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+          return;
+        }
+      }
       const stages = await dbAll(
         `SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`,
-        Number(req.params.id),
+        eventId,
       );
       res.json({items: stages});
     }),
@@ -2864,6 +2976,14 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const callerAccess = req.authUser
+        ? await getEffectiveEventAccess(req.authUser.id, eventId)
+        : null;
+      if (event.status !== 'published' && !callerAccess?.canManageEvent) {
+        res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+        return;
+      }
+
       const {
         values = {},
         teamName,
@@ -2894,9 +3014,8 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      if (req.authUser) {
-        const access = await getEffectiveEventAccess(req.authUser.id, eventId);
-        if (access.staffConflictBlocked) {
+      if (req.authUser && callerAccess) {
+        if (callerAccess.staffConflictBlocked) {
           res.status(409).json({
             code: 'STAFF_PARTICIPATION_FORBIDDEN',
             message:
@@ -2918,12 +3037,61 @@ export function registerApiRoutes(app: Express): void {
         }
       }
 
-      if (event.invite_only && !inviteToken) {
+      const cleanInviteToken = typeof inviteToken === 'string' ? inviteToken.trim() : '';
+      let verifiedInvite: {
+        id: number;
+        expires_at: string;
+        usage_limit: number;
+        used_count: number;
+        team_name: string;
+      } | null = null;
+
+      if (event.invite_only && !cleanInviteToken) {
         res.status(403).json({
           code: 'INVITE_ONLY_EVENT',
           message: 'Участие в этом мероприятии возможно только по приглашению',
         });
         return;
+      }
+
+      if (cleanInviteToken) {
+        const inv = await dbGet<{
+          id: number;
+          expires_at: string;
+          usage_limit: number;
+          used_count: number;
+          team_name: string;
+        }>(
+          `SELECT i.id, i.expires_at, i.usage_limit, i.used_count, t.name AS team_name
+           FROM invites i
+           JOIN teams t ON t.id = i.team_id
+           WHERE i.token = ? AND i.event_id = ?`,
+          cleanInviteToken,
+          eventId,
+        );
+        if (!inv) {
+          res.status(403).json({
+            code: 'INVITE_NOT_FOUND',
+            message: 'Приглашение недействительно для этого мероприятия',
+          });
+          return;
+        }
+        const today = new Date().toISOString().slice(0, 10);
+        if (today > String(inv.expires_at)) {
+          res.status(410).json({
+            code: 'INVITE_EXPIRED',
+            message: 'Срок действия приглашения истёк',
+          });
+          return;
+        }
+        if (Number(inv.used_count) >= Number(inv.usage_limit)) {
+          res.status(409).json({
+            code: 'INVITE_LIMIT_REACHED',
+            message: 'Лимит использований приглашения исчерпан',
+          });
+          return;
+        }
+        verifiedInvite = inv;
       }
 
       const validationErrors = await validateApplicationValues(eventId, values, !submitNow);
@@ -2936,7 +3104,11 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const cleanTeam = teamName ? teamName.trim() : null;
+      const cleanTeam = verifiedInvite
+        ? verifiedInvite.team_name
+        : teamName
+          ? teamName.trim()
+          : null;
       if (cleanTeam) {
         const existingTeam = await dbGet<{id: number}>(
           `SELECT id FROM teams WHERE event_id = ? AND LOWER(name) = LOWER(?)`,
@@ -3039,14 +3211,22 @@ export function registerApiRoutes(app: Express): void {
       );
       const appId = Number(appRes.lastInsertRowid);
 
+      const validFieldRows = await dbAll<{id: number}>(
+        `SELECT id FROM form_fields WHERE event_id = ?`,
+        eventId,
+      );
+      const validFieldIds = new Set(validFieldRows.map((r) => Number(r.id)));
+
       for (const [fid, val] of Object.entries(values)) {
+        const fieldId = Number(fid);
+        if (!Number.isInteger(fieldId) || !validFieldIds.has(fieldId)) continue;
         if (val !== undefined && val !== null && String(val).trim() !== '') {
           await dbRun(
             `INSERT INTO application_values (application_id, form_field_id, value)
              VALUES (?, ?, ?)
              ON CONFLICT (application_id, form_field_id) DO UPDATE SET value = EXCLUDED.value`,
             appId,
-            Number(fid),
+            fieldId,
             String(val).trim(),
           );
         }
@@ -3057,16 +3237,15 @@ export function registerApiRoutes(app: Express): void {
           eventId,
           activeUser.id,
           cleanTeam,
-          Boolean(isCaptain),
-          inviteToken ? 'invite' : 'direct',
+          Boolean(isCaptain && !verifiedInvite),
+          verifiedInvite ? 'invite' : 'direct',
         );
       }
 
-      if (inviteToken) {
+      if (verifiedInvite) {
         await dbRun(
-          `UPDATE invites SET used_count = used_count + 1 WHERE token = ? AND event_id = ?`,
-          inviteToken,
-          eventId,
+          `UPDATE invites SET used_count = used_count + 1 WHERE id = ?`,
+          verifiedInvite.id,
         );
       }
 
@@ -3085,6 +3264,10 @@ export function registerApiRoutes(app: Express): void {
               : `Ваша заявка #${appId} на мероприятие «${event.title}» отправлена организатору на рассмотрение.`,
           eventId,
         });
+      }
+
+      if (issuedToken) {
+        setSessionCookie(req, res, issuedToken);
       }
 
       invalidateEventCache(eventId);
@@ -3461,8 +3644,21 @@ export function registerApiRoutes(app: Express): void {
   // ---------------- TEAMS & INVITES ----------------
   app.get(
     `${apiPrefix}/events/:id/teams`,
+    optionalAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
+      const ev = await dbGet<{status: string}>(`SELECT status FROM events WHERE id = ?`, eventId);
+      if (!ev) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (ev.status !== 'published') {
+        const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+        if (!access.canObserve) {
+          res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+          return;
+        }
+      }
       const rawTeams = await dbAll<Record<string, unknown>>(
         `SELECT t.*, u.full_name AS captain_name,
                 (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS members_count
@@ -4204,6 +4400,18 @@ export function registerApiRoutes(app: Express): void {
     requireAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
+      const ev = await dbGet<{status: string}>(`SELECT status FROM events WHERE id = ?`, eventId);
+      if (!ev) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (ev.status !== 'published') {
+        const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+        if (!access.canObserve) {
+          res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+          return;
+        }
+      }
       const cacheKey = `event:${eventId}:season`;
       const cached = getCached<Record<string, unknown>>(cacheKey);
       if (cached) {

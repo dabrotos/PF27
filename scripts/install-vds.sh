@@ -571,7 +571,7 @@ location ~ /\.(?!well-known) {
     return 404;
 }
 
-location ~* \.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|sqlite3|db|bak|old|orig|swp|tmp|log|env|ini|conf|config|yml|yaml|toml|pem|key|crt|p12|pfx|php|asp|aspx|jsp|py|rb|sh|bat|ps1)$ {
+location ~* \.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|sql|sqlite|sqlite3|db|bak|old|orig|swp|tmp|log|env|ini|conf|config|yml|yaml|toml|pem|key|crt|p12|pfx|php|asp|aspx|jsp|py|rb|sh|bat|ps1|ts|tsx|map)$ {
     return 404;
 }
 EOF

@@ -1,5 +1,5 @@
 import type {Express, Request, Response} from 'express';
-import {hashPassword, issueToken} from './auth.ts';
+import {hashPassword, issueToken, setSessionCookie} from './auth.ts';
 import {
   activatePostgresAndWriteEnv,
   assignUserRole,
@@ -233,7 +233,8 @@ export function registerSetupRoutes(app: Express): void {
       await assignUserRole(ownerRow.id, 'participant', 'global', null);
       await assignUserRole(ownerRow.id, 'owner', 'global', null);
 
-      const token = issueToken({id: ownerRow.id, email: ownerRow.email});
+      const token = issueToken({id: ownerRow.id, email: ownerRow.email, token_version: 0});
+      setSessionCookie(req, res, token);
 
       res.json({
         ok: true,

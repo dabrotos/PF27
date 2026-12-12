@@ -270,6 +270,7 @@ const POSTGRES_SCHEMA_SQL = `
     is_demo INTEGER NOT NULL DEFAULT 0,
     two_fa_enabled INTEGER NOT NULL DEFAULT 0,
     two_fa_secret TEXT,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
@@ -550,6 +551,7 @@ const SQLITE_SCHEMA_SQL = `
     is_demo INTEGER NOT NULL DEFAULT 0,
     two_fa_enabled INTEGER NOT NULL DEFAULT 0,
     two_fa_secret TEXT,
+    token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -815,6 +817,7 @@ export async function initSchema(): Promise<void> {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_enabled INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_secret TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS image_mobile_url TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
@@ -839,6 +842,9 @@ export async function initSchema(): Promise<void> {
     }
     if (!userCols.some((c) => c.name === 'reset_attempts')) {
       sqliteDb.exec(`ALTER TABLE users ADD COLUMN reset_attempts INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!userCols.some((c) => c.name === 'token_version')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;`);
     }
     const eventCols = sqliteDb.prepare(`PRAGMA table_info(events)`).all() as Array<{name: string}>;
     if (!eventCols.some((c) => c.name === 'image_mobile_url')) {
@@ -956,6 +962,7 @@ export async function activatePostgresAndWriteEnv(
     await nextPool.query(`
       ALTER TABLE countries ADD COLUMN IF NOT EXISTS name_en TEXT;
       ALTER TABLE cities ADD COLUMN IF NOT EXISTS name_en TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS image_mobile_url TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;

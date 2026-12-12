@@ -121,6 +121,7 @@ export function buildNavigatorLinks(params: {
 
 export function triggerAnchorNavigation(url: string): void {
   if (typeof document === 'undefined') return;
+  if (!/^(?:https?:\/\/|yandexnavi:\/\/|geo:)/i.test(url)) return;
   const a = document.createElement('a');
   a.href = url;
   a.rel = 'noopener noreferrer';

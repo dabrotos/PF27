@@ -84,12 +84,24 @@ export const EventCoverPicker: React.FC<EventCoverPickerProps> = ({
   const [brokenDesktop, setBrokenDesktop] = useState(false);
   const [brokenMobile, setBrokenMobile] = useState(false);
 
+const SAFE_CLIENT_IMG_RE =
+  /^(?:https?:\/\/|\/(?!\/)|data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$)/i;
+
+function safePreviewImage(url: string, fallback: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return fallback;
+  return SAFE_CLIENT_IMG_RE.test(trimmed) ? trimmed : fallback;
+}
+
   const fallbackCover = DEFAULT_COVER_BY_FORMAT[format] ?? DEFAULT_COVER_BY_FORMAT.sport;
-  const effectiveDesktop = imageUrl.trim() ? imageUrl.trim() : fallbackCover;
-  const isCustomDesktop = Boolean(imageUrl.trim() && imageUrl.trim() !== fallbackCover);
+  const trimmedDesktop = imageUrl.trim();
+  const effectiveDesktop = safePreviewImage(trimmedDesktop, fallbackCover);
+  const isCustomDesktop = Boolean(trimmedDesktop && trimmedDesktop !== fallbackCover);
 
   const hasCustomMobile = Boolean(mobileImageUrl.trim());
-  const effectiveMobile = hasCustomMobile ? mobileImageUrl.trim() : effectiveDesktop;
+  const effectiveMobile = hasCustomMobile
+    ? safePreviewImage(mobileImageUrl, effectiveDesktop)
+    : effectiveDesktop;
 
   const handleFileChange = async (
     target: 'desktop' | 'mobile',
