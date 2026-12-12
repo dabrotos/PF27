@@ -3,10 +3,59 @@
 Этот документ описывает полный цикл ввода системы **PlaceFest** в промышленную эксплуатацию: подготовку базы данных, настройку переменных окружения, запуск Node.js-сервера (Express + статика Vite), настройку обратного прокси и HTTPS, первичную инициализацию, резервное копирование и обновление.
 
 Поддерживаются все основные сценарии деплоя:
-- **Вариант 1 (Рекомендуемый):** Выделенный VPS/VDS (Ubuntu 22.04/24.04 + PostgreSQL + PM2 или systemd + Nginx + SSL)
+- **Вариант 0 (Одной командой — рекомендуется для hsvds.ru и любого чистого VDS):** Автоустановка [`scripts/install-vds.sh`](../scripts/install-vds.sh) (Ubuntu / Debian + PostgreSQL + Node 20 + systemd + Nginx + SSL + авто-бэкапы)
+- **Вариант 1 (Вручную на VPS/VDS):** Ubuntu 22.04/24.04 + PostgreSQL + PM2 или systemd + Nginx + SSL
 - **Вариант 2:** Контейнеризация (Docker + Docker Compose + PostgreSQL)
 - **Вариант 3:** Облачные PaaS-платформы (Render, Railway, Fly.io, Cloud Run)
 - **Вариант 4:** Виртуальный хостинг Sprinthost.ru (`npm run build:sprinthost`, подробно также в [`INSTALL_SPRINTHOST.md`](../INSTALL_SPRINTHOST.md))
+
+---
+
+## 0. Быстрая установка одной командой на VDS (`hsvds.ru` и любой Ubuntu / Debian)
+
+Если вы подключаетесь по SSH к чистому VDS (Ubuntu 20.04/22.04/24.04 или Debian 11/12) под `root`, скрипт [`scripts/install-vds.sh`](../scripts/install-vds.sh) автоматически:
+1. Создаст `swap` (2 ГБ), если на сервере менее 2 ГБ RAM (защита от нехватки памяти при сборке).
+2. Установит **Node.js 20 LTS**, **PostgreSQL**, **Nginx**, **Certbot**, **UFW**, `unzip`.
+3. Настроит базу данных PostgreSQL через локальный Unix-сокет (`peer`-аутентификация — **без хранения пароля БД в открытом виде в `.env`**).
+4. Распакует проект из ZIP-архива (или склонирует репозиторий), соберёт клиент, сгенерирует `.env` с `JWT_SECRET` и **scrypt-хешем** кода владельца (`PORTAL_OWNER_PASSCODE_HASH` — открытый пароль нигде на диске не сохраняется).
+5. Поднимет сервер через `systemd` (`placefest.service`), настроит Nginx (`client_max_body_size 10m`), HTTPS Let's Encrypt (если указан домен), фаервол, ночной `pg_dump` бэкап и команду быстрого обновления **`placefest-update`**.
+
+### Вариант А — Скачивание ZIP-архива с GitHub и установка одной командой
+Замените `<АККАУНТ>` и `<РЕПОЗИТОРИЙ>` на ваш GitHub-репозиторий:
+
+```bash
+# 1) С доменом и автоматическим бесплатным HTTPS (DNS A-запись должна смотреть на IP VDS):
+apt-get update -qq && apt-get install -y -qq curl unzip && curl -fsSL "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" -o /tmp/placefest.zip && rm -rf /tmp/placefest-src && unzip -qo /tmp/placefest.zip -d /tmp/placefest-src && bash /tmp/placefest-src/*/scripts/install-vds.sh --zip "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" --domain placefest.ru --email admin@placefest.ru
+
+# 2) Или по IP без домена (сразу откроется по http://IP_СЕРВЕРА):
+apt-get update -qq && apt-get install -y -qq curl unzip && curl -fsSL "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" -o /tmp/placefest.zip && rm -rf /tmp/placefest-src && unzip -qo /tmp/placefest.zip -d /tmp/placefest-src && bash /tmp/placefest-src/*/scripts/install-vds.sh --zip "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip"
+```
+
+### Вариант Б — Через `git clone`
+```bash
+git clone <URL_РЕПОЗИТОРИЯ> /var/www/placefest && cd /var/www/placefest && bash scripts/install-vds.sh --domain placefest.ru --email admin@placefest.ru
+```
+*(Если подключаетесь не под `root`, добавьте `sudo` перед `bash`.)*
+
+### Обновление продакшена из GitHub одной командой (без потери данных)
+После первичной установки обновления из GitHub накатываются на работающий сервер **без переустановки и без потери БД PostgreSQL, `.env` и загруженных данных**:
+
+```bash
+sudo placefest-update
+```
+
+Скрипт [`scripts/update-vds.sh`](../scripts/update-vds.sh) перед обновлением сам сделает снимок БД (`pg_dump`), скачает свежую версию из GitHub, сохранит `.env` и базу данных, пересоберёт `dist/`, перезапустит службу `placefest` и проверит доступность PostgreSQL.
+
+### Полезные флаги установщика
+- `--zip <URL>` — скачать и установить проект из ZIP-архива (и запомнить источник для `placefest-update`).
+- `--repo <URL>` — указать URL Git-репозитория.
+- `--demo` — предзагрузить демо-мероприятия и тестовые аккаунты (по умолчанию на проде отключено).
+- `--domain <домен>` — привязать домен и автоматически выпустить SSL Let's Encrypt.
+- `--no-ssl` — не выпускать SSL-сертификат (оставить HTTP).
+- `--no-firewall` — не менять настройки UFW.
+- `--port <порт>` — внутренний порт Node.js (по умолчанию `3000`).
+
+По завершении скрипт один раз выведет в консоль адрес сайта и одноразовый код владельца (в `.env` записывается только его scrypt-хеш `PORTAL_OWNER_PASSCODE_HASH`). Пользователи могут в любой момент сменить свой пароль в **Личном кабинете**.
 
 ---
 
@@ -49,16 +98,16 @@
 | `PORT` | Нет | `3000` | Порт HTTP-сервера (`0.0.0.0:$PORT`) |
 | `APP_URL` | Рекомендуется | `https://placefest.ru` | Публичный HTTPS-домен портала |
 | `DATABASE_URL` | Или `PG*` | `postgres://user:pass@host:5432/placefest` | Единая строка подключения к PostgreSQL (альтернатива `PGHOST`/`PGUSER`...) |
-| `PGHOST` | Да (если нет `DATABASE_URL`) | `localhost` | Хост PostgreSQL |
+| `PGHOST` | Да (если нет `DATABASE_URL`) | `/var/run/postgresql` или `localhost` | Хост PostgreSQL (локальный Unix-сокет не требует пароля в `.env`) |
 | `PGPORT` | Нет | `5432` | Порт PostgreSQL |
 | `PGDATABASE` | Да | `placefest` | Имя базы данных |
 | `PGUSER` | Да | `placefest` | Пользователь БД |
-| `PGPASSWORD` | Да | `STRONG_DB_PASSWORD` | Пароль пользователя БД |
+| `PGPASSWORD` | Для TCP-БД | — | Пароль пользователя БД (не нужен при локальной `peer`-аутентификации через `/var/run/postgresql`) |
 | `PGSSL` | По БД | `false` / `true` | Включить TLS к PostgreSQL (нужно для облачных БД) |
 | `PGSSL_VERIFY` | Нет | `true` | Строгая проверка SSL-сертификата БД (при публичном CA) |
 | `SETUP_REQUIRED` | Да | `false` | `false` — штатная работа; `true` — открыть мастер `/setup` |
 | `JWT_SECRET` | **Критично** | `openssl rand -hex 32` | Секрет подписи JWT-сессий и 2FA-токенов. Без него при каждом рестарте все пользователи разлогинятся |
-| `PORTAL_OWNER_PASSCODE` | Рекомендуется | `сложный_код_владельца` | Одноразовый мастер-код для получения роли «Владелец портала» |
+| `PORTAL_OWNER_PASSCODE_HASH` | Рекомендуется | `salt:scrypt_hex` | Хеш одноразового мастер-кода владельца портала (поддерживается также устаревший `PORTAL_OWNER_PASSCODE`) |
 | `DISABLE_DEMO_SEED` | **Критично** | `true` | `true` отключает создание демо-мероприятий и тестовых аккаунтов на проде |
 | `SMTP_HOST` | Для почты | `smtp.yandex.ru` | SMTP-сервер для кодов сброса пароля, подтверждения email и рассылок |
 | `SMTP_PORT` | Для почты | `465` | `465` (SSL) или `587` (STARTTLS) |
@@ -364,15 +413,20 @@ docker compose up -d --build
 0 3 * * * PGPASSWORD='STRONG_DB_PASSWORD' pg_dump -h localhost -U placefest -F c placefest > /var/backups/placefest_$(date +\%F).dump && find /var/backups -name "placefest_*.dump" -mtime +14 -delete
 ```
 
-### Обновление приложения на проде
+### Обновление приложения на проде (без потери данных)
+При установке через `scripts/install-vds.sh` на сервере автоматически появляется команда `placefest-update`:
+```bash
+sudo placefest-update
+```
+Она одной командой:
+1. Создаёт резервную копию PostgreSQL в `/var/backups/placefest/`.
+2. Скачивает свежий код из GitHub (через `git pull` или актуальный ZIP-архив), не затрагивая `.env`, базу данных и каталог `data/`.
+3. Устанавливает зависимости (`npm ci`), пересобирает фронтенд (`npm run build`), перезапускает `placefest.service` и проверяет подключение к PostgreSQL.
+
+Если установка выполнялась вручную:
 ```bash
 cd /var/www/placefest
-# Рекомендуется сделать бэкап БД перед обновлением
-git pull origin main
-npm ci
-npm run lint
-npm run build
-pm2 restart placefest   # или: sudo systemctl restart placefest
+sudo bash scripts/update-vds.sh --repo https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>.git
 ```
 Безопасные миграции колонок выполнятся автоматически при запуске сервера.
 

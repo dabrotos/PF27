@@ -417,6 +417,21 @@ export const UI_TRANSLATIONS = {
       errKick: 'Ошибка исключения участника',
       errSwitch: 'Не удалось сменить команду',
       errVerify: 'Неверный код подтверждения',
+      passwordCardTitle: 'Смена пароля',
+      passwordCardDesc:
+        'Пароли хранятся только в хешированном виде (scrypt). После смены пароля ограничения на вход сбрасываются.',
+      passwordDemoHint:
+        'Для демонстрационного профиля смена пароля отключена. Зарегистрируйте личный аккаунт, чтобы управлять паролем.',
+      currentPasswordLabel: 'Текущий пароль',
+      newPasswordLabel: 'Новый пароль (мин. 6 симв.)',
+      confirmPasswordLabel: 'Повторите новый пароль',
+      changePasswordBtn: 'Сменить пароль',
+      changingPasswordBtn: 'Сохраняем...',
+      msgPasswordChanged: 'Пароль успешно изменён',
+      errPasswordMismatch: 'Новый пароль и подтверждение не совпадают',
+      errPasswordShort: 'Новый пароль должен содержать минимум 6 символов',
+      errPasswordSame: 'Новый пароль должен отличаться от текущего',
+      errPasswordChange: 'Не удалось изменить пароль',
     },
     twoFa: {
       cardTitle: 'Двухфакторная аутентификация (2FA)',
@@ -1221,6 +1236,21 @@ export const UI_TRANSLATIONS = {
       errKick: 'Failed to remove member',
       errSwitch: 'Failed to switch team',
       errVerify: 'Invalid verification code',
+      passwordCardTitle: 'Change Password',
+      passwordCardDesc:
+        'Passwords are stored strictly as salted scrypt hashes. Updating your password also clears login cooldowns.',
+      passwordDemoHint:
+        'Password changes are disabled for demo accounts. Register a personal account to manage your password.',
+      currentPasswordLabel: 'Current password',
+      newPasswordLabel: 'New password (min. 6 chars)',
+      confirmPasswordLabel: 'Confirm new password',
+      changePasswordBtn: 'Change Password',
+      changingPasswordBtn: 'Saving...',
+      msgPasswordChanged: 'Password updated successfully',
+      errPasswordMismatch: 'New password and confirmation do not match',
+      errPasswordShort: 'New password must be at least 6 characters long',
+      errPasswordSame: 'New password must differ from current password',
+      errPasswordChange: 'Failed to update password',
     },
     twoFa: {
       cardTitle: 'Two-Factor Authentication (2FA)',

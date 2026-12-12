@@ -666,12 +666,15 @@ export function registerApiRoutes(app: Express): void {
       const ownerExists = await dbGet(
         `SELECT 1 AS ok FROM user_roles WHERE role_code = 'owner' AND scope = 'global' LIMIT 1`,
       );
+      const hasPasscode = Boolean(
+        (process.env.PORTAL_OWNER_PASSCODE_HASH &&
+          process.env.PORTAL_OWNER_PASSCODE_HASH.trim().length > 0) ||
+          (process.env.PORTAL_OWNER_PASSCODE &&
+            process.env.PORTAL_OWNER_PASSCODE.trim().length > 0),
+      );
       res.json({
         ownerClaimed: Boolean(ownerExists),
-        envPasscodeConfigured: Boolean(
-          process.env.PORTAL_OWNER_PASSCODE &&
-            process.env.PORTAL_OWNER_PASSCODE.trim().length > 0,
-        ),
+        envPasscodeConfigured: hasPasscode,
       });
     }),
   );
@@ -686,12 +689,22 @@ export function registerApiRoutes(app: Express): void {
         passcode?: string;
       };
 
+      const envPasscodeHash = (process.env.PORTAL_OWNER_PASSCODE_HASH || '').trim();
       const envPasscode = (process.env.PORTAL_OWNER_PASSCODE || '').trim();
       const ownerExists = await dbGet(
         `SELECT 1 AS ok FROM user_roles WHERE role_code = 'owner' AND scope = 'global' LIMIT 1`,
       );
 
-      if (envPasscode.length > 0) {
+      if (envPasscodeHash.length > 0) {
+        const provided = (passcode || '').trim();
+        if (!provided || !verifyPassword(provided, envPasscodeHash)) {
+          res.status(403).json({
+            code: 'INVALID_OWNER_PASSCODE',
+            message: 'Неверный код владельца портала',
+          });
+          return;
+        }
+      } else if (envPasscode.length > 0) {
         const provided = (passcode || '').trim();
         const a = Buffer.from(provided);
         const b = Buffer.from(envPasscode);
@@ -1472,6 +1485,92 @@ export function registerApiRoutes(app: Express): void {
       );
       await resetLoginAttempts(user.email);
       res.json({ok: true, message: 'Пароль обновлён. Ограничения на вход сброшены.'});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/change-password`,
+    requireAuth,
+    ah(async (req, res) => {
+      const authUser = req.authUser!;
+      if (authUser.is_demo) {
+        res.status(403).json({
+          code: 'DEMO_PASSWORD_LOCKED',
+          message: 'Для демонстрационного профиля смена пароля отключена',
+        });
+        return;
+      }
+
+      const {currentPassword, newPassword} = req.body as {
+        currentPassword?: string;
+        newPassword?: string;
+      };
+
+      if (!currentPassword || typeof currentPassword !== 'string') {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Введите текущий пароль',
+        });
+        return;
+      }
+
+      if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Новый пароль должен содержать минимум 6 символов',
+        });
+        return;
+      }
+
+      if (newPassword === currentPassword) {
+        res.status(400).json({
+          code: 'PASSWORD_UNCHANGED',
+          message: 'Новый пароль должен отличаться от текущего',
+        });
+        return;
+      }
+
+      const row = await dbGet<{id: number; email: string; password_hash: string}>(
+        `SELECT id, email, password_hash FROM users WHERE id = ?`,
+        authUser.id,
+      );
+
+      if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+        res.status(401).json({
+          code: 'INVALID_PASSWORD',
+          message: 'Неверный текущий пароль',
+        });
+        return;
+      }
+
+      const nextHash = hashPassword(newPassword);
+      await dbRun(
+        `UPDATE users
+         SET password_hash = ?, reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0
+         WHERE id = ?`,
+        nextHash,
+        row.id,
+      );
+      await resetLoginAttempts(row.email);
+
+      await dbRun(
+        `INSERT INTO audit_logs (event_id, entity, entity_id, user_id, action, old_value, new_value)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        null,
+        'user',
+        row.id,
+        row.id,
+        'password_changed',
+        null,
+        JSON.stringify({changed: true}),
+      );
+
+      const nextToken = issueToken({id: row.id, email: row.email});
+      res.json({
+        ok: true,
+        token: nextToken,
+        message: 'Пароль успешно изменён',
+      });
     }),
   );
 

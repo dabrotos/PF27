@@ -3,6 +3,7 @@ import {
   Copy,
   KeyRound,
   Link2,
+  Lock,
   LogOut,
   Mail,
   Plus,
@@ -14,7 +15,7 @@ import {
 } from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
-import {ApiError, apiRequest} from '../lib/api';
+import {ApiError, apiRequest, setAuthToken} from '../lib/api';
 import type {ApplicationRow, AuthUser, UserRolesPayload} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
@@ -98,6 +99,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [inviteLimit, setInviteLimit] = useState(5);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
 
   const loadCabinet = async () => {
     if (!user) return;
@@ -213,6 +218,47 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       onUserUpdated();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.cabinet.errVerify);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+
+    if (newPassword.length < 6) {
+      setError(t.cabinet.errPasswordShort);
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError(t.cabinet.errPasswordMismatch);
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setError(t.cabinet.errPasswordSame);
+      return;
+    }
+
+    setChangingPassword(true);
+    try {
+      const res = await apiRequest<{ok: boolean; token?: string; message?: string}>(
+        '/auth/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({currentPassword, newPassword}),
+        },
+      );
+      if (res.token) {
+        setAuthToken(res.token);
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setFeedback(res.message || t.cabinet.msgPasswordChanged);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errPasswordChange);
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -367,6 +413,86 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           <KeyRound className="h-4 w-4" />
           {user.two_fa_enabled ? t.twoFa.disableBtn : t.twoFa.enableBtn}
         </Button>
+      </Card>
+
+      <Card variant="framed" className="p-6 space-y-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Lock className="h-4 w-4 text-brand shrink-0" />
+            <h2 className="font-display text-base font-bold text-foreground">
+              {t.cabinet.passwordCardTitle}
+            </h2>
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground max-w-2xl">
+            {user.is_demo ? t.cabinet.passwordDemoHint : t.cabinet.passwordCardDesc}
+          </p>
+        </div>
+
+        {!user.is_demo && (
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label
+                  htmlFor="cabinet-current-password"
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  {t.cabinet.currentPasswordLabel}
+                </label>
+                <Input
+                  id="cabinet-current-password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="text-sm"
+                />
+              </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="cabinet-new-password"
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  {t.cabinet.newPasswordLabel}
+                </label>
+                <Input
+                  id="cabinet-new-password"
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="text-sm"
+                />
+              </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="cabinet-confirm-password"
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  {t.cabinet.confirmPasswordLabel}
+                </label>
+                <Input
+                  id="cabinet-confirm-password"
+                  type="password"
+                  autoComplete="new-password"
+                  required
+                  minLength={6}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  className="text-sm"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Button type="submit" disabled={changingPassword}>
+                <Lock className="h-4 w-4" />
+                {changingPassword ? t.cabinet.changingPasswordBtn : t.cabinet.changePasswordBtn}
+              </Button>
+            </div>
+          </form>
+        )}
       </Card>
 
       <Card variant="framed" className="p-6">
