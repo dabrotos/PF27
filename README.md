@@ -8,9 +8,15 @@
 
 ## Промо-материалы и скриншоты
 
-### Рекламные промо-ролики (MP4 · H.264)
-- **Широкоформатный 16:9 (1280×720, для YouTube / VK / сайта):** [`docs/media/promo/placefest_promo_16x9.mp4`](docs/media/promo/placefest_promo_16x9.mp4)
-- **Вертикальный 9:16 (720×1280, для Reels / Shorts / Stories / Telegram):** [`docs/media/promo/placefest_promo_9x16.mp4`](docs/media/promo/placefest_promo_9x16.mp4)
+### Рекламные промо-ролики (MP4 · H.264 + AAC)
+- **Широкоформатный 16:9 (1280×720, YouTube / VK / сайт):**
+  - Базовая версия (Electronic): [`docs/media/promo/placefest_promo_16x9.mp4`](docs/media/promo/placefest_promo_16x9.mp4)
+  - Baile Phonk (130 BPM · Kinetic Neon): [`docs/media/promo/placefest_promo_baile_phonk_16x9.mp4`](docs/media/promo/placefest_promo_baile_phonk_16x9.mp4)
+  - UK Garage (132 BPM · Liquid Bento): [`docs/media/promo/placefest_promo_uk_garage_16x9.mp4`](docs/media/promo/placefest_promo_uk_garage_16x9.mp4)
+- **Вертикальный 9:16 (720×1280, Reels / Shorts / Stories / Telegram):**
+  - Базовая версия (Electronic): [`docs/media/promo/placefest_promo_9x16.mp4`](docs/media/promo/placefest_promo_9x16.mp4)
+  - Baile Phonk (130 BPM · Kinetic Neon): [`docs/media/promo/placefest_promo_baile_phonk_9x16.mp4`](docs/media/promo/placefest_promo_baile_phonk_9x16.mp4)
+  - UK Garage (132 BPM · Liquid Bento): [`docs/media/promo/placefest_promo_uk_garage_9x16.mp4`](docs/media/promo/placefest_promo_uk_garage_9x16.mp4)
 
 ### Скриншоты интерфейса
 
