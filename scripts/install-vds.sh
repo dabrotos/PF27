@@ -308,7 +308,7 @@ fi
 
 # 5. Размещение исходного кода и сборка
 if [[ -n "$LOCAL_SOURCE" && "$LOCAL_SOURCE" != "$APP_DIR" ]]; then
-  log_info "Копируем проект из $LOCAL_SOURCE в $APP_DIR..."
+  log_info "Копируем проект из $LOCAL_SOURCE в $APP_DIR (без промо-медиа и гайдов)..."
   rsync -a --delete \
     --exclude node_modules \
     --exclude .git \
@@ -316,13 +316,17 @@ if [[ -n "$LOCAL_SOURCE" && "$LOCAL_SOURCE" != "$APP_DIR" ]]; then
     --exclude .env \
     --exclude .placefest-deploy.conf \
     --exclude data \
+    --exclude docs/media \
+    --exclude 'docs/GUIDE_*.md' \
+    --exclude sprinthost-deploy \
     "$LOCAL_SOURCE/" "$APP_DIR/"
 elif [[ -n "$ZIP_URL" ]]; then
   log_info "Скачиваем ZIP-архив проекта: $ZIP_URL ..."
   TMP_ZIP="$(mktemp --suffix=.zip)"
   TMP_UNZIP="$(mktemp -d)"
   curl -fsSL "$ZIP_URL" -o "$TMP_ZIP"
-  unzip -qo "$TMP_ZIP" -d "$TMP_UNZIP"
+  unzip -qo "$TMP_ZIP" -d "$TMP_UNZIP" \
+    -x '*/docs/media/*' '*/docs/GUIDE_*.md' '*/sprinthost-deploy/*'
   rm -f "$TMP_ZIP"
 
   SOURCE_ROOT="$TMP_UNZIP"
@@ -343,16 +347,20 @@ elif [[ -n "$ZIP_URL" ]]; then
     --exclude data \
     --exclude node_modules \
     --exclude .git \
+    --exclude docs/media \
+    --exclude 'docs/GUIDE_*.md' \
+    --exclude sprinthost-deploy \
     "$SOURCE_ROOT/" "$APP_DIR/"
   rm -rf "$TMP_UNZIP"
 elif [[ -n "$REPO_URL" ]]; then
   if [[ -d "$APP_DIR/.git" ]]; then
     log_info "Обновляем код в $APP_DIR из $REPO_URL ($BRANCH)..."
+    git -C "$APP_DIR" sparse-checkout set --no-cone '/*' '!/docs/media/' '!/docs/GUIDE_*.md' '!/sprinthost-deploy/' >/dev/null 2>&1 || true
     git -C "$APP_DIR" fetch --all --prune
     git -C "$APP_DIR" checkout "$BRANCH"
     git -C "$APP_DIR" pull --ff-only origin "$BRANCH"
   else
-    log_info "Клонируем $REPO_URL ($BRANCH) в $APP_DIR..."
+    log_info "Клонируем $REPO_URL ($BRANCH) в $APP_DIR (без промо-медиа и гайдов)..."
     TMP_CLONE="$(mktemp -d)"
     git clone --branch "$BRANCH" --depth 1 "$REPO_URL" "$TMP_CLONE"
     rsync -a --delete \
@@ -360,6 +368,10 @@ elif [[ -n "$REPO_URL" ]]; then
       --exclude .placefest-deploy.conf \
       --exclude data \
       --exclude node_modules \
+      --exclude .git \
+      --exclude docs/media \
+      --exclude 'docs/GUIDE_*.md' \
+      --exclude sprinthost-deploy \
       "$TMP_CLONE/" "$APP_DIR/"
     rm -rf "$TMP_CLONE"
   fi

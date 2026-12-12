@@ -152,6 +152,7 @@ if [[ "$SYNC_FROM_ZIP" == "false" && -n "$REPO_URL" ]]; then
   if [[ -d "$APP_DIR/.git" ]]; then
     log_info "Загружаем изменения из Git ($REPO_URL, ветка $BRANCH)..."
     git -C "$APP_DIR" remote set-url origin "$REPO_URL" >/dev/null 2>&1 || true
+    git -C "$APP_DIR" sparse-checkout set --no-cone '/*' '!/docs/media/' '!/docs/GUIDE_*.md' '!/sprinthost-deploy/' >/dev/null 2>&1 || true
     git -C "$APP_DIR" fetch --all --prune
     git -C "$APP_DIR" checkout "$BRANCH"
     git -C "$APP_DIR" pull --ff-only origin "$BRANCH"
@@ -169,6 +170,10 @@ if [[ "$SYNC_FROM_ZIP" == "false" && -n "$REPO_URL" ]]; then
       --exclude .placefest-deploy.conf \
       --exclude data \
       --exclude node_modules \
+      --exclude .git \
+      --exclude docs/media \
+      --exclude 'docs/GUIDE_*.md' \
+      --exclude sprinthost-deploy \
       "$TMP_SRC/" "$APP_DIR/"
     rm -rf "$TMP_SRC"
   fi
@@ -180,7 +185,8 @@ else
   TMP_ZIP="$(mktemp --suffix=.zip)"
   TMP_UNZIP="$(mktemp -d)"
   curl -fsSL "$ZIP_URL" -o "$TMP_ZIP"
-  unzip -qo "$TMP_ZIP" -d "$TMP_UNZIP"
+  unzip -qo "$TMP_ZIP" -d "$TMP_UNZIP" \
+    -x '*/docs/media/*' '*/docs/GUIDE_*.md' '*/sprinthost-deploy/*'
   rm -f "$TMP_ZIP"
 
   SOURCE_ROOT="$TMP_UNZIP"
@@ -203,6 +209,9 @@ else
     --exclude data \
     --exclude node_modules \
     --exclude .git \
+    --exclude docs/media \
+    --exclude 'docs/GUIDE_*.md' \
+    --exclude sprinthost-deploy \
     "$SOURCE_ROOT/" "$APP_DIR/"
   rm -rf "$TMP_UNZIP"
 fi

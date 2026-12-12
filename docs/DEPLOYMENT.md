@@ -25,10 +25,10 @@
 
 ```bash
 # 1) С доменом и автоматическим бесплатным HTTPS (DNS A-запись должна смотреть на IP VDS):
-apt-get update -qq && apt-get install -y -qq curl unzip && curl -fsSL "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" -o /tmp/placefest.zip && rm -rf /tmp/placefest-src && unzip -qo /tmp/placefest.zip -d /tmp/placefest-src && bash /tmp/placefest-src/*/scripts/install-vds.sh --zip "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" --domain placefest.ru --email admin@placefest.ru
+apt-get update -qq && apt-get install -y -qq curl unzip && curl -fsSL "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" -o /tmp/placefest.zip && rm -rf /tmp/placefest-src && unzip -qo /tmp/placefest.zip -d /tmp/placefest-src -x '*/docs/media/*' '*/docs/GUIDE_*.md' '*/sprinthost-deploy/*' && bash /tmp/placefest-src/*/scripts/install-vds.sh --zip "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" --domain placefest.ru --email dabrotos@gmail.com
 
 # 2) Или по IP без домена (сразу откроется по http://IP_СЕРВЕРА):
-apt-get update -qq && apt-get install -y -qq curl unzip && curl -fsSL "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" -o /tmp/placefest.zip && rm -rf /tmp/placefest-src && unzip -qo /tmp/placefest.zip -d /tmp/placefest-src && bash /tmp/placefest-src/*/scripts/install-vds.sh --zip "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip"
+apt-get update -qq && apt-get install -y -qq curl unzip && curl -fsSL "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip" -o /tmp/placefest.zip && rm -rf /tmp/placefest-src && unzip -qo /tmp/placefest.zip -d /tmp/placefest-src -x '*/docs/media/*' '*/docs/GUIDE_*.md' '*/sprinthost-deploy/*' && bash /tmp/placefest-src/*/scripts/install-vds.sh --zip "https://github.com/<АККАУНТ>/<РЕПОЗИТОРИЙ>/archive/refs/heads/main.zip"
 ```
 
 ### Вариант Б — Через `git clone`
