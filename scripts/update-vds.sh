@@ -237,9 +237,9 @@ chmod 600 "$DEPLOY_CONF"
 cd "$APP_DIR"
 log_info "Обновляем npm-зависимости и собираем клиентский бандл..."
 if [[ -f package-lock.json ]]; then
-  npm ci --no-audit --no-fund
+  npm ci --no-audit --no-fund || npm ci --legacy-peer-deps --no-audit --no-fund
 else
-  npm install --no-audit --no-fund
+  npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
 fi
 npm run build
 
