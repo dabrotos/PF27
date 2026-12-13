@@ -30,6 +30,63 @@ import {
 import {registerSetupRoutes} from './setup.ts';
 import {buildOtpAuthUri, generateTotpSecret, verifyTotpCode} from './totp.ts';
 import {validateApplicationValues} from './validation.ts';
+import {
+  getDefaultMetricForFormat,
+  hasEventEnded,
+  hasEventStarted,
+  hasStageEnded,
+  hasStageStarted,
+  isMetricAllowedForFormat,
+  pickNearestStage,
+  resolveEventRegistrationState,
+  resolveStageRegistrationState,
+  type RegistrationState,
+} from '../src/lib/stageHelpers.ts';
+
+function buildRegistrationBlockedPayload(
+  reg: RegistrationState,
+  targetLabel: 'мероприятие' | 'этап',
+): {code: string; message: string} {
+  switch (reg.reason) {
+    case 'cancelled':
+      return {
+        code: targetLabel === 'этап' ? 'STAGE_CANCELLED' : 'EVENT_CANCELLED',
+        message:
+          targetLabel === 'этап'
+            ? 'Выбранный этап отменён — регистрация невозможна'
+            : 'Регистрация закрыта: мероприятие отменено организатором',
+      };
+    case 'ended':
+      return {
+        code: 'REGISTRATION_CLOSED',
+        message:
+          targetLabel === 'этап'
+            ? 'Этап уже завершился — регистрация закрыта'
+            : 'Мероприятие уже завершилось — регистрация закрыта',
+      };
+    case 'not_started_yet':
+      return {
+        code: 'REGISTRATION_NOT_OPEN',
+        message: reg.effectiveRegStart
+          ? `Регистрация ещё не открыта (откроется ${reg.effectiveRegStart})`
+          : 'Регистрация ещё не открыта организатором',
+      };
+    case 'forced_closed':
+      return {
+        code: 'REGISTRATION_CLOSED',
+        message:
+          targetLabel === 'этап'
+            ? 'Регистрация на этап принудительно закрыта организатором'
+            : 'Регистрация на мероприятие принудительно закрыта организатором',
+      };
+    case 'deadline_passed':
+    default:
+      return {
+        code: 'REGISTRATION_CLOSED',
+        message: 'Регистрация закрыта: срок приёма заявок истёк',
+      };
+  }
+}
 
 const ah =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
@@ -60,6 +117,74 @@ function invalidateEventCache(eventId: number): void {
       responseCache.delete(key);
     }
   }
+}
+
+function parseOptionalIsoDate(
+  raw: unknown,
+  fieldLabel: string,
+): {ok: true; value: string | null} | {ok: false; message: string} {
+  if (raw === undefined || raw === null) return {ok: true, value: null};
+  if (typeof raw !== 'string') {
+    return {ok: false, message: `Некорректный формат поля «${fieldLabel}»`};
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return {ok: true, value: null};
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return {ok: false, message: `Поле «${fieldLabel}» должно быть в формате ГГГГ-ММ-ДД`};
+  }
+  return {ok: true, value: trimmed};
+}
+
+function parseOptionalTimeHm(
+  raw: unknown,
+  fieldLabel: string,
+): {ok: true; value: string | null} | {ok: false; message: string} {
+  if (raw === undefined || raw === null) return {ok: true, value: null};
+  if (typeof raw !== 'string') {
+    return {ok: false, message: `Некорректный формат поля «${fieldLabel}»`};
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return {ok: true, value: null};
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) {
+    return {ok: false, message: `Поле «${fieldLabel}» должно быть в формате ЧЧ:ММ`};
+  }
+  return {ok: true, value: trimmed};
+}
+
+function parseOptionalVenueCoords(
+  venueAddress: unknown,
+  venueLat: unknown,
+  venueLng: unknown,
+):
+  | {ok: true; address: string | null; lat: number | null; lng: number | null}
+  | {ok: false; message: string} {
+  const cleanAddress =
+    typeof venueAddress === 'string' && venueAddress.trim()
+      ? venueAddress.trim().slice(0, 300)
+      : null;
+  const hasLat = venueLat !== undefined && venueLat !== null && venueLat !== '';
+  const hasLng = venueLng !== undefined && venueLng !== null && venueLng !== '';
+  if (!hasLat && !hasLng) {
+    return {ok: true, address: cleanAddress, lat: null, lng: null};
+  }
+  const parsedLat = Number(venueLat);
+  const parsedLng = Number(venueLng);
+  if (
+    !Number.isFinite(parsedLat) ||
+    !Number.isFinite(parsedLng) ||
+    parsedLat < -90 ||
+    parsedLat > 90 ||
+    parsedLng < -180 ||
+    parsedLng > 180
+  ) {
+    return {ok: false, message: 'Некорректные координаты места проведения этапа'};
+  }
+  return {
+    ok: true,
+    address: cleanAddress,
+    lat: Number(parsedLat.toFixed(6)),
+    lng: Number(parsedLng.toFixed(6)),
+  };
 }
 
 interface UserAccessBatch {
@@ -1712,13 +1837,18 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const apps = await dbAll(
         `SELECT a.*, e.title AS event_title, e.format AS event_format,
+                e.status AS event_status, e.cancel_reason AS event_cancel_reason,
                 e.start_date, e.application_deadline, e.team_limit,
                 c.name_ru AS city_name, c.name_en AS city_name_en,
-                co.name_ru AS country_name, co.name_en AS country_name_en
+                co.name_ru AS country_name, co.name_en AS country_name_en,
+                st.title AS stage_title, st.status AS stage_status, st.cancel_reason AS stage_cancel_reason,
+                st.start_date AS stage_start_date,
+                st.start_time AS stage_start_time, st.venue_address AS stage_venue_address
          FROM applications a
          JOIN events e ON e.id = a.event_id
          JOIN cities c ON c.id = e.city_id
          JOIN countries co ON co.id = e.country_id
+         LEFT JOIN stages st ON st.id = a.stage_id
          WHERE a.user_id = ?
          ORDER BY a.created_at DESC`,
         req.authUser!.id,
@@ -1833,26 +1963,68 @@ export function registerApiRoutes(app: Express): void {
       if (!wantsMine && !wantsAll) {
         let publishedRows = getCached<Array<Record<string, unknown>>>('catalog:published:all');
         if (!publishedRows) {
-          const rawRows = await dbAll<Record<string, unknown>>(
-            `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
-                    ci.name_ru AS city_name, ci.name_en AS city_name_en,
-                    COALESCE(e.venue_lat, ci.lat) AS lat,
-                    COALESCE(e.venue_lng, ci.lng) AS lng,
-                    u.full_name AS organizer_name,
-                    (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
-                    (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
-             FROM events e
-             JOIN countries co ON co.id = e.country_id
-             JOIN cities ci ON ci.id = e.city_id
-             JOIN users u ON u.id = e.owner_id
-             WHERE e.status = 'published'
-             ORDER BY e.start_date ASC`,
-          );
-          publishedRows = rawRows.map((rawEv) => ({
-            ...rawEv,
-            applications_count: Number(rawEv.applications_count ?? 0),
-            stages_count: Number(rawEv.stages_count ?? 0),
-          }));
+          const [rawRows, stageRows] = await Promise.all([
+            dbAll<Record<string, unknown>>(
+              `SELECT e.*, co.name_ru AS country_name, co.name_en AS country_name_en, co.iso AS country_iso,
+                      ci.name_ru AS city_name, ci.name_en AS city_name_en,
+                      COALESCE(e.venue_lat, ci.lat) AS lat,
+                      COALESCE(e.venue_lng, ci.lng) AS lng,
+                      u.full_name AS organizer_name,
+                      (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
+                      (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id AND s.status != 'cancelled') AS stages_count
+               FROM events e
+               JOIN countries co ON co.id = e.country_id
+               JOIN cities ci ON ci.id = e.city_id
+               JOIN users u ON u.id = e.owner_id
+               WHERE e.status = 'published'
+               ORDER BY e.start_date ASC`,
+            ),
+            dbAll<{
+              id: number;
+              event_id: number;
+              stage_order: number;
+              title: string;
+              status: string;
+              start_date: string | null;
+              end_date: string | null;
+              start_time: string | null;
+              end_time: string | null;
+              registration_start_date: string | null;
+              application_deadline: string | null;
+              registration_override: string | null;
+              venue_address: string | null;
+              venue_lat: number | null;
+              venue_lng: number | null;
+              metric_type: string;
+              judges_count: number;
+              description: string | null;
+              published_at: string | null;
+            }>(
+              `SELECT s.*
+               FROM stages s
+               JOIN events e ON e.id = s.event_id
+               WHERE e.status = 'published'
+               ORDER BY s.event_id ASC, s.stage_order ASC, s.id ASC`,
+            ),
+          ]);
+
+          const stagesByEvent = new Map<number, typeof stageRows>();
+          for (const st of stageRows) {
+            const evId = Number(st.event_id);
+            const list = stagesByEvent.get(evId) ?? [];
+            list.push(st);
+            stagesByEvent.set(evId, list);
+          }
+
+          publishedRows = rawRows.map((rawEv) => {
+            const evStages = stagesByEvent.get(Number(rawEv.id)) ?? [];
+            return {
+              ...rawEv,
+              applications_count: Number(rawEv.applications_count ?? 0),
+              stages_count: Number(rawEv.stages_count ?? evStages.length),
+              nearest_stage: pickNearestStage(evStages, rawEv as Record<string, string | null>),
+            };
+          });
           setCached('catalog:published:all', publishedRows, 30_000);
         }
 
@@ -1861,7 +2033,8 @@ export function registerApiRoutes(app: Express): void {
           if (cityId && Number(ev.city_id) !== cityId) return false;
           if (format && format !== 'all' && String(ev.format) !== format) return false;
           if (search) {
-            const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''}`.toLowerCase();
+            const ns = ev.nearest_stage as {title?: string; venue_address?: string} | null | undefined;
+            const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''} ${ns?.title || ''} ${ns?.venue_address || ''}`.toLowerCase();
             if (!hay.includes(search)) return false;
           }
           return true;
@@ -1884,7 +2057,7 @@ export function registerApiRoutes(app: Express): void {
                 COALESCE(e.venue_lng, ci.lng) AS lng,
                 u.full_name AS organizer_name,
                 (SELECT COUNT(*) FROM applications a WHERE a.event_id = e.id AND a.status IN ('submitted','accepted')) AS applications_count,
-                (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id) AS stages_count
+                (SELECT COUNT(*) FROM stages s WHERE s.event_id = e.id AND s.status != 'cancelled') AS stages_count
          FROM events e
          JOIN countries co ON co.id = e.country_id
          JOIN cities ci ON ci.id = e.city_id
@@ -1892,13 +2065,48 @@ export function registerApiRoutes(app: Express): void {
          ORDER BY e.start_date ASC`,
       );
 
+      const allStageRows =
+        rows.length > 0
+          ? await dbAll<{
+              id: number;
+              event_id: number;
+              stage_order: number;
+              title: string;
+              status: string;
+              start_date: string | null;
+              end_date: string | null;
+              start_time: string | null;
+              end_time: string | null;
+              registration_start_date: string | null;
+              application_deadline: string | null;
+              registration_override: string | null;
+              venue_address: string | null;
+              venue_lat: number | null;
+              venue_lng: number | null;
+              metric_type: string;
+              judges_count: number;
+              description: string | null;
+              published_at: string | null;
+            }>(`SELECT * FROM stages ORDER BY event_id ASC, stage_order ASC, id ASC`)
+          : [];
+      const stagesByEvent = new Map<number, typeof allStageRows>();
+      for (const st of allStageRows) {
+        const evId = Number(st.event_id);
+        const list = stagesByEvent.get(evId) ?? [];
+        list.push(st);
+        stagesByEvent.set(evId, list);
+      }
+
       const filtered: Array<Record<string, unknown>> = [];
       for (const rawEv of rows) {
         const evId = Number(rawEv.id);
+        const evStages = stagesByEvent.get(evId) ?? [];
+        const nearestStage = pickNearestStage(evStages, rawEv as Record<string, string | null>);
         const ev: Record<string, unknown> = {
           ...rawEv,
           applications_count: Number(rawEv.applications_count ?? 0),
-          stages_count: Number(rawEv.stages_count ?? 0),
+          stages_count: Number(rawEv.stages_count ?? evStages.filter((s) => s.status !== 'cancelled').length),
+          nearest_stage: nearestStage,
         };
         const evStaffSet = batchAccess?.eventRolesMap.get(evId);
         const canManageEv = Boolean(
@@ -1924,7 +2132,7 @@ export function registerApiRoutes(app: Express): void {
         if (cityId && Number(ev.city_id) !== cityId) continue;
         if (format && format !== 'all' && String(ev.format) !== format) continue;
         if (search) {
-          const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''}`.toLowerCase();
+          const hay = `${ev.title} ${ev.description} ${ev.city_name} ${ev.city_name_en || ''} ${ev.country_name} ${ev.country_name_en || ''} ${nearestStage?.title || ''} ${nearestStage?.venue_address || ''}`.toLowerCase();
           if (!hay.includes(search)) continue;
         }
         if (wantsMine && (!req.authUser || !matchesMine)) continue;
@@ -1953,7 +2161,11 @@ export function registerApiRoutes(app: Express): void {
         getEffectiveEventAccess(authUserId, eventId),
         authUserId
           ? dbGet(
-              `SELECT * FROM applications WHERE event_id = ? AND user_id = ?`,
+              `SELECT a.*, st.title AS stage_title, st.start_date AS stage_start_date,
+                      st.start_time AS stage_start_time, st.venue_address AS stage_venue_address
+               FROM applications a
+               LEFT JOIN stages st ON st.id = a.stage_id
+               WHERE a.event_id = ? AND a.user_id = ?`,
               eventId,
               authUserId,
             ).then((row) => row ?? null)
@@ -1980,13 +2192,36 @@ export function registerApiRoutes(app: Express): void {
           return;
         }
 
-        if (event.status !== 'published' && !access.canObserve) {
+        const canSeeCancelledAsApplicant = event.status === 'cancelled' && Boolean(myApplication);
+        if (event.status !== 'published' && !access.canObserve && !canSeeCancelledAsApplicant) {
           res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
           return;
         }
 
         const [stages, fields, rawTeams] = await Promise.all([
-          dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`, eventId),
+          dbAll<{
+            id: number;
+            event_id: number;
+            stage_order: number;
+            title: string;
+            status: string;
+            start_date: string | null;
+            end_date: string | null;
+            start_time: string | null;
+            end_time: string | null;
+            registration_start_date: string | null;
+            application_deadline: string | null;
+            registration_override: string | null;
+            venue_address: string | null;
+            venue_lat: number | null;
+            venue_lng: number | null;
+            cancel_reason: string | null;
+            cancelled_at: string | null;
+            metric_type: string;
+            judges_count: number;
+            description: string | null;
+            published_at: string | null;
+          }>(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`, eventId),
           dbAll(
             `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
             eventId,
@@ -2007,11 +2242,21 @@ export function registerApiRoutes(app: Express): void {
           members_count: Number(t.members_count ?? 0),
         }));
 
-        core = {event, stages, fields, teams};
+        const enrichedEvent = {
+          ...event,
+          stages_count: stages.filter((s) => s.status !== 'cancelled').length,
+          nearest_stage: pickNearestStage(stages, event as Record<string, string | null>),
+        };
+
+        core = {event: enrichedEvent, stages, fields, teams};
         if (event.status === 'published') {
           setCached(cacheKey, core, 30_000);
         }
-      } else if (core.event.status !== 'published' && !access.canObserve) {
+      } else if (
+        core.event.status !== 'published' &&
+        !access.canObserve &&
+        !(core.event.status === 'cancelled' && Boolean(myApplication))
+      ) {
         res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
         return;
       }
@@ -2036,7 +2281,11 @@ export function registerApiRoutes(app: Express): void {
       if (req.authUser) {
         myApplication =
           (await dbGet(
-            `SELECT * FROM applications WHERE event_id = ? AND user_id = ?`,
+            `SELECT a.*, st.title AS stage_title, st.start_date AS stage_start_date,
+                    st.start_time AS stage_start_time, st.venue_address AS stage_venue_address
+             FROM applications a
+             LEFT JOIN stages st ON st.id = a.stage_id
+             WHERE a.event_id = ? AND a.user_id = ?`,
             eventId,
             req.authUser.id,
           )) ?? null;
@@ -2106,6 +2355,7 @@ export function registerApiRoutes(app: Express): void {
         cityId,
         startDate,
         endDate,
+        registrationStartDate,
         applicationDeadline,
         autoAccept,
         teamLimit,
@@ -2122,6 +2372,41 @@ export function registerApiRoutes(app: Express): void {
         res.status(400).json({
           code: 'VALIDATION_ERROR',
           message: 'Заполните обязательные параметры мероприятия',
+        });
+        return;
+      }
+
+      const startCheck = parseOptionalIsoDate(startDate, 'Дата начала');
+      if (!startCheck.ok || !startCheck.value) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: startCheck.ok ? 'Укажите дату начала' : startCheck.message});
+        return;
+      }
+      const endCheck = parseOptionalIsoDate(endDate, 'Дата окончания');
+      if (!endCheck.ok || !endCheck.value) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: endCheck.ok ? 'Укажите дату окончания' : endCheck.message});
+        return;
+      }
+      if (endCheck.value < startCheck.value) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата окончания мероприятия не может быть раньше даты начала',
+        });
+        return;
+      }
+      const regStartCheck = parseOptionalIsoDate(registrationStartDate, 'Дата открытия регистрации');
+      if (!regStartCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: regStartCheck.message});
+        return;
+      }
+      const deadlineCheck = parseOptionalIsoDate(applicationDeadline, 'Дата закрытия регистрации');
+      if (!deadlineCheck.ok || !deadlineCheck.value) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: deadlineCheck.ok ? 'Укажите дату закрытия регистрации' : deadlineCheck.message});
+        return;
+      }
+      if (regStartCheck.value && regStartCheck.value > deadlineCheck.value) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата открытия регистрации не может быть позже даты закрытия регистрации',
         });
         return;
       }
@@ -2180,19 +2465,20 @@ export function registerApiRoutes(app: Express): void {
       const result = await dbRun(
         `INSERT INTO events (
           owner_id, title, description, format, country_id, city_id,
-          start_date, end_date, application_deadline, auto_accept, team_limit,
+          start_date, end_date, registration_start_date, application_deadline, auto_accept, team_limit,
           allow_staff_participation, status, invite_only, image_url, image_mobile_url,
           venue_address, venue_lat, venue_lng
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?)`,
         req.authUser!.id,
         String(title).trim(),
         String(description || '').trim(),
         String(format),
         Number(countryId),
         Number(cityId),
-        String(startDate),
-        String(endDate),
-        String(applicationDeadline),
+        startCheck.value,
+        endCheck.value,
+        regStartCheck.value,
+        deadlineCheck.value,
         autoAccept ? 1 : 0,
         teamLimit === undefined || teamLimit === null || teamLimit === '' || !Number.isFinite(Number(teamLimit))
           ? 4
@@ -2217,12 +2503,6 @@ export function registerApiRoutes(app: Express): void {
       );
 
       await dbRun(
-        `INSERT INTO stages (event_id, stage_order, title, metric_type, judges_count, status)
-         VALUES (?, 1, 'Этап 1: Основной зачёт', 'points', 1, 'active')`,
-        eventId,
-      );
-
-      await dbRun(
         `INSERT INTO season_rules (event_id, name, rule_definition, version, active)
          VALUES (?, 'Базовый подсчёт (сумма этапов)', ?, 1, 1)`,
         eventId,
@@ -2240,8 +2520,11 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
-      if (!access.canManageEvent) {
-        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав для редактирования мероприятия'});
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Изменять параметры мероприятия может только его организатор или владелец платформы',
+        });
         return;
       }
 
@@ -2252,6 +2535,13 @@ export function registerApiRoutes(app: Express): void {
       );
       if (!existing) {
         res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (hasEventStarted({start_date: existing.start_date ? String(existing.start_date) : null})) {
+        res.status(409).json({
+          code: 'EVENT_ALREADY_STARTED',
+          message: 'Мероприятие уже началось — его параметры нельзя изменить',
+        });
         return;
       }
 
@@ -2330,10 +2620,91 @@ export function registerApiRoutes(app: Express): void {
         }
       }
 
+      let nextStartDate = String(existing.start_date);
+      if (body.startDate !== undefined) {
+        const c = parseOptionalIsoDate(body.startDate, 'Дата начала');
+        if (!c.ok || !c.value) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.ok ? 'Укажите дату начала' : c.message});
+          return;
+        }
+        nextStartDate = c.value;
+      }
+
+      let nextEndDate = String(existing.end_date);
+      if (body.endDate !== undefined) {
+        const c = parseOptionalIsoDate(body.endDate, 'Дата окончания');
+        if (!c.ok || !c.value) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.ok ? 'Укажите дату окончания' : c.message});
+          return;
+        }
+        nextEndDate = c.value;
+      }
+
+      if (nextEndDate < nextStartDate) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата окончания мероприятия не может быть раньше даты начала',
+        });
+        return;
+      }
+
+      const existingRegStart = existing.registration_start_date
+        ? String(existing.registration_start_date)
+        : null;
+      let nextRegStartDate = existingRegStart;
+      if (body.registrationStartDate !== undefined) {
+        const c = parseOptionalIsoDate(body.registrationStartDate, 'Дата открытия регистрации');
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextRegStartDate = c.value;
+      }
+
+      const existingDeadline = String(existing.application_deadline);
+      let nextDeadline = existingDeadline;
+      if (body.applicationDeadline !== undefined) {
+        const c = parseOptionalIsoDate(body.applicationDeadline, 'Дата закрытия регистрации');
+        if (!c.ok || !c.value) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.ok ? 'Укажите дату закрытия регистрации' : c.message});
+          return;
+        }
+        nextDeadline = c.value;
+      }
+
+      if (nextRegStartDate && nextRegStartDate > nextDeadline) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата открытия регистрации не может быть позже даты закрытия регистрации',
+        });
+        return;
+      }
+
+      let nextRegOverride = existing.registration_override
+        ? String(existing.registration_override)
+        : null;
+      if (body.registrationOverride !== undefined) {
+        if (
+          body.registrationOverride !== null &&
+          body.registrationOverride !== 'open' &&
+          body.registrationOverride !== 'closed'
+        ) {
+          res.status(400).json({
+            code: 'VALIDATION_ERROR',
+            message: 'Некорректное значение режима регистрации',
+          });
+          return;
+        }
+        nextRegOverride = body.registrationOverride ? String(body.registrationOverride) : null;
+      } else if (nextRegStartDate !== existingRegStart || nextDeadline !== existingDeadline) {
+        nextRegOverride = null;
+      }
+
       await dbRun(
         `UPDATE events SET
           title = ?, description = ?, format = ?, country_id = ?, city_id = ?,
-          start_date = ?, end_date = ?, application_deadline = ?,
+          start_date = ?, end_date = ?, registration_start_date = ?, application_deadline = ?,
+          registration_override = ?,
           auto_accept = ?, team_limit = ?, allow_staff_participation = ?, invite_only = ?,
           image_url = ?, image_mobile_url = ?, venue_address = ?, venue_lat = ?, venue_lng = ?
          WHERE id = ?`,
@@ -2342,9 +2713,11 @@ export function registerApiRoutes(app: Express): void {
         nextFormat,
         body.countryId !== undefined ? Number(body.countryId) : existing.country_id,
         body.cityId !== undefined ? Number(body.cityId) : existing.city_id,
-        body.startDate !== undefined ? String(body.startDate) : existing.start_date,
-        body.endDate !== undefined ? String(body.endDate) : existing.end_date,
-        body.applicationDeadline !== undefined ? String(body.applicationDeadline) : existing.application_deadline,
+        nextStartDate,
+        nextEndDate,
+        nextRegStartDate,
+        nextDeadline,
+        nextRegOverride,
         body.autoAccept !== undefined ? (body.autoAccept ? 1 : 0) : existing.auto_accept,
         body.teamLimit !== undefined &&
         body.teamLimit !== null &&
@@ -2377,11 +2750,32 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
-      if (!access.canManageEvent) {
-        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Публиковать мероприятие может только его организатор или владелец платформы',
+        });
         return;
       }
-      await dbRun(`UPDATE events SET status = 'published' WHERE id = ?`, eventId);
+      const existing = await dbGet<{id: number; status: string; start_date: string}>(
+        `SELECT id, status, start_date FROM events WHERE id = ?`,
+        eventId,
+      );
+      if (!existing) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (existing.status === 'cancelled' && hasEventStarted(existing)) {
+        res.status(409).json({
+          code: 'EVENT_ALREADY_STARTED',
+          message: 'Дата начала уже наступила — нельзя возобновить отменённое мероприятие',
+        });
+        return;
+      }
+      await dbRun(
+        `UPDATE events SET status = 'published', cancel_reason = NULL, cancelled_at = NULL WHERE id = ?`,
+        eventId,
+      );
       invalidateEventCache(eventId);
       res.json({ok: true, status: 'published'});
     }),
@@ -2393,13 +2787,220 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
-      if (!access.canManageEvent) {
-        res.status(403).json({code: 'FORBIDDEN', message: 'Только владелец или организатор может скрыть мероприятие'});
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Только владелец платформы или организатор может скрыть мероприятие',
+        });
+        return;
+      }
+      const existing = await dbGet<{id: number}>(`SELECT id FROM events WHERE id = ?`, eventId);
+      if (!existing) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
         return;
       }
       await dbRun(`UPDATE events SET status = 'hidden' WHERE id = ?`, eventId);
       invalidateEventCache(eventId);
       res.json({ok: true, status: 'hidden'});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/cancel`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Отменить мероприятие может только его организатор или владелец платформы',
+        });
+        return;
+      }
+      const existing = await dbGet<{
+        id: number;
+        title: string;
+        status: string;
+        start_date: string;
+      }>(`SELECT id, title, status, start_date FROM events WHERE id = ?`, eventId);
+      if (!existing) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (hasEventStarted(existing)) {
+        res.status(409).json({
+          code: 'EVENT_ALREADY_STARTED',
+          message: 'Мероприятие уже началось — его нельзя отменить',
+        });
+        return;
+      }
+
+      const rawReason = (req.body as {reason?: unknown} | undefined)?.reason;
+      const cleanReason =
+        typeof rawReason === 'string' && rawReason.trim()
+          ? rawReason.trim().slice(0, 500)
+          : null;
+
+      await dbRun(
+        `UPDATE events
+         SET status = 'cancelled', cancel_reason = ?, cancelled_at = datetime('now')
+         WHERE id = ?`,
+        cleanReason,
+        eventId,
+      );
+      await dbRun(
+        `UPDATE stages
+         SET status = 'cancelled',
+             cancel_reason = COALESCE(cancel_reason, ?),
+             cancelled_at = COALESCE(cancelled_at, datetime('now'))
+         WHERE event_id = ? AND status IN ('pending', 'active')`,
+        cleanReason,
+        eventId,
+      );
+
+      if (existing.status !== 'cancelled') {
+        const recipients = await dbAll<{id: number; email: string}>(
+          `SELECT DISTINCT u.id, u.email
+           FROM applications a
+           JOIN users u ON u.id = a.user_id
+           WHERE a.event_id = ?`,
+          eventId,
+        );
+        const reasonSuffix = cleanReason ? ` Причина: ${cleanReason}` : '';
+        await Promise.all(
+          recipients.map((r) =>
+            queueEmailNotification({
+              userId: r.id,
+              recipientEmail: r.email,
+              type: 'event_cancelled',
+              subject: `Мероприятие отменено: ${existing.title}`,
+              body: `Организатор отменил мероприятие «${existing.title}».${reasonSuffix}`,
+              eventId,
+            }),
+          ),
+        );
+      }
+
+      invalidateEventCache(eventId);
+      res.json({ok: true, status: 'cancelled', cancel_reason: cleanReason});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/registration`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Управлять регистрацией может только организатор этого мероприятия или владелец платформы',
+        });
+        return;
+      }
+
+      const action = (req.body as {action?: unknown} | undefined)?.action;
+      if (action !== 'open' && action !== 'close' && action !== 'auto') {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Укажите корректное действие: open, close или auto',
+        });
+        return;
+      }
+
+      const existing = await dbGet<{
+        id: number;
+        status: string;
+        start_date: string;
+        end_date: string;
+      }>(`SELECT id, status, start_date, end_date FROM events WHERE id = ?`, eventId);
+      if (!existing) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (existing.status === 'cancelled') {
+        res.status(409).json({
+          code: 'EVENT_CANCELLED',
+          message: 'Мероприятие отменено — управление регистрацией недоступно',
+        });
+        return;
+      }
+      if (hasEventEnded(existing)) {
+        res.status(409).json({
+          code: 'EVENT_ENDED',
+          message: 'Мероприятие уже завершено — регистрация больше недоступна',
+        });
+        return;
+      }
+
+      const nextOverride = action === 'auto' ? null : action;
+      await dbRun(
+        `UPDATE events SET registration_override = ? WHERE id = ?`,
+        nextOverride,
+        eventId,
+      );
+
+      invalidateEventCache(eventId);
+      const updated = await dbGet(`SELECT * FROM events WHERE id = ?`, eventId);
+      res.json({ok: true, registration_override: nextOverride, event: updated});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/events/:id`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Удалить мероприятие может только его организатор или владелец платформы',
+        });
+        return;
+      }
+      const existing = await dbGet<{id: number; title: string; start_date: string}>(
+        `SELECT id, title, start_date FROM events WHERE id = ?`,
+        eventId,
+      );
+      if (!existing) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (hasEventStarted(existing)) {
+        res.status(409).json({
+          code: 'EVENT_ALREADY_STARTED',
+          message: 'Мероприятие уже началось — его нельзя удалить',
+        });
+        return;
+      }
+
+      const recipients = await dbAll<{id: number; email: string}>(
+        `SELECT DISTINCT u.id, u.email
+         FROM applications a
+         JOIN users u ON u.id = a.user_id
+         WHERE a.event_id = ?`,
+        eventId,
+      );
+      await Promise.all(
+        recipients.map((r) =>
+          queueEmailNotification({
+            userId: r.id,
+            recipientEmail: r.email,
+            type: 'event_deleted',
+            subject: `Мероприятие удалено: ${existing.title}`,
+            body: `Организатор удалил запланированное мероприятие «${existing.title}» до его начала.`,
+            eventId: null,
+          }),
+        ),
+      );
+
+      await dbRun(`UPDATE notifications SET event_id = NULL WHERE event_id = ?`, eventId);
+      await dbRun(`DELETE FROM events WHERE id = ?`, eventId);
+      invalidateEventCache(eventId);
+      res.json({ok: true, deletedId: eventId});
     }),
   );
 
@@ -2443,6 +3044,13 @@ export function registerApiRoutes(app: Express): void {
         res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите email и корректную роль'});
         return;
       }
+      if (roleCode === 'organizer' && !access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Назначать роль организатора может только владелец платформы или организатор мероприятия',
+        });
+        return;
+      }
 
       const cleanEmail = email.trim().toLowerCase();
       const target = await dbGet<{id: number; email: string; full_name: string}>(
@@ -2484,6 +3092,18 @@ export function registerApiRoutes(app: Express): void {
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
       if (!access.canManageEvent) {
         res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+        return;
+      }
+      const targetRole = await dbGet<{role_code: string}>(
+        `SELECT role_code FROM user_roles WHERE id = ? AND event_id = ?`,
+        Number(req.params.roleId),
+        eventId,
+      );
+      if (targetRole?.role_code === 'organizer' && !access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Отозвать роль организатора может только владелец платформы или организатор мероприятия',
+        });
         return;
       }
       await dbRun(
@@ -2588,7 +3208,12 @@ export function registerApiRoutes(app: Express): void {
         dependsOnValue !== undefined && dependsOnValue !== null ? String(dependsOnValue) : null,
       );
 
-      res.status(201).json({id: Number(r.lastInsertRowid)});
+      invalidateEventCache(eventId);
+      const items = await dbAll(
+        `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+        eventId,
+      );
+      res.status(201).json({id: Number(r.lastInsertRowid), items});
     }),
   );
 
@@ -2615,7 +3240,12 @@ export function registerApiRoutes(app: Express): void {
           eventId,
         );
       }
-      res.json({ok: true});
+      invalidateEventCache(eventId);
+      const items = await dbAll(
+        `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+        eventId,
+      );
+      res.json({ok: true, items});
     }),
   );
 
@@ -2689,7 +3319,12 @@ export function registerApiRoutes(app: Express): void {
         fieldId,
         eventId,
       );
-      res.json({ok: true});
+      invalidateEventCache(eventId);
+      const items = await dbAll(
+        `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+        eventId,
+      );
+      res.json({ok: true, items});
     }),
   );
 
@@ -2721,7 +3356,12 @@ export function registerApiRoutes(app: Express): void {
           existing.field_key,
         );
       }
-      res.json({ok: true});
+      invalidateEventCache(eventId);
+      const items = await dbAll(
+        `SELECT * FROM form_fields WHERE event_id = ? ORDER BY field_order ASC, id ASC`,
+        eventId,
+      );
+      res.json({ok: true, items});
     }),
   );
 
@@ -2744,7 +3384,7 @@ export function registerApiRoutes(app: Express): void {
         }
       }
       const stages = await dbAll(
-        `SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC`,
+        `SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`,
         eventId,
       );
       res.json({items: stages});
@@ -2757,30 +3397,196 @@ export function registerApiRoutes(app: Express): void {
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
-      if (!access.canManageEvent) {
-        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Добавлять этапы может только организатор этого мероприятия или владелец платформы',
+        });
         return;
       }
-      const {title, metricType, judgesCount, stageOrder} = req.body as Record<string, unknown>;
-      if (!title || !metricType) {
-        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите название и тип метрики этапа'});
+
+      const event = await dbGet<{
+        id: number;
+        format: string;
+        start_date: string;
+        end_date: string;
+        registration_start_date: string | null;
+        application_deadline: string;
+      }>(
+        `SELECT id, format, start_date, end_date, registration_start_date, application_deadline
+         FROM events WHERE id = ?`,
+        eventId,
+      );
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
         return;
       }
+
+      const {
+        title,
+        description,
+        metricType,
+        judgesCount,
+        stageOrder,
+        status,
+        format: requestedFormat,
+        startDate,
+        endDate,
+        startTime,
+        endTime,
+        registrationStartDate,
+        applicationDeadline,
+        venueAddress,
+        venueLat,
+        venueLng,
+      } = req.body as Record<string, unknown>;
+
+      if (requestedFormat !== undefined && String(requestedFormat) !== String(event.format)) {
+        res.status(400).json({
+          code: 'STAGE_FORMAT_MISMATCH',
+          message: 'Этап всегда привязан к формату мероприятия и не может иметь другой формат',
+        });
+        return;
+      }
+
+      const cleanTitle = typeof title === 'string' ? title.trim() : '';
+      if (!cleanTitle) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите название этапа'});
+        return;
+      }
+
+      const resolvedMetric = metricType ? String(metricType) : getDefaultMetricForFormat(event.format);
+      if (!isMetricAllowedForFormat(event.format, resolvedMetric)) {
+        res.status(400).json({
+          code: 'STAGE_METRIC_MISMATCH',
+          message: 'Выбранная метрика оценки недоступна для формата этого мероприятия',
+        });
+        return;
+      }
+
+      const startCheck = parseOptionalIsoDate(startDate, 'Дата начала');
+      if (!startCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: startCheck.message});
+        return;
+      }
+      const endCheck = parseOptionalIsoDate(endDate, 'Дата окончания');
+      if (!endCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: endCheck.message});
+        return;
+      }
+      if (startCheck.value && endCheck.value && endCheck.value < startCheck.value) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата окончания этапа не может быть раньше даты начала',
+        });
+        return;
+      }
+      const regStartCheck = parseOptionalIsoDate(
+        registrationStartDate,
+        'Дата открытия регистрации этапа',
+      );
+      if (!regStartCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: regStartCheck.message});
+        return;
+      }
+      const deadlineCheck = parseOptionalIsoDate(applicationDeadline, 'Дедлайн заявок этапа');
+      if (!deadlineCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: deadlineCheck.message});
+        return;
+      }
+      const effectiveStageDeadline = deadlineCheck.value || event.application_deadline;
+      if (
+        regStartCheck.value &&
+        effectiveStageDeadline &&
+        regStartCheck.value > effectiveStageDeadline
+      ) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата открытия регистрации этапа не может быть позже даты её закрытия',
+        });
+        return;
+      }
+      const startTimeCheck = parseOptionalTimeHm(startTime, 'Время начала');
+      if (!startTimeCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: startTimeCheck.message});
+        return;
+      }
+      const endTimeCheck = parseOptionalTimeHm(endTime, 'Время окончания');
+      if (!endTimeCheck.ok) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: endTimeCheck.message});
+        return;
+      }
+      const venueCheck = parseOptionalVenueCoords(venueAddress, venueLat, venueLng);
+      if (!venueCheck.ok) {
+        res.status(400).json({code: 'INVALID_VENUE_COORDS', message: venueCheck.message});
+        return;
+      }
+
+      const nextStatus =
+        status !== undefined && ['pending', 'active', 'published', 'cancelled'].includes(String(status))
+          ? String(status)
+          : 'active';
+
+      if (
+        hasStageStarted(
+          {
+            start_date: startCheck.value,
+            start_time: startTimeCheck.value,
+            status: nextStatus === 'published' ? 'pending' : nextStatus,
+          },
+          event,
+        )
+      ) {
+        res.status(409).json({
+          code: 'STAGE_ALREADY_STARTED',
+          message: 'Дата и время начала этапа уже наступили — укажите будущую дату начала',
+        });
+        return;
+      }
+
       const maxOrder = await dbGet<{m: number | string}>(
         `SELECT COALESCE(MAX(stage_order), 0) AS m FROM stages WHERE event_id = ?`,
         eventId,
       );
+      const nextOrder =
+        stageOrder !== undefined && Number.isFinite(Number(stageOrder)) && Number(stageOrder) >= 1
+          ? Math.floor(Number(stageOrder))
+          : Number(maxOrder?.m ?? 0) + 1;
+      const cleanDescription =
+        typeof description === 'string' && description.trim()
+          ? description.trim().slice(0, 1500)
+          : null;
+
       const r = await dbRun(
-        `INSERT INTO stages (event_id, stage_order, title, metric_type, judges_count, status)
-         VALUES (?, ?, ?, ?, ?, 'active')`,
+        `INSERT INTO stages (
+          event_id, stage_order, title, description, metric_type, judges_count, status,
+          start_date, end_date, start_time, end_time, registration_start_date, application_deadline,
+          venue_address, venue_lat, venue_lng
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         eventId,
-        Number(stageOrder || Number(maxOrder?.m ?? 0) + 1),
-        String(title).trim(),
-        String(metricType),
+        nextOrder,
+        cleanTitle.slice(0, 180),
+        cleanDescription,
+        resolvedMetric,
         Math.max(1, Number(judgesCount || 1)),
+        nextStatus,
+        startCheck.value,
+        endCheck.value,
+        startTimeCheck.value,
+        endTimeCheck.value,
+        regStartCheck.value,
+        deadlineCheck.value,
+        venueCheck.address,
+        venueCheck.lat,
+        venueCheck.lng,
       );
+      const createdId = Number(r.lastInsertRowid);
       invalidateEventCache(eventId);
-      res.status(201).json({id: Number(r.lastInsertRowid)});
+      const [stage, items] = await Promise.all([
+        dbGet(`SELECT * FROM stages WHERE id = ?`, createdId),
+        dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`, eventId),
+      ]);
+      res.status(201).json({id: createdId, stage, items});
     }),
   );
 
@@ -2789,31 +3595,584 @@ export function registerApiRoutes(app: Express): void {
     requireAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
+      const stageId = Number(req.params.stageId);
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
-      if (!access.canManageEvent) {
-        res.status(403).json({code: 'FORBIDDEN', message: 'Недостаточно прав'});
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Изменять этап может только организатор этого мероприятия или владелец платформы',
+        });
         return;
       }
-      const {title, metricType, judgesCount, status} = req.body as Record<string, unknown>;
-      const existing = await dbGet<Record<string, string | number | null>>(
-        `SELECT * FROM stages WHERE id = ? AND event_id = ?`,
-        Number(req.params.stageId),
-        eventId,
-      );
+
+      const [event, existing] = await Promise.all([
+        dbGet<{
+          id: number;
+          format: string;
+          start_date: string;
+          end_date: string;
+          application_deadline: string;
+        }>(
+          `SELECT id, format, start_date, end_date, application_deadline FROM events WHERE id = ?`,
+          eventId,
+        ),
+        dbGet<Record<string, string | number | null>>(
+          `SELECT * FROM stages WHERE id = ? AND event_id = ?`,
+          stageId,
+          eventId,
+        ),
+      ]);
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
       if (!existing) {
         res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
         return;
       }
+      if (
+        hasStageStarted(
+          {
+            start_date: existing.start_date ? String(existing.start_date) : null,
+            start_time: existing.start_time ? String(existing.start_time) : null,
+            status: existing.status ? String(existing.status) : null,
+          },
+          event,
+        )
+      ) {
+        res.status(409).json({
+          code: 'STAGE_ALREADY_STARTED',
+          message: 'Этап уже начался или завершён — его нельзя изменить',
+        });
+        return;
+      }
+
+      const {
+        title,
+        description,
+        metricType,
+        judgesCount,
+        stageOrder,
+        status,
+        cancelReason,
+        format: requestedFormat,
+        startDate,
+        endDate,
+        startTime,
+        endTime,
+        registrationStartDate,
+        applicationDeadline,
+        registrationOverride,
+        venueAddress,
+        venueLat,
+        venueLng,
+      } = req.body as Record<string, unknown>;
+
+      if (requestedFormat !== undefined && String(requestedFormat) !== String(event.format)) {
+        res.status(400).json({
+          code: 'STAGE_FORMAT_MISMATCH',
+          message: 'Этап всегда привязан к формату мероприятия и не может иметь другой формат',
+        });
+        return;
+      }
+
+      const nextTitle =
+        title !== undefined ? String(title).trim().slice(0, 180) : String(existing.title);
+      if (!nextTitle) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Название этапа не может быть пустым'});
+        return;
+      }
+
+      const nextMetric =
+        metricType !== undefined ? String(metricType) : String(existing.metric_type);
+      if (!isMetricAllowedForFormat(event.format, nextMetric)) {
+        res.status(400).json({
+          code: 'STAGE_METRIC_MISMATCH',
+          message: 'Выбранная метрика оценки недоступна для формата этого мероприятия',
+        });
+        return;
+      }
+
+      const nextStatus = status !== undefined ? String(status) : String(existing.status);
+      if (!['pending', 'active', 'published', 'cancelled'].includes(nextStatus)) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Недопустимый статус этапа'});
+        return;
+      }
+
+      let nextStartDate = existing.start_date ? String(existing.start_date) : null;
+      if (startDate !== undefined) {
+        const c = parseOptionalIsoDate(startDate, 'Дата начала');
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextStartDate = c.value;
+      }
+
+      let nextEndDate = existing.end_date ? String(existing.end_date) : null;
+      if (endDate !== undefined) {
+        const c = parseOptionalIsoDate(endDate, 'Дата окончания');
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextEndDate = c.value;
+      }
+
+      if (nextStartDate && nextEndDate && nextEndDate < nextStartDate) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата окончания этапа не может быть раньше даты начала',
+        });
+        return;
+      }
+
+      const existingRegStart = existing.registration_start_date
+        ? String(existing.registration_start_date)
+        : null;
+      let nextRegStartDate = existingRegStart;
+      if (registrationStartDate !== undefined) {
+        const c = parseOptionalIsoDate(
+          registrationStartDate,
+          'Дата открытия регистрации этапа',
+        );
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextRegStartDate = c.value;
+      }
+
+      const existingDeadline = existing.application_deadline
+        ? String(existing.application_deadline)
+        : null;
+      let nextDeadline = existingDeadline;
+      if (applicationDeadline !== undefined) {
+        const c = parseOptionalIsoDate(applicationDeadline, 'Дедлайн заявок этапа');
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextDeadline = c.value;
+      }
+
+      const effectiveStageDeadline = nextDeadline || event.application_deadline;
+      if (nextRegStartDate && effectiveStageDeadline && nextRegStartDate > effectiveStageDeadline) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Дата открытия регистрации этапа не может быть позже даты её закрытия',
+        });
+        return;
+      }
+
+      let nextRegOverride = existing.registration_override
+        ? String(existing.registration_override)
+        : null;
+      if (registrationOverride !== undefined) {
+        if (
+          registrationOverride !== null &&
+          registrationOverride !== 'open' &&
+          registrationOverride !== 'closed'
+        ) {
+          res.status(400).json({
+            code: 'VALIDATION_ERROR',
+            message: 'Некорректное значение режима регистрации этапа',
+          });
+          return;
+        }
+        nextRegOverride = registrationOverride ? String(registrationOverride) : null;
+      } else if (nextRegStartDate !== existingRegStart || nextDeadline !== existingDeadline) {
+        nextRegOverride = null;
+      }
+
+      let nextStartTime = existing.start_time ? String(existing.start_time) : null;
+      if (startTime !== undefined) {
+        const c = parseOptionalTimeHm(startTime, 'Время начала');
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextStartTime = c.value;
+      }
+
+      let nextEndTime = existing.end_time ? String(existing.end_time) : null;
+      if (endTime !== undefined) {
+        const c = parseOptionalTimeHm(endTime, 'Время окончания');
+        if (!c.ok) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: c.message});
+          return;
+        }
+        nextEndTime = c.value;
+      }
+
+      let nextVenueAddress = existing.venue_address ? String(existing.venue_address) : null;
+      let nextVenueLat =
+        existing.venue_lat !== null && existing.venue_lat !== undefined
+          ? Number(existing.venue_lat)
+          : null;
+      let nextVenueLng =
+        existing.venue_lng !== null && existing.venue_lng !== undefined
+          ? Number(existing.venue_lng)
+          : null;
+      if (venueAddress !== undefined || venueLat !== undefined || venueLng !== undefined) {
+        const vc = parseOptionalVenueCoords(
+          venueAddress !== undefined ? venueAddress : nextVenueAddress,
+          venueLat !== undefined ? venueLat : nextVenueLat,
+          venueLng !== undefined ? venueLng : nextVenueLng,
+        );
+        if (!vc.ok) {
+          res.status(400).json({code: 'INVALID_VENUE_COORDS', message: vc.message});
+          return;
+        }
+        nextVenueAddress = vc.address;
+        nextVenueLat = vc.lat;
+        nextVenueLng = vc.lng;
+      }
+
+      const nextDescription =
+        description !== undefined
+          ? typeof description === 'string' && description.trim()
+            ? description.trim().slice(0, 1500)
+            : null
+          : existing.description
+            ? String(existing.description)
+            : null;
+      const nextStageOrder =
+        stageOrder !== undefined && Number.isFinite(Number(stageOrder)) && Number(stageOrder) >= 1
+          ? Math.floor(Number(stageOrder))
+          : Number(existing.stage_order);
+      const nextJudgesCount =
+        judgesCount !== undefined && Number.isFinite(Number(judgesCount))
+          ? Math.max(1, Math.floor(Number(judgesCount)))
+          : Number(existing.judges_count);
+      const nextPublishedAt =
+        nextStatus === 'published'
+          ? existing.published_at || new Date().toISOString()
+          : null;
+      const nextCancelReason =
+        nextStatus === 'cancelled'
+          ? cancelReason !== undefined
+            ? typeof cancelReason === 'string' && cancelReason.trim()
+              ? cancelReason.trim().slice(0, 500)
+              : null
+            : existing.cancel_reason
+              ? String(existing.cancel_reason)
+              : null
+          : null;
+      const nextCancelledAt =
+        nextStatus === 'cancelled'
+          ? existing.cancelled_at || new Date().toISOString()
+          : null;
+
       await dbRun(
-        `UPDATE stages SET title = ?, metric_type = ?, judges_count = ?, status = ? WHERE id = ?`,
-        title !== undefined ? String(title).trim() : existing.title,
-        metricType !== undefined ? String(metricType) : existing.metric_type,
-        judgesCount !== undefined ? Math.max(1, Number(judgesCount)) : existing.judges_count,
-        status !== undefined ? String(status) : existing.status,
-        Number(req.params.stageId),
+        `UPDATE stages SET
+          title = ?, description = ?, stage_order = ?, metric_type = ?, judges_count = ?, status = ?,
+          start_date = ?, end_date = ?, start_time = ?, end_time = ?,
+          registration_start_date = ?, application_deadline = ?, registration_override = ?,
+          venue_address = ?, venue_lat = ?, venue_lng = ?, cancel_reason = ?, cancelled_at = ?, published_at = ?
+         WHERE id = ? AND event_id = ?`,
+        nextTitle,
+        nextDescription,
+        nextStageOrder,
+        nextMetric,
+        nextJudgesCount,
+        nextStatus,
+        nextStartDate,
+        nextEndDate,
+        nextStartTime,
+        nextEndTime,
+        nextRegStartDate,
+        nextDeadline,
+        nextRegOverride,
+        nextVenueAddress,
+        nextVenueLat,
+        nextVenueLng,
+        nextCancelReason,
+        nextCancelledAt,
+        nextPublishedAt,
+        stageId,
+        eventId,
       );
       invalidateEventCache(eventId);
-      res.json({ok: true});
+      const [stage, items] = await Promise.all([
+        dbGet(`SELECT * FROM stages WHERE id = ?`, stageId),
+        dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`, eventId),
+      ]);
+      res.json({ok: true, stage, items});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/stages/:stageId/registration`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const stageId = Number(req.params.stageId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Управлять регистрацией этапа может только организатор этого мероприятия или владелец платформы',
+        });
+        return;
+      }
+
+      const action = (req.body as {action?: unknown} | undefined)?.action;
+      if (action !== 'open' && action !== 'close' && action !== 'auto') {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Укажите корректное действие: open, close или auto',
+        });
+        return;
+      }
+
+      const [event, existing] = await Promise.all([
+        dbGet<{id: number; status: string; start_date: string; end_date: string}>(
+          `SELECT id, status, start_date, end_date FROM events WHERE id = ?`,
+          eventId,
+        ),
+        dbGet<{
+          id: number;
+          status: string;
+          start_date: string | null;
+          end_date: string | null;
+        }>(
+          `SELECT id, status, start_date, end_date FROM stages WHERE id = ? AND event_id = ?`,
+          stageId,
+          eventId,
+        ),
+      ]);
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (!existing) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      if (event.status === 'cancelled' || existing.status === 'cancelled') {
+        res.status(409).json({
+          code: 'STAGE_CANCELLED',
+          message: 'Этап или мероприятие отменено — управление регистрацией недоступно',
+        });
+        return;
+      }
+      if (hasStageEnded(existing, event)) {
+        res.status(409).json({
+          code: 'STAGE_ENDED',
+          message: 'Этап уже завершён — регистрация больше недоступна',
+        });
+        return;
+      }
+
+      const nextOverride = action === 'auto' ? null : action;
+      await dbRun(
+        `UPDATE stages SET registration_override = ? WHERE id = ? AND event_id = ?`,
+        nextOverride,
+        stageId,
+        eventId,
+      );
+
+      invalidateEventCache(eventId);
+      const [stage, items] = await Promise.all([
+        dbGet(`SELECT * FROM stages WHERE id = ?`, stageId),
+        dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`, eventId),
+      ]);
+      res.json({ok: true, registration_override: nextOverride, stage, items});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/events/:id/stages/:stageId/cancel`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const stageId = Number(req.params.stageId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Отменить этап может только организатор этого мероприятия или владелец платформы',
+        });
+        return;
+      }
+
+      const [event, existing] = await Promise.all([
+        dbGet<{id: number; title: string; start_date: string}>(
+          `SELECT id, title, start_date FROM events WHERE id = ?`,
+          eventId,
+        ),
+        dbGet<{
+          id: number;
+          title: string;
+          status: string;
+          start_date: string | null;
+          start_time: string | null;
+        }>(
+          `SELECT id, title, status, start_date, start_time FROM stages WHERE id = ? AND event_id = ?`,
+          stageId,
+          eventId,
+        ),
+      ]);
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (!existing) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      if (hasStageStarted(existing, event)) {
+        res.status(409).json({
+          code: 'STAGE_ALREADY_STARTED',
+          message: 'Этап уже начался — его нельзя отменить',
+        });
+        return;
+      }
+
+      const rawReason = (req.body as {reason?: unknown} | undefined)?.reason;
+      const cleanReason =
+        typeof rawReason === 'string' && rawReason.trim()
+          ? rawReason.trim().slice(0, 500)
+          : null;
+
+      await dbRun(
+        `UPDATE stages
+         SET status = 'cancelled', cancel_reason = ?, cancelled_at = datetime('now')
+         WHERE id = ? AND event_id = ?`,
+        cleanReason,
+        stageId,
+        eventId,
+      );
+
+      if (existing.status !== 'cancelled') {
+        const recipients = await dbAll<{id: number; email: string}>(
+          `SELECT DISTINCT u.id, u.email
+           FROM applications a
+           JOIN users u ON u.id = a.user_id
+           WHERE a.event_id = ? AND a.stage_id = ?`,
+          eventId,
+          stageId,
+        );
+        const reasonSuffix = cleanReason ? ` Причина: ${cleanReason}` : '';
+        await Promise.all(
+          recipients.map((r) =>
+            queueEmailNotification({
+              userId: r.id,
+              recipientEmail: r.email,
+              type: 'stage_cancelled',
+              subject: `Этап отменён: ${existing.title} (${event.title})`,
+              body: `Организатор отменил этап «${existing.title}» мероприятия «${event.title}».${reasonSuffix}`,
+              eventId,
+            }),
+          ),
+        );
+      }
+
+      invalidateEventCache(eventId);
+      const [stage, items] = await Promise.all([
+        dbGet(`SELECT * FROM stages WHERE id = ?`, stageId),
+        dbAll(`SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`, eventId),
+      ]);
+      res.json({ok: true, stage, items});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/events/:id/stages/:stageId`,
+    requireAuth,
+    ah(async (req, res) => {
+      const eventId = Number(req.params.id);
+      const stageId = Number(req.params.stageId);
+      const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
+      if (!access.canManageLifecycle) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Удалить этап может только организатор этого мероприятия или владелец платформы',
+        });
+        return;
+      }
+
+      const [event, existing] = await Promise.all([
+        dbGet<{id: number; title: string; start_date: string}>(
+          `SELECT id, title, start_date FROM events WHERE id = ?`,
+          eventId,
+        ),
+        dbGet<{
+          id: number;
+          title: string;
+          status: string;
+          start_date: string | null;
+          start_time: string | null;
+        }>(
+          `SELECT id, title, status, start_date, start_time FROM stages WHERE id = ? AND event_id = ?`,
+          stageId,
+          eventId,
+        ),
+      ]);
+      if (!event) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (!existing) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      if (hasStageStarted(existing, event)) {
+        res.status(409).json({
+          code: 'STAGE_ALREADY_STARTED',
+          message: 'Этап уже начался — его нельзя удалить',
+        });
+        return;
+      }
+
+      const resCnt = await dbGet<{cnt: number | string}>(
+        `SELECT COUNT(*) AS cnt FROM results WHERE stage_id = ?`,
+        stageId,
+      );
+      if (Number(resCnt?.cnt ?? 0) > 0) {
+        res.status(409).json({
+          code: 'STAGE_HAS_RESULTS',
+          message: 'Нельзя удалить этап, по которому уже внесены судейские оценки',
+        });
+        return;
+      }
+
+      const recipients = await dbAll<{id: number; email: string}>(
+        `SELECT DISTINCT u.id, u.email
+         FROM applications a
+         JOIN users u ON u.id = a.user_id
+         WHERE a.event_id = ? AND a.stage_id = ?`,
+        eventId,
+        stageId,
+      );
+
+      await dbRun(
+        `UPDATE applications SET stage_id = NULL WHERE stage_id = ? AND event_id = ?`,
+        stageId,
+        eventId,
+      );
+      await dbRun(`DELETE FROM stages WHERE id = ? AND event_id = ?`, stageId, eventId);
+
+      await Promise.all(
+        recipients.map((r) =>
+          queueEmailNotification({
+            userId: r.id,
+            recipientEmail: r.email,
+            type: 'stage_deleted',
+            subject: `Этап удалён: ${existing.title} (${event.title})`,
+            body: `Организатор удалил этап «${existing.title}» мероприятия «${event.title}». Ваша заявка сохранена в рамках мероприятия.`,
+            eventId,
+          }),
+        ),
+      );
+
+      invalidateEventCache(eventId);
+      const items = await dbAll(
+        `SELECT * FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`,
+        eventId,
+      );
+      res.json({ok: true, items});
     }),
   );
 
@@ -2830,9 +4189,12 @@ export function registerApiRoutes(app: Express): void {
       }
       const [apps, values] = await Promise.all([
         dbAll<Record<string, unknown>>(
-          `SELECT a.*, u.full_name AS participant_name, u.email AS participant_email
+          `SELECT a.*, u.full_name AS participant_name, u.email AS participant_email,
+                  st.title AS stage_title, st.start_date AS stage_start_date,
+                  st.start_time AS stage_start_time, st.venue_address AS stage_venue_address
            FROM applications a
            JOIN users u ON u.id = a.user_id
+           LEFT JOIN stages st ON st.id = a.stage_id
            WHERE a.event_id = ?
            ORDER BY a.created_at DESC`,
           eventId,
@@ -2886,9 +4248,11 @@ export function registerApiRoutes(app: Express): void {
 
       const [apps, eventFields, values] = await Promise.all([
         dbAll<Record<string, unknown>>(
-          `SELECT a.*, u.full_name AS participant_name, u.email AS participant_email
+          `SELECT a.*, u.full_name AS participant_name, u.email AS participant_email,
+                  st.title AS stage_title
            FROM applications a
            JOIN users u ON u.id = a.user_id
+           LEFT JOIN stages st ON st.id = a.stage_id
            WHERE a.event_id = ?
            ORDER BY a.created_at DESC`,
           eventId,
@@ -2926,6 +4290,7 @@ export function registerApiRoutes(app: Express): void {
         'ID',
         'Участник',
         'Email',
+        'Этап',
         'Статус',
         'Команда',
         'Капитан',
@@ -2941,6 +4306,7 @@ export function registerApiRoutes(app: Express): void {
             a.id,
             a.participant_name,
             a.participant_email,
+            a.stage_title ?? '',
             a.status,
             a.team_name ?? '',
             a.is_captain ? 'Да' : 'Нет',
@@ -2979,6 +4345,13 @@ export function registerApiRoutes(app: Express): void {
       const callerAccess = req.authUser
         ? await getEffectiveEventAccess(req.authUser.id, eventId)
         : null;
+      if (event.status === 'cancelled') {
+        res.status(409).json({
+          code: 'EVENT_CANCELLED',
+          message: 'Регистрация закрыта: мероприятие отменено организатором',
+        });
+        return;
+      }
       if (event.status !== 'published' && !callerAccess?.canManageEvent) {
         res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
         return;
@@ -2986,6 +4359,7 @@ export function registerApiRoutes(app: Express): void {
 
       const {
         values = {},
+        stageId,
         teamName,
         isCaptain = false,
         submitNow = false,
@@ -2996,6 +4370,7 @@ export function registerApiRoutes(app: Express): void {
         inviteToken,
       } = req.body as {
         values?: Record<string, string>;
+        stageId?: number | null;
         teamName?: string;
         isCaptain?: boolean;
         submitNow?: boolean;
@@ -3012,6 +4387,81 @@ export function registerApiRoutes(app: Express): void {
           message: 'Необходимо согласие на обработку персональных данных',
         });
         return;
+      }
+
+      const eventStages = await dbAll<{
+        id: number;
+        stage_order: number;
+        status: string;
+        start_date: string | null;
+        end_date: string | null;
+        start_time: string | null;
+        end_time: string | null;
+        registration_start_date: string | null;
+        application_deadline: string | null;
+        registration_override: string | null;
+      }>(
+        `SELECT id, stage_order, status, start_date, end_date, start_time, end_time,
+                registration_start_date, application_deadline, registration_override
+         FROM stages WHERE event_id = ? ORDER BY stage_order ASC, id ASC`,
+        eventId,
+      );
+
+      const eventScheduleLike = {
+        status: String(event.status),
+        start_date: event.start_date ? String(event.start_date) : null,
+        end_date: event.end_date ? String(event.end_date) : null,
+        registration_start_date: event.registration_start_date
+          ? String(event.registration_start_date)
+          : null,
+        application_deadline: event.application_deadline
+          ? String(event.application_deadline)
+          : null,
+        registration_override: event.registration_override
+          ? String(event.registration_override)
+          : null,
+      };
+
+      let resolvedStageId: number | null = null;
+      if (stageId !== undefined && stageId !== null) {
+        const matched = eventStages.find((st) => Number(st.id) === Number(stageId));
+        if (!matched) {
+          res.status(400).json({
+            code: 'STAGE_NOT_FOUND',
+            message: 'Выбранный этап не принадлежит этому мероприятию',
+          });
+          return;
+        }
+        const stageReg = resolveStageRegistrationState(matched, eventScheduleLike);
+        if (!stageReg.isOpen) {
+          const blocked = buildRegistrationBlockedPayload(stageReg, 'этап');
+          res.status(409).json(blocked);
+          return;
+        }
+        resolvedStageId = Number(matched.id);
+      } else if (eventStages.length > 0) {
+        const nearest = pickNearestStage(eventStages, eventScheduleLike);
+        if (!nearest) {
+          res.status(409).json({
+            code: 'STAGE_CANCELLED',
+            message: 'Все этапы мероприятия отменены — подача заявок приостановлена',
+          });
+          return;
+        }
+        const stageReg = resolveStageRegistrationState(nearest, eventScheduleLike);
+        if (!stageReg.isOpen) {
+          const blocked = buildRegistrationBlockedPayload(stageReg, 'этап');
+          res.status(409).json(blocked);
+          return;
+        }
+        resolvedStageId = Number(nearest.id);
+      } else {
+        const eventReg = resolveEventRegistrationState(eventScheduleLike);
+        if (!eventReg.isOpen) {
+          const blocked = buildRegistrationBlockedPayload(eventReg, 'мероприятие');
+          res.status(409).json(blocked);
+          return;
+        }
       }
 
       if (req.authUser && callerAccess) {
@@ -3200,9 +4650,10 @@ export function registerApiRoutes(app: Express): void {
       }
 
       const appRes = await dbRun(
-        `INSERT INTO applications (event_id, user_id, status, team_name, is_captain, pdn_consent, submitted_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?)`,
+        `INSERT INTO applications (event_id, stage_id, user_id, status, team_name, is_captain, pdn_consent, submitted_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
         eventId,
+        resolvedStageId,
         activeUser.id,
         finalStatus,
         cleanTeam,
@@ -3273,6 +4724,7 @@ export function registerApiRoutes(app: Express): void {
       invalidateEventCache(eventId);
       res.status(201).json({
         id: appId,
+        stage_id: resolvedStageId,
         status: finalStatus,
         token: issuedToken,
         user: issuedToken ? activeUser : undefined,
@@ -3337,13 +4789,41 @@ export function registerApiRoutes(app: Express): void {
         `SELECT * FROM events WHERE id = ?`,
         eventId,
       ))!;
-      const today = new Date().toISOString().slice(0, 10);
-      if (!access.canManageEvent && today > String(event.application_deadline)) {
-        res.status(409).json({
-          code: 'DEADLINE_PASSED',
-          message: 'Срок приёма заявок истёк',
-        });
-        return;
+      if (!access.canManageEvent) {
+        const eventScheduleLike = {
+          status: String(event.status),
+          start_date: event.start_date ? String(event.start_date) : null,
+          end_date: event.end_date ? String(event.end_date) : null,
+          registration_start_date: event.registration_start_date
+            ? String(event.registration_start_date)
+            : null,
+          application_deadline: event.application_deadline
+            ? String(event.application_deadline)
+            : null,
+          registration_override: event.registration_override
+            ? String(event.registration_override)
+            : null,
+        };
+        const appStage = appRow.stage_id
+          ? await dbGet<Record<string, unknown>>(
+              `SELECT * FROM stages WHERE id = ?`,
+              Number(appRow.stage_id),
+            )
+          : null;
+        const regState = appStage
+          ? resolveStageRegistrationState(
+              appStage as Record<string, string | null>,
+              eventScheduleLike,
+            )
+          : resolveEventRegistrationState(eventScheduleLike);
+        if (!regState.isOpen) {
+          const blocked = buildRegistrationBlockedPayload(
+            regState,
+            appStage ? 'этап' : 'мероприятие',
+          );
+          res.status(409).json(blocked);
+          return;
+        }
       }
 
       const {
@@ -3533,10 +5013,45 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const event = (await dbGet<{auto_accept: number; title: string}>(
-        `SELECT auto_accept, title FROM events WHERE id = ?`,
+      const event = (await dbGet<Record<string, unknown>>(
+        `SELECT * FROM events WHERE id = ?`,
         eventId,
       ))!;
+      const eventScheduleLike = {
+        status: String(event.status),
+        start_date: event.start_date ? String(event.start_date) : null,
+        end_date: event.end_date ? String(event.end_date) : null,
+        registration_start_date: event.registration_start_date
+          ? String(event.registration_start_date)
+          : null,
+        application_deadline: event.application_deadline
+          ? String(event.application_deadline)
+          : null,
+        registration_override: event.registration_override
+          ? String(event.registration_override)
+          : null,
+      };
+      const appStage = appRow.stage_id
+        ? await dbGet<Record<string, unknown>>(
+            `SELECT * FROM stages WHERE id = ?`,
+            Number(appRow.stage_id),
+          )
+        : null;
+      const regState = appStage
+        ? resolveStageRegistrationState(
+            appStage as Record<string, string | null>,
+            eventScheduleLike,
+          )
+        : resolveEventRegistrationState(eventScheduleLike);
+      if (!regState.isOpen) {
+        const blocked = buildRegistrationBlockedPayload(
+          regState,
+          appStage ? 'этап' : 'мероприятие',
+        );
+        res.status(409).json(blocked);
+        return;
+      }
+
       const nextStatus = event.auto_accept ? 'accepted' : 'submitted';
 
       await dbRun(
@@ -4036,12 +5551,19 @@ export function registerApiRoutes(app: Express): void {
     requireAuth,
     ah(async (req, res) => {
       const stageId = Number(req.params.id);
-      const stage = await dbGet<{id: number; event_id: number}>(
+      const stage = await dbGet<{id: number; event_id: number; status: string}>(
         `SELECT * FROM stages WHERE id = ?`,
         stageId,
       );
       if (!stage) {
         res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      if (stage.status === 'cancelled') {
+        res.status(409).json({
+          code: 'STAGE_CANCELLED',
+          message: 'Этап отменён — внесение результатов недоступно',
+        });
         return;
       }
       const access = await getEffectiveEventAccess(req.authUser!.id, stage.event_id);
@@ -4057,6 +5579,16 @@ export function registerApiRoutes(app: Express): void {
       };
       if (!applicationId || metricValue === undefined || Number.isNaN(Number(metricValue))) {
         res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите заявку и числовое значение метрики'});
+        return;
+      }
+
+      const appRow = await dbGet<{id: number}>(
+        `SELECT id FROM applications WHERE id = ? AND event_id = ?`,
+        Number(applicationId),
+        stage.event_id,
+      );
+      if (!appRow) {
+        res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена в этом мероприятии'});
         return;
       }
 
@@ -4213,12 +5745,19 @@ export function registerApiRoutes(app: Express): void {
     requireAuth,
     ah(async (req, res) => {
       const stageId = Number(req.params.id);
-      const stage = await dbGet<{id: number; event_id: number}>(
+      const stage = await dbGet<{id: number; event_id: number; status: string}>(
         `SELECT * FROM stages WHERE id = ?`,
         stageId,
       );
       if (!stage) {
         res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      if (stage.status === 'cancelled') {
+        res.status(409).json({
+          code: 'STAGE_CANCELLED',
+          message: 'Этап отменён — корректировка результатов недоступна',
+        });
         return;
       }
       const access = await getEffectiveEventAccess(req.authUser!.id, stage.event_id);
@@ -4234,6 +5773,16 @@ export function registerApiRoutes(app: Express): void {
       };
       if (!applicationId) {
         res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите заявку'});
+        return;
+      }
+
+      const appRow = await dbGet<{id: number}>(
+        `SELECT id FROM applications WHERE id = ? AND event_id = ?`,
+        Number(applicationId),
+        stage.event_id,
+      );
+      if (!appRow) {
+        res.status(404).json({code: 'APPLICATION_NOT_FOUND', message: 'Заявка не найдена в этом мероприятии'});
         return;
       }
 
@@ -4356,6 +5905,23 @@ export function registerApiRoutes(app: Express): void {
       const access = await getEffectiveEventAccess(req.authUser!.id, eventId);
       if (!access.canManageEvent) {
         res.status(403).json({code: 'FORBIDDEN', message: 'Публикация результатов доступна только организатору'});
+        return;
+      }
+
+      const stageCheck = await dbGet<{id: number; status: string}>(
+        `SELECT id, status FROM stages WHERE id = ? AND event_id = ?`,
+        stageId,
+        eventId,
+      );
+      if (!stageCheck) {
+        res.status(404).json({code: 'STAGE_NOT_FOUND', message: 'Этап не найден'});
+        return;
+      }
+      if (stageCheck.status === 'cancelled') {
+        res.status(409).json({
+          code: 'STAGE_CANCELLED',
+          message: 'Нельзя опубликовать итоги отменённого этапа',
+        });
         return;
       }
 

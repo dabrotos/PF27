@@ -569,7 +569,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                     {er.event_title}
                   </TableCell>
                   <TableCell className="px-0 text-right">
-                    {er.role_code === 'event_admin' ? (
+                    {er.role_code === 'event_admin' || er.role_code === 'organizer' ? (
                       <button
                         type="button"
                         onClick={() => onOpenOrganizer(er.event_id)}
@@ -653,9 +653,22 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                   </button>
                   <div className="mt-1 text-xs text-muted-foreground">
                     {t.cabinet.appNum}{app.id}
+                    {app.stage_title ? ` · ${t.cabinet.stageLabel} «${app.stage_title}»` : ''}
                     {app.team_name ? ` · ${t.cabinet.teamLabel} «${app.team_name}»` : ''}
                     {app.is_captain ? ` · ${t.cabinet.captainBadge}` : ''}
                   </div>
+                  {app.event_status === 'cancelled' && (
+                    <div className="mt-1 text-xs font-semibold text-red-700 dark:text-red-400">
+                      {t.cabinet.eventCancelledBadge}
+                      {app.event_cancel_reason ? ` — ${app.event_cancel_reason}` : ''}
+                    </div>
+                  )}
+                  {app.event_status !== 'cancelled' && app.stage_status === 'cancelled' && (
+                    <div className="mt-1 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                      {t.cabinet.stageCancelledBadge}
+                      {app.stage_cancel_reason ? ` — ${app.stage_cancel_reason}` : ''}
+                    </div>
+                  )}
                   {app.rejection_reason && (
                     <div className="mt-1 text-xs text-red-700 dark:text-red-400">
                       {t.cabinet.rejectionReason} {app.rejection_reason}

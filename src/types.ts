@@ -42,12 +42,23 @@ export interface UserRolesPayload {
   }>;
 }
 
+export type EventFormat = 'car_audio' | 'tuning_expo' | 'city_quest' | 'quiz' | 'sport';
+export type StageMetricType = 'db' | 'points' | 'time' | 'vote';
+export type RegistrationOverride = 'open' | 'closed' | null;
+export type LifecyclePhase =
+  | 'upcoming'
+  | 'registration'
+  | 'registration_closed'
+  | 'in_progress'
+  | 'completed'
+  | 'cancelled';
+
 export interface EventItem {
   id: number;
   owner_id: number;
   title: string;
   description: string;
-  format: 'car_audio' | 'tuning_expo' | 'city_quest' | 'quiz' | 'sport';
+  format: EventFormat;
   country_id: number;
   city_id: number;
   country_name: string;
@@ -60,19 +71,24 @@ export interface EventItem {
   organizer_name: string;
   start_date: string;
   end_date: string;
+  registration_start_date?: string | null;
   application_deadline: string;
+  registration_override?: RegistrationOverride;
   auto_accept: number;
   team_limit: number;
   allow_staff_participation: number;
-  status: 'draft' | 'published' | 'hidden';
+  status: 'draft' | 'published' | 'hidden' | 'cancelled';
   invite_only: number;
   image_url: string | null;
   image_mobile_url?: string | null;
   venue_address?: string | null;
   venue_lat?: number | null;
   venue_lng?: number | null;
+  cancel_reason?: string | null;
+  cancelled_at?: string | null;
   applications_count?: number;
   stages_count?: number;
+  nearest_stage?: StageItem | null;
 }
 
 export interface FormFieldItem {
@@ -103,9 +119,22 @@ export interface StageItem {
   event_id: number;
   stage_order: number;
   title: string;
-  metric_type: 'db' | 'points' | 'time' | 'vote';
+  description?: string | null;
+  metric_type: StageMetricType;
   judges_count: number;
-  status: 'pending' | 'active' | 'published';
+  status: 'pending' | 'active' | 'published' | 'cancelled';
+  start_date?: string | null;
+  end_date?: string | null;
+  start_time?: string | null;
+  end_time?: string | null;
+  registration_start_date?: string | null;
+  application_deadline?: string | null;
+  registration_override?: RegistrationOverride;
+  venue_address?: string | null;
+  venue_lat?: number | null;
+  venue_lng?: number | null;
+  cancel_reason?: string | null;
+  cancelled_at?: string | null;
   published_at: string | null;
 }
 
@@ -113,6 +142,7 @@ export interface EffectiveAccess {
   isOwner: boolean;
   staffRoles: string[];
   canManageEvent: boolean;
+  canManageLifecycle: boolean;
   canJudge: boolean;
   canObserve: boolean;
   canViewAnalytics: boolean;
@@ -125,6 +155,13 @@ export interface EffectiveAccess {
 export interface ApplicationRow {
   id: number;
   event_id: number;
+  stage_id?: number | null;
+  stage_title?: string | null;
+  stage_status?: string | null;
+  stage_cancel_reason?: string | null;
+  stage_start_date?: string | null;
+  stage_start_time?: string | null;
+  stage_venue_address?: string | null;
   user_id: number;
   status: 'draft' | 'submitted' | 'accepted' | 'rejected';
   team_name: string | null;
@@ -134,6 +171,8 @@ export interface ApplicationRow {
   submitted_at: string | null;
   event_title?: string;
   event_format?: string;
+  event_status?: string;
+  event_cancel_reason?: string | null;
   start_date?: string;
   application_deadline?: string;
   team_limit?: number;

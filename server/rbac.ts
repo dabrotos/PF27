@@ -6,6 +6,7 @@ export interface EffectiveEventAccess {
   isOwner: boolean;
   staffRoles: StaffRoleCode[];
   canManageEvent: boolean;
+  canManageLifecycle: boolean;
   canJudge: boolean;
   canObserve: boolean;
   canViewAnalytics: boolean;
@@ -62,6 +63,7 @@ export async function getEffectiveEventAccess(
       isOwner: false,
       staffRoles: [],
       canManageEvent: false,
+      canManageLifecycle: false,
       canJudge: false,
       canObserve: false,
       canViewAnalytics: false,
@@ -76,10 +78,9 @@ export async function getEffectiveEventAccess(
     getEventStaffRoles(userId, eventId),
   ]);
   const isCreator = Boolean(event && event.owner_id === userId);
+  const isOrganizer = isCreator || eventStaffRoles.includes('organizer');
   const isEventManager =
-    eventStaffRoles.includes('event_admin') ||
-    eventStaffRoles.includes('organizer') ||
-    isCreator;
+    eventStaffRoles.includes('event_admin') || isOrganizer;
   const isJudge = eventStaffRoles.includes('judge');
   const isObserver = eventStaffRoles.includes('observer');
 
@@ -93,6 +94,7 @@ export async function getEffectiveEventAccess(
     isOwner: owner,
     staffRoles: mergedRoles,
     canManageEvent: owner || isEventManager,
+    canManageLifecycle: owner || isOrganizer,
     canJudge: owner || isEventManager || isJudge,
     canObserve: owner || isEventManager || isJudge || isObserver,
     canViewAnalytics: owner || isEventManager,

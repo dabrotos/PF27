@@ -326,17 +326,21 @@ const POSTGRES_SCHEMA_SQL = `
     city_id INTEGER NOT NULL REFERENCES cities(id),
     start_date TEXT NOT NULL,
     end_date TEXT NOT NULL,
+    registration_start_date TEXT,
     application_deadline TEXT NOT NULL,
+    registration_override TEXT CHECK(registration_override IN ('open', 'closed')),
     auto_accept INTEGER NOT NULL DEFAULT 0,
     team_limit INTEGER NOT NULL DEFAULT 4,
     allow_staff_participation INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden')),
+    status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden', 'cancelled')),
     invite_only INTEGER NOT NULL DEFAULT 0,
     image_url TEXT,
     image_mobile_url TEXT,
     venue_address TEXT,
     venue_lat DOUBLE PRECISION,
     venue_lng DOUBLE PRECISION,
+    cancel_reason TEXT,
+    cancelled_at TEXT,
     created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
@@ -358,9 +362,22 @@ const POSTGRES_SCHEMA_SQL = `
     event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     stage_order INTEGER NOT NULL,
     title TEXT NOT NULL,
+    description TEXT,
     metric_type TEXT NOT NULL CHECK(metric_type IN ('db', 'points', 'time', 'vote')),
     judges_count INTEGER NOT NULL DEFAULT 1,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published', 'cancelled')),
+    start_date TEXT,
+    end_date TEXT,
+    start_time TEXT,
+    end_time TEXT,
+    registration_start_date TEXT,
+    application_deadline TEXT,
+    registration_override TEXT CHECK(registration_override IN ('open', 'closed')),
+    venue_address TEXT,
+    venue_lat DOUBLE PRECISION,
+    venue_lng DOUBLE PRECISION,
+    cancel_reason TEXT,
+    cancelled_at TEXT,
     published_at TEXT
   );
 
@@ -381,6 +398,7 @@ const POSTGRES_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS applications (
     id SERIAL PRIMARY KEY,
     event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    stage_id INTEGER REFERENCES stages(id) ON DELETE SET NULL,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'submitted', 'accepted', 'rejected')),
     team_name TEXT,
@@ -607,17 +625,21 @@ const SQLITE_SCHEMA_SQL = `
     city_id INTEGER NOT NULL REFERENCES cities(id),
     start_date TEXT NOT NULL,
     end_date TEXT NOT NULL,
+    registration_start_date TEXT,
     application_deadline TEXT NOT NULL,
+    registration_override TEXT CHECK(registration_override IN ('open', 'closed')),
     auto_accept INTEGER NOT NULL DEFAULT 0,
     team_limit INTEGER NOT NULL DEFAULT 4,
     allow_staff_participation INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden')),
+    status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden', 'cancelled')),
     invite_only INTEGER NOT NULL DEFAULT 0,
     image_url TEXT,
     image_mobile_url TEXT,
     venue_address TEXT,
     venue_lat REAL,
     venue_lng REAL,
+    cancel_reason TEXT,
+    cancelled_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -636,9 +658,22 @@ const SQLITE_SCHEMA_SQL = `
     event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     stage_order INTEGER NOT NULL,
     title TEXT NOT NULL,
+    description TEXT,
     metric_type TEXT NOT NULL CHECK(metric_type IN ('db', 'points', 'time', 'vote')),
     judges_count INTEGER NOT NULL DEFAULT 1,
-    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published', 'cancelled')),
+    start_date TEXT,
+    end_date TEXT,
+    start_time TEXT,
+    end_time TEXT,
+    registration_start_date TEXT,
+    application_deadline TEXT,
+    registration_override TEXT CHECK(registration_override IN ('open', 'closed')),
+    venue_address TEXT,
+    venue_lat REAL,
+    venue_lng REAL,
+    cancel_reason TEXT,
+    cancelled_at TEXT,
     published_at TEXT
   );
 
@@ -659,6 +694,7 @@ const SQLITE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS applications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    stage_id INTEGER REFERENCES stages(id) ON DELETE SET NULL,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'submitted', 'accepted', 'rejected')),
     team_name TEXT,
@@ -822,6 +858,28 @@ export async function initSchema(): Promise<void> {
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lng DOUBLE PRECISION;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS cancelled_at TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS registration_start_date TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS registration_override TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS description TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS start_date TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS end_date TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS start_time TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS end_time TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS registration_start_date TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS application_deadline TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS registration_override TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS venue_address TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS venue_lng DOUBLE PRECISION;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS cancelled_at TEXT;
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS stage_id INTEGER REFERENCES stages(id) ON DELETE SET NULL;
+      ALTER TABLE events DROP CONSTRAINT IF EXISTS events_status_check;
+      ALTER TABLE events ADD CONSTRAINT events_status_check CHECK(status IN ('draft', 'published', 'hidden', 'cancelled'));
+      ALTER TABLE stages DROP CONSTRAINT IF EXISTS stages_status_check;
+      ALTER TABLE stages ADD CONSTRAINT stages_status_check CHECK(status IN ('pending', 'active', 'published', 'cancelled'));
     `);
     return;
   }
@@ -858,6 +916,146 @@ export async function initSchema(): Promise<void> {
     }
     if (!eventCols.some((c) => c.name === 'venue_lng')) {
       sqliteDb.exec(`ALTER TABLE events ADD COLUMN venue_lng REAL;`);
+    }
+    if (!eventCols.some((c) => c.name === 'cancel_reason')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN cancel_reason TEXT;`);
+    }
+    if (!eventCols.some((c) => c.name === 'cancelled_at')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN cancelled_at TEXT;`);
+    }
+    if (!eventCols.some((c) => c.name === 'registration_start_date')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN registration_start_date TEXT;`);
+    }
+    if (!eventCols.some((c) => c.name === 'registration_override')) {
+      sqliteDb.exec(`ALTER TABLE events ADD COLUMN registration_override TEXT;`);
+    }
+    const eventsSqlRow = sqliteDb
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'`)
+      .all() as Array<{sql?: string}>;
+    const eventsSql = eventsSqlRow[0]?.sql || '';
+    if (eventsSql && !eventsSql.includes("'cancelled'")) {
+      sqliteDb.exec(`
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE events_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          owner_id INTEGER NOT NULL REFERENCES users(id),
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          format TEXT NOT NULL CHECK(format IN ('car_audio', 'tuning_expo', 'city_quest', 'quiz', 'sport')),
+          country_id INTEGER NOT NULL REFERENCES countries(id),
+          city_id INTEGER NOT NULL REFERENCES cities(id),
+          start_date TEXT NOT NULL,
+          end_date TEXT NOT NULL,
+          registration_start_date TEXT,
+          application_deadline TEXT NOT NULL,
+          registration_override TEXT CHECK(registration_override IN ('open', 'closed')),
+          auto_accept INTEGER NOT NULL DEFAULT 0,
+          team_limit INTEGER NOT NULL DEFAULT 4,
+          allow_staff_participation INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('draft', 'published', 'hidden', 'cancelled')),
+          invite_only INTEGER NOT NULL DEFAULT 0,
+          image_url TEXT,
+          image_mobile_url TEXT,
+          venue_address TEXT,
+          venue_lat REAL,
+          venue_lng REAL,
+          cancel_reason TEXT,
+          cancelled_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO events_migrated (
+          id, owner_id, title, description, format, country_id, city_id,
+          start_date, end_date, registration_start_date, application_deadline, registration_override,
+          auto_accept, team_limit, allow_staff_participation, status, invite_only, image_url, image_mobile_url,
+          venue_address, venue_lat, venue_lng, cancel_reason, cancelled_at, created_at
+        )
+        SELECT
+          id, owner_id, title, description, format, country_id, city_id,
+          start_date, end_date, registration_start_date, application_deadline, registration_override,
+          auto_accept, team_limit, allow_staff_participation, status, invite_only, image_url, image_mobile_url,
+          venue_address, venue_lat, venue_lng, cancel_reason, cancelled_at, created_at
+        FROM events;
+        DROP TABLE events;
+        ALTER TABLE events_migrated RENAME TO events;
+        CREATE INDEX IF NOT EXISTS idx_events_status_start ON events(status, start_date);
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+      `);
+    }
+
+    const stageCols = sqliteDb.prepare(`PRAGMA table_info(stages)`).all() as Array<{name: string}>;
+    for (const [colName, colType] of [
+      ['description', 'TEXT'],
+      ['start_date', 'TEXT'],
+      ['end_date', 'TEXT'],
+      ['start_time', 'TEXT'],
+      ['end_time', 'TEXT'],
+      ['registration_start_date', 'TEXT'],
+      ['application_deadline', 'TEXT'],
+      ['registration_override', 'TEXT'],
+      ['venue_address', 'TEXT'],
+      ['venue_lat', 'REAL'],
+      ['venue_lng', 'REAL'],
+      ['cancel_reason', 'TEXT'],
+      ['cancelled_at', 'TEXT'],
+    ] as const) {
+      if (!stageCols.some((c) => c.name === colName)) {
+        sqliteDb.exec(`ALTER TABLE stages ADD COLUMN ${colName} ${colType};`);
+      }
+    }
+    const stagesSqlRow = sqliteDb
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'stages'`)
+      .all() as Array<{sql?: string}>;
+    const stagesSql = stagesSqlRow[0]?.sql || '';
+    if (stagesSql && !stagesSql.includes("'cancelled'")) {
+      sqliteDb.exec(`
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE stages_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+          stage_order INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT,
+          metric_type TEXT NOT NULL CHECK(metric_type IN ('db', 'points', 'time', 'vote')),
+          judges_count INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending', 'active', 'published', 'cancelled')),
+          start_date TEXT,
+          end_date TEXT,
+          start_time TEXT,
+          end_time TEXT,
+          registration_start_date TEXT,
+          application_deadline TEXT,
+          registration_override TEXT CHECK(registration_override IN ('open', 'closed')),
+          venue_address TEXT,
+          venue_lat REAL,
+          venue_lng REAL,
+          cancel_reason TEXT,
+          cancelled_at TEXT,
+          published_at TEXT
+        );
+        INSERT INTO stages_migrated (
+          id, event_id, stage_order, title, description, metric_type, judges_count, status,
+          start_date, end_date, start_time, end_time, registration_start_date, application_deadline, registration_override,
+          venue_address, venue_lat, venue_lng, cancel_reason, cancelled_at, published_at
+        )
+        SELECT
+          id, event_id, stage_order, title, description, metric_type, judges_count, status,
+          start_date, end_date, start_time, end_time, registration_start_date, application_deadline, registration_override,
+          venue_address, venue_lat, venue_lng, cancel_reason, cancelled_at, published_at
+        FROM stages;
+        DROP TABLE stages;
+        ALTER TABLE stages_migrated RENAME TO stages;
+        CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+      `);
+    }
+
+    const appCols = sqliteDb.prepare(`PRAGMA table_info(applications)`).all() as Array<{name: string}>;
+    if (!appCols.some((c) => c.name === 'stage_id')) {
+      sqliteDb.exec(`ALTER TABLE applications ADD COLUMN stage_id INTEGER REFERENCES stages(id) ON DELETE SET NULL;`);
     }
   }
 }
@@ -967,6 +1165,28 @@ export async function activatePostgresAndWriteEnv(
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lng DOUBLE PRECISION;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS cancelled_at TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS registration_start_date TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS registration_override TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS description TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS start_date TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS end_date TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS start_time TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS end_time TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS registration_start_date TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS application_deadline TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS registration_override TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS venue_address TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS venue_lng DOUBLE PRECISION;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS cancel_reason TEXT;
+      ALTER TABLE stages ADD COLUMN IF NOT EXISTS cancelled_at TEXT;
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS stage_id INTEGER REFERENCES stages(id) ON DELETE SET NULL;
+      ALTER TABLE events DROP CONSTRAINT IF EXISTS events_status_check;
+      ALTER TABLE events ADD CONSTRAINT events_status_check CHECK(status IN ('draft', 'published', 'hidden', 'cancelled'));
+      ALTER TABLE stages DROP CONSTRAINT IF EXISTS stages_status_check;
+      ALTER TABLE stages ADD CONSTRAINT stages_status_check CHECK(status IN ('pending', 'active', 'published', 'cancelled'));
     `);
   } catch (err) {
     await nextPool.end().catch(() => undefined);

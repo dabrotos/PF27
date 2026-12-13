@@ -2,7 +2,7 @@ import {AlertTriangle, CheckCircle2, Users} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
-import type {AuthUser, EventItem, FormFieldItem} from '../types';
+import type {AuthUser, EventItem, FormFieldItem, StageItem} from '../types';
 import {ApplicationModal} from './ApplicationModal';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
@@ -43,6 +43,7 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
   const [data, setData] = useState<InviteData | null>(null);
   const [eventDetail, setEventDetail] = useState<{
     event: EventItem;
+    stages?: StageItem[];
     fields: FormFieldItem[];
   } | null>(null);
   const [applyOpen, setApplyOpen] = useState(false);
@@ -54,9 +55,11 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
     apiRequest<InviteData>(`/invites/${encodeURIComponent(token)}`)
       .then(async (res) => {
         setData(res);
-        const ev = await apiRequest<{event: EventItem; fields: FormFieldItem[]}>(
-          `/events/${res.invite.event_id}`,
-        );
+        const ev = await apiRequest<{
+          event: EventItem;
+          stages?: StageItem[];
+          fields: FormFieldItem[];
+        }>(`/events/${res.invite.event_id}`);
         setEventDetail(ev);
       })
       .catch((err) => setError(err instanceof ApiError ? err.message : t.invite.invalidLink))
@@ -160,6 +163,8 @@ export const InviteLandingView: React.FC<InviteLandingViewProps> = ({
           open={applyOpen}
           onClose={() => setApplyOpen(false)}
           event={eventDetail.event}
+          stages={eventDetail.stages}
+          defaultStageId={eventDetail.event.nearest_stage?.id ?? null}
           fields={eventDetail.fields}
           user={user}
           inviteContext={{

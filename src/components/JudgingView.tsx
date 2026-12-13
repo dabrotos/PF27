@@ -45,7 +45,8 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
 }) => {
   const {t, getMetricLabel} = useLanguage();
   const [events, setEvents] = useState<EventItem[]>([]);
-  const [selectedEventId, setSelectedEventId] = useState<number>(initialEventId || 0);
+  const [eventsLoaded, setEventsLoaded] = useState(false);
+  const [selectedEventId, setSelectedEventId] = useState<number>(0);
   const [stages, setStages] = useState<StageItem[]>([]);
   const [selectedStageId, setSelectedStageId] = useState<number>(0);
   const [access, setAccess] = useState<EffectiveAccess | null>(null);
@@ -59,40 +60,102 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setEvents([]);
+      setEventsLoaded(false);
+      setSelectedEventId(0);
+      setStages([]);
+      setSelectedStageId(0);
+      setAccess(null);
+      setStandings([]);
+      setInputs({});
+      setError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setEventsLoaded(false);
+    setError(null);
     apiRequest<{items: EventItem[]}>('/events?mine=1')
       .then((res) => {
+        if (cancelled) return;
         setEvents(res.items);
-        if (initialEventId && res.items.some((e) => e.id === initialEventId)) {
-          setSelectedEventId(initialEventId);
-        } else if (res.items.length > 0 && !selectedEventId) {
-          setSelectedEventId(res.items[0].id);
-        }
+        setSelectedEventId((prev) => {
+          if (initialEventId && res.items.some((e) => e.id === initialEventId)) {
+            return initialEventId;
+          }
+          if (prev && res.items.some((e) => e.id === prev)) {
+            return prev;
+          }
+          return res.items.length > 0 ? res.items[0].id : 0;
+        });
+        setEventsLoaded(true);
       })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, initialEventId]);
+      .catch((err) => {
+        if (cancelled) return;
+        setEventsLoaded(true);
+        setError(err instanceof ApiError ? err.message : t.judging.errNoAccess);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, initialEventId, t.judging.errNoAccess]);
 
   useEffect(() => {
-    if (!selectedEventId || !user) return;
+    if (!user || !eventsLoaded || !selectedEventId) {
+      if (!selectedEventId) {
+        setStages([]);
+        setSelectedStageId(0);
+        setAccess(null);
+        setStandings([]);
+        setInputs({});
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setError(null);
+    setFeedback(null);
     Promise.all([
       apiRequest<{items: StageItem[]}>(`/events/${selectedEventId}/stages`),
       apiRequest<EffectiveAccess>(`/events/${selectedEventId}/my-access`),
     ])
       .then(([stRes, accRes]) => {
+        if (cancelled) return;
         setStages(stRes.items);
         setAccess(accRes);
-        if (stRes.items.length > 0) setSelectedStageId(stRes.items[0].id);
+        if (stRes.items.length > 0) {
+          const firstActive = stRes.items.find((s) => s.status !== 'cancelled') || stRes.items[0];
+          setSelectedStageId(firstActive.id);
+        } else {
+          setSelectedStageId(0);
+          setStandings([]);
+          setInputs({});
+        }
       })
-      .catch(() => {});
-  }, [selectedEventId, user]);
+      .catch((err) => {
+        if (cancelled) return;
+        setStages([]);
+        setSelectedStageId(0);
+        setStandings([]);
+        setInputs({});
+        setError(err instanceof ApiError ? err.message : t.judging.errNoAccess);
+      });
 
-  const loadStageResults = (stageId: number) => {
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedEventId, eventsLoaded, user, t.judging.errNoAccess]);
+
+  const loadStageResults = (stageId: number, options?: {cancelled?: () => boolean}) => {
     if (!stageId) return;
+    setError(null);
     apiRequest<{stage: StageItem; standings: StageStandingRow[]}>(
       `/stages/${stageId}/results`,
     )
       .then((res) => {
+        if (options?.cancelled?.()) return;
         setStandings(res.standings);
         const initInputs: Record<number, {value: string; note: string}> = {};
         for (const row of res.standings) {
@@ -103,15 +166,28 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         }
         setInputs(initInputs);
       })
-      .catch((err) => setError(err.message || t.judging.errNoAccess));
+      .catch((err) => {
+        if (options?.cancelled?.()) return;
+        setStandings([]);
+        setError(err instanceof ApiError ? err.message : t.judging.errNoAccess);
+      });
   };
 
   useEffect(() => {
-    if (selectedStageId && user) {
-      loadStageResults(selectedStageId);
+    if (!selectedStageId || !user || !access) return;
+    if (!access.canObserve) {
+      setStandings([]);
+      setInputs({});
+      setError(t.judging.errNoAccess);
+      return;
     }
+    let cancelled = false;
+    loadStageResults(selectedStageId, {cancelled: () => cancelled});
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedStageId, user]);
+  }, [selectedStageId, user, access?.canObserve]);
 
   if (!user) {
     return (
@@ -125,7 +201,14 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
     );
   }
 
+  const currentStage = stages.find((s) => s.id === selectedStageId);
+  const isCurrentStageCancelled = currentStage?.status === 'cancelled';
+
   const handleSaveResult = async (applicationId: number) => {
+    if (isCurrentStageCancelled) {
+      setError(t.judging.stageCancelledNotice);
+      return;
+    }
     setError(null);
     setFeedback(null);
     const entry = inputs[applicationId];
@@ -151,11 +234,19 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
   };
 
   const handlePublishStage = async () => {
+    if (isCurrentStageCancelled) {
+      setError(t.judging.stageCancelledNotice);
+      return;
+    }
     setError(null);
     try {
       await apiRequest(
         `/events/${selectedEventId}/stages/${selectedStageId}/publish`,
-        {method: 'POST', idempotencyKey: createIdempotencyKey('pub-stage')},
+        {
+          method: 'POST',
+          idempotencyKey: createIdempotencyKey('pub-stage'),
+          body: JSON.stringify({}),
+        },
       );
       setFeedback(t.judging.msgPublished);
       loadStageResults(selectedStageId);
@@ -167,6 +258,10 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
   const handleSaveAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjTarget) return;
+    if (isCurrentStageCancelled) {
+      setError(t.judging.stageCancelledNotice);
+      return;
+    }
     setError(null);
     try {
       await apiRequest(`/stages/${selectedStageId}/adjust`, {
@@ -187,8 +282,6 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
     }
   };
 
-  const currentStage = stages.find((s) => s.id === selectedStageId);
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-border pb-6">
@@ -201,7 +294,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {access?.canManageEvent && selectedStageId > 0 && (
+          {access?.canManageEvent && selectedStageId > 0 && !isCurrentStageCancelled && (
             <Button type="button" variant="success" onClick={handlePublishStage}>
               <CheckCircle2 className="h-4 w-4" />
               {t.judging.publishStageBtn}
@@ -229,6 +322,11 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+      {isCurrentStageCancelled && (
+        <Alert variant="destructive">
+          <AlertDescription>{t.judging.stageCancelledNotice}</AlertDescription>
+        </Alert>
+      )}
 
       {events.length === 0 ? (
         <Card className="p-10 text-center text-sm text-muted-foreground">
@@ -243,7 +341,11 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               </label>
               <Select
                 value={selectedEventId}
-                onChange={(e) => setSelectedEventId(Number(e.target.value))}
+                onChange={(e) => {
+                  setError(null);
+                  setFeedback(null);
+                  setSelectedEventId(Number(e.target.value));
+                }}
                 className="font-medium"
               >
                 {events.map((ev) => (
@@ -260,18 +362,33 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               </label>
               <Select
                 value={selectedStageId}
-                onChange={(e) => setSelectedStageId(Number(e.target.value))}
+                disabled={stages.length === 0}
+                onChange={(e) => {
+                  setError(null);
+                  setFeedback(null);
+                  setSelectedStageId(Number(e.target.value));
+                }}
                 className="font-medium"
               >
-                {stages.map((st) => (
-                  <option key={st.id} value={st.id}>
-                    {t.standings.stagePrefix} {st.stage_order}: {st.title}
-                  </option>
-                ))}
+                {stages.length === 0 ? (
+                  <option value={0}>—</option>
+                ) : (
+                  stages.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {t.standings.stagePrefix} {st.stage_order}: {st.title}
+                      {st.status === 'cancelled' ? ` (${t.organizer.statusCancelled})` : ''}
+                    </option>
+                  ))
+                )}
               </Select>
             </div>
           </div>
 
+          {stages.length === 0 ? (
+            <Card className="p-8 text-center text-sm text-muted-foreground">
+              {t.judging.noStagesForEvent}
+            </Card>
+          ) : (
           <Card className="overflow-hidden">
             <Table>
               <TableHeader>
@@ -287,6 +404,8 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               <TableBody>
                 {standings.map((row) => {
                   const inp = inputs[row.application_id] || {value: '', note: ''};
+                  const canScoreStage = Boolean(access?.canJudge) && !isCurrentStageCancelled;
+                  const canAdjustStage = Boolean(access?.canManageEvent) && !isCurrentStageCancelled;
                   return (
                     <TableRow key={row.application_id}>
                       <TableCell className="px-4 py-3 font-mono font-bold text-foreground tabular-nums">
@@ -317,7 +436,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                         <Input
                           type="number"
                           step="0.01"
-                          disabled={!access?.canJudge}
+                          disabled={!canScoreStage}
                           value={inp.value}
                           onChange={(e) =>
                             setInputs({
@@ -332,7 +451,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                       <TableCell className="px-4 py-3">
                         <Input
                           type="text"
-                          disabled={!access?.canJudge}
+                          disabled={!canScoreStage}
                           value={inp.note}
                           onChange={(e) =>
                             setInputs({
@@ -345,7 +464,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                         />
                       </TableCell>
                       <TableCell className="px-4 py-3 text-right whitespace-nowrap space-x-2">
-                        {access?.canJudge && (
+                        {canScoreStage && (
                           <Button
                             type="button"
                             size="sm"
@@ -355,7 +474,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
                             {t.judging.saveBtn}
                           </Button>
                         )}
-                        {access?.canManageEvent && (
+                        {canAdjustStage && (
                           <Button
                             type="button"
                             variant="outline"
@@ -378,6 +497,7 @@ export const JudgingView: React.FC<JudgingViewProps> = ({
               </TableBody>
             </Table>
           </Card>
+          )}
         </>
       )}
 

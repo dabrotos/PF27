@@ -229,28 +229,35 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
     onError('');
     try {
       const payload = buildPatchPayload(d);
-      await apiRequest(`/events/${eventDetail.id}/fields/${d.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      });
-      onFieldsLocalUpdate(
-        fields.map((f) =>
-          f.id === d.id
-            ? {
-                ...f,
-                type: d.type,
-                label: payload.label,
-                required: payload.required ? 1 : 0,
-                options_json: payload.options ? JSON.stringify(payload.options) : null,
-                validation_rule: payload.validationRule
-                  ? JSON.stringify(payload.validationRule)
-                  : null,
-                depends_on_key: payload.dependsOnKey,
-                depends_on_value: payload.dependsOnValue,
-              }
-            : f,
-        ),
+      const res = await apiRequest<{ok: boolean; items?: FormFieldItem[]}>(
+        `/events/${eventDetail.id}/fields/${d.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        },
       );
+      if (Array.isArray(res.items)) {
+        onFieldsLocalUpdate(res.items);
+      } else {
+        onFieldsLocalUpdate(
+          fields.map((f) =>
+            f.id === d.id
+              ? {
+                  ...f,
+                  type: d.type,
+                  label: payload.label,
+                  required: payload.required ? 1 : 0,
+                  options_json: payload.options ? JSON.stringify(payload.options) : null,
+                  validation_rule: payload.validationRule
+                    ? JSON.stringify(payload.validationRule)
+                    : null,
+                  depends_on_key: payload.dependsOnKey,
+                  depends_on_value: payload.dependsOnValue,
+                }
+              : f,
+          ),
+        );
+      }
       onFeedback(t.organizer.msgFieldUpdated);
       return true;
     } catch (err) {
@@ -264,34 +271,46 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
   const insertPaletteFieldAt = async (
     fieldType: FormFieldItem['type'],
     insertIndex: number,
-    branchMeta?: {label?: string; dependsOnKey?: string; dependsOnValue?: string},
+    branchMeta?: {
+      label?: string;
+      dependsOnKey?: string;
+      dependsOnValue?: string;
+      skipCommit?: boolean;
+    },
   ) => {
     if (saving) return;
-    await commitDraftIfDirty();
+    if (!branchMeta?.skipCommit) {
+      const committed = await commitDraftIfDirty();
+      if (!committed) return;
+    }
     setSaving(true);
+    onError('');
     try {
       const defaultOptions = hasOptionsType(fieldType)
         ? lang === 'en'
           ? ['Option 1', 'Option 2']
           : ['Вариант 1', 'Вариант 2']
         : undefined;
-      const res = await apiRequest<{id: number}>(`/events/${eventDetail.id}/fields`, {
-        method: 'POST',
-        body: JSON.stringify({
-          label: branchMeta?.label || getFieldTypeLabel(fieldType),
-          type: fieldType,
-          required: true,
-          options: defaultOptions,
-          fieldOrder: insertIndex + 1,
-          dependsOnKey: branchMeta?.dependsOnKey,
-          dependsOnValue: branchMeta?.dependsOnValue,
-        }),
-      });
-      const evRes = await apiRequest<{fields: FormFieldItem[]}>(
-        `/events/${eventDetail.id}`,
+      const res = await apiRequest<{id: number; items?: FormFieldItem[]}>(
+        `/events/${eventDetail.id}/fields`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            label: branchMeta?.label || getFieldTypeLabel(fieldType),
+            type: fieldType,
+            required: true,
+            options: defaultOptions,
+            fieldOrder: insertIndex + 1,
+            dependsOnKey: branchMeta?.dependsOnKey,
+            dependsOnValue: branchMeta?.dependsOnValue,
+          }),
+        },
       );
-      onFieldsLocalUpdate(evRes.fields);
-      const created = evRes.fields.find((f) => f.id === res.id);
+      const nextFields = Array.isArray(res.items)
+        ? res.items
+        : (await apiRequest<{fields: FormFieldItem[]}>(`/events/${eventDetail.id}`)).fields;
+      onFieldsLocalUpdate(nextFields);
+      const created = nextFields.find((f) => f.id === res.id);
       if (created) {
         setExpandedFieldId(created.id);
         setDraft(draftFromField(created));
@@ -306,29 +325,35 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
 
   const handleDuplicateField = async (f: FormFieldItem, index: number) => {
     if (saving) return;
-    await commitDraftIfDirty();
+    const committed = await commitDraftIfDirty();
+    if (!committed) return;
     setSaving(true);
+    onError('');
     try {
-      const options = parseFieldOptions(f.options_json);
-      const rule = parseValidationRule(f.validation_rule);
-      const res = await apiRequest<{id: number}>(`/events/${eventDetail.id}/fields`, {
-        method: 'POST',
-        body: JSON.stringify({
-          label: `${f.label} (${lang === 'en' ? 'copy' : 'копия'})`,
-          type: f.type,
-          required: Boolean(f.required),
-          options: options.length > 0 ? options : undefined,
-          validationRule: Object.keys(rule).length > 0 ? rule : undefined,
-          fieldOrder: index + 2,
-          dependsOnKey: f.depends_on_key || undefined,
-          dependsOnValue: f.depends_on_value || undefined,
-        }),
-      });
-      const evRes = await apiRequest<{fields: FormFieldItem[]}>(
-        `/events/${eventDetail.id}`,
+      const source = draft && draft.id === f.id ? buildPatchPayload(draft) : null;
+      const options = source ? source.options ?? [] : parseFieldOptions(f.options_json);
+      const rule = source ? source.validationRule ?? {} : parseValidationRule(f.validation_rule);
+      const res = await apiRequest<{id: number; items?: FormFieldItem[]}>(
+        `/events/${eventDetail.id}/fields`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            label: `${source ? source.label : f.label} (${lang === 'en' ? 'copy' : 'копия'})`,
+            type: source ? source.type : f.type,
+            required: source ? source.required : Boolean(f.required),
+            options: options.length > 0 ? options : undefined,
+            validationRule: Object.keys(rule).length > 0 ? rule : undefined,
+            fieldOrder: index + 2,
+            dependsOnKey: (source ? source.dependsOnKey : f.depends_on_key) || undefined,
+            dependsOnValue: (source ? source.dependsOnValue : f.depends_on_value) || undefined,
+          }),
+        },
       );
-      onFieldsLocalUpdate(evRes.fields);
-      const created = evRes.fields.find((x) => x.id === res.id);
+      const nextFields = Array.isArray(res.items)
+        ? res.items
+        : (await apiRequest<{fields: FormFieldItem[]}>(`/events/${eventDetail.id}`)).fields;
+      onFieldsLocalUpdate(nextFields);
+      const created = nextFields.find((x) => x.id === res.id);
       if (created) {
         setExpandedFieldId(created.id);
         setDraft(draftFromField(created));
@@ -347,7 +372,7 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
     optionValue: string,
   ) => {
     const cleanOpt = optionValue.trim();
-    if (!cleanOpt) return;
+    if (!cleanOpt || saving) return;
     const ok = await commitDraftIfDirty(parentDraft);
     if (!ok) return;
     const parentField = fields.find((f) => f.id === parentDraft.id);
@@ -356,20 +381,29 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
       label: `${t.organizer.newBranchDefaultLabel} (${cleanOpt})`,
       dependsOnKey: parentField.field_key,
       dependsOnValue: cleanOpt,
+      skipCommit: true,
     });
   };
 
   const persistFieldOrder = async (nextFields: FormFieldItem[]) => {
+    const prevFields = fields;
     onFieldsLocalUpdate(nextFields);
+    onError('');
     try {
-      await apiRequest(`/events/${eventDetail.id}/fields/reorder`, {
-        method: 'PATCH',
-        body: JSON.stringify({orderedIds: nextFields.map((f) => f.id)}),
-      });
+      const res = await apiRequest<{ok: boolean; items?: FormFieldItem[]}>(
+        `/events/${eventDetail.id}/fields/reorder`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({orderedIds: nextFields.map((f) => f.id)}),
+        },
+      );
+      if (Array.isArray(res.items)) {
+        onFieldsLocalUpdate(res.items);
+      }
       onFeedback(t.organizer.msgOrderSaved);
     } catch (err) {
+      onFieldsLocalUpdate(prevFields);
       onError(err instanceof ApiError ? err.message : t.organizer.errOrder);
-      onReloadEvent();
     }
   };
 
@@ -420,34 +454,71 @@ export const FormBuilderWorkspace: React.FC<FormBuilderWorkspaceProps> = ({
   };
 
   const handleToggleRequired = async (field: FormFieldItem) => {
+    const prevFields = fields;
+    const nextReq = !field.required;
+    onFieldsLocalUpdate(
+      fields.map((f) => (f.id === field.id ? {...f, required: nextReq ? 1 : 0} : f)),
+    );
+    if (draft && draft.id === field.id) {
+      setDraft({...draft, required: nextReq});
+    }
     try {
-      await apiRequest(`/events/${eventDetail.id}/fields/${field.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({required: !field.required}),
-      });
-      onFieldsLocalUpdate(
-        fields.map((f) => (f.id === field.id ? {...f, required: field.required ? 0 : 1} : f)),
+      const res = await apiRequest<{ok: boolean; items?: FormFieldItem[]}>(
+        `/events/${eventDetail.id}/fields/${field.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({required: nextReq}),
+        },
       );
-      if (draft && draft.id === field.id) {
-        setDraft({...draft, required: !field.required});
+      if (Array.isArray(res.items)) {
+        onFieldsLocalUpdate(res.items);
       }
       onFeedback(t.organizer.msgFieldUpdated);
     } catch (err) {
+      onFieldsLocalUpdate(prevFields);
+      if (draft && draft.id === field.id) {
+        setDraft({...draft, required: Boolean(field.required)});
+      }
       onError(err instanceof ApiError ? err.message : t.organizer.errSave);
     }
   };
 
   const handleDeleteField = async (fieldId: number) => {
-    await commitDraftIfDirty();
+    if (saving) return;
+    if (draft && draft.id !== fieldId) {
+      const ok = await commitDraftIfDirty();
+      if (!ok) return;
+    }
+    const prevFields = fields;
+    const removed = fields.find((f) => f.id === fieldId);
+    const optimisticNext = fields
+      .filter((f) => f.id !== fieldId)
+      .map((f) =>
+        removed?.field_key && f.depends_on_key === removed.field_key
+          ? {...f, depends_on_key: null, depends_on_value: null}
+          : f,
+      );
+    onFieldsLocalUpdate(optimisticNext);
+    if (expandedFieldId === fieldId) {
+      setExpandedFieldId(null);
+      setDraft(null);
+    }
+    setSaving(true);
+    onError('');
     try {
-      await apiRequest(`/events/${eventDetail.id}/fields/${fieldId}`, {method: 'DELETE'});
-      if (expandedFieldId === fieldId) {
-        setExpandedFieldId(null);
-        setDraft(null);
+      const res = await apiRequest<{ok: boolean; items?: FormFieldItem[]}>(
+        `/events/${eventDetail.id}/fields/${fieldId}`,
+        {method: 'DELETE'},
+      );
+      if (Array.isArray(res.items)) {
+        onFieldsLocalUpdate(res.items);
       }
-      onReloadEvent();
+      onFeedback(t.organizer.msgFieldUpdated);
     } catch (err) {
+      onFieldsLocalUpdate(prevFields);
       onError(err instanceof ApiError ? err.message : t.organizer.errSave);
+    } finally {
+      setSaving(false);
     }
   };
 

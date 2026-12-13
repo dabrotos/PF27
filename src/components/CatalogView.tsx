@@ -1,6 +1,7 @@
 import {
   ArrowUpRight,
   Calendar,
+  Clock,
   Cloud,
   CloudFog,
   CloudRain,
@@ -20,8 +21,14 @@ import {
 import React, {Suspense, lazy, useEffect, useMemo, useRef, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {apiRequest} from '../lib/api';
+import {
+  formatStageTimeWindow,
+  getEventLifecycleState,
+  getStageLifecycleState,
+} from '../lib/stageHelpers';
 import type {DictionaryCity, DictionaryCountry, EventItem} from '../types';
 import {CityAutocomplete} from './CityAutocomplete';
+import {LifecycleBadge} from './LifecycleBadge';
 
 const YandexCityMap = lazy(() =>
   import('./YandexCityMap').then((m) => ({default: m.YandexCityMap})),
@@ -255,70 +262,110 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </div>
           </div>
 
-          {spotlight ? (
-            <div
-              onMouseEnter={() => setSelectedWeatherEvent(spotlight)}
-              className="relative overflow-hidden rounded-[20px] border border-white/40 dark:border-white/22 bg-[#141517] min-h-[260px] sm:min-h-[300px] flex flex-col justify-end"
-            >
-              {(spotlight.image_url || spotlight.image_mobile_url) && (
-                <>
-                  <picture className="contents">
-                    {spotlight.image_mobile_url && (
-                      <source
-                        media="(max-width: 639px)"
-                        srcSet={spotlight.image_mobile_url}
+          {spotlight ? (() => {
+            const spotlightStages = spotlight.nearest_stage ? [spotlight.nearest_stage] : [];
+            const spotlightLifecycle = getEventLifecycleState(spotlight, spotlightStages);
+            const ns = spotlight.nearest_stage;
+            const nsLifecycle = ns ? getStageLifecycleState(ns, spotlight) : null;
+            const timeWin = ns ? formatStageTimeWindow(ns.start_time, ns.end_time) : null;
+            const canRegisterSpotlight = ns
+              ? Boolean(nsLifecycle?.registration.isOpen)
+              : spotlightLifecycle.registration.isOpen;
+            return (
+              <div
+                onMouseEnter={() => setSelectedWeatherEvent(spotlight)}
+                className="relative overflow-hidden rounded-[20px] border border-white/40 dark:border-white/22 bg-[#141517] min-h-[260px] sm:min-h-[300px] flex flex-col justify-end"
+              >
+                {(spotlight.image_url || spotlight.image_mobile_url) && (
+                  <>
+                    <picture className="contents">
+                      {spotlight.image_mobile_url && (
+                        <source
+                          media="(max-width: 639px)"
+                          srcSet={spotlight.image_mobile_url}
+                        />
+                      )}
+                      <img
+                        src={spotlight.image_url || spotlight.image_mobile_url || ''}
+                        alt={spotlight.title}
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        className="absolute inset-0 h-full w-full object-cover"
                       />
-                    )}
-                    <img
-                      src={spotlight.image_url || spotlight.image_mobile_url || ''}
-                      alt={spotlight.title}
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      className="absolute inset-0 h-full w-full object-cover"
-                    />
-                  </picture>
-                  <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/92 via-[#121316]/45 to-[#121316]/15" />
-                </>
-              )}
+                    </picture>
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/92 via-[#121316]/45 to-[#121316]/15" />
+                  </>
+                )}
 
-              <div className="relative z-10 p-5 sm:p-6 flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200">
-                  <span className="font-medium">
-                    {t.catalog.popularUpcoming} · {getFormatLabel(spotlight.format)} ·{' '}
-                    {getCityName(spotlight)}
-                  </span>
-                  <span className="font-mono font-semibold text-[#FF6E1A] tabular-nums">
-                    {t.catalog.appsCount}: {spotlight.applications_count ?? 0} ·{' '}
-                    {formatDate(spotlight.start_date)}
-                  </span>
-                </div>
+                <div className="relative z-10 p-5 sm:p-6 flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <LifecycleBadge phase={spotlightLifecycle.phase} kind="event" onDark />
+                      <span className="font-medium">
+                        {t.catalog.popularUpcoming} · {getFormatLabel(spotlight.format)} ·{' '}
+                        {getCityName(spotlight)}
+                      </span>
+                    </div>
+                    <span className="font-mono font-semibold text-[#FF6E1A] tabular-nums">
+                      {t.catalog.appsCount}: {spotlight.applications_count ?? 0} ·{' '}
+                      {formatDate(spotlight.start_date)}
+                    </span>
+                  </div>
 
-                <h2 className="font-display text-xl sm:text-2xl font-bold leading-snug text-white [text-wrap:balance]">
-                  {spotlight.title}
-                </h2>
+                  <h2 className="font-display text-xl sm:text-2xl font-bold leading-snug text-white [text-wrap:balance]">
+                    {spotlight.title}
+                  </h2>
 
-                <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                  <Button
-                    type="button"
-                    variant="default"
-                    onClick={() => onSelectEvent(spotlight.id)}
-                  >
-                    {t.catalog.applyBtn}
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => onOpenStandings(spotlight.id)}
-                    className="border-white/35 bg-white/15 text-white hover:bg-white/25 hover:border-white/60"
-                  >
-                    <Trophy className="h-3.5 w-3.5 text-[#FF5F00]" />
-                    {t.catalog.standingsBtn}
-                  </Button>
+                  {ns && nsLifecycle && (
+                    <div className="rounded-xl border border-white/25 bg-black/35 px-3.5 py-2 text-xs text-slate-100 backdrop-blur-md">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="font-semibold text-[#FF6E1A]">
+                          {t.catalog.nearestStageLabel}:
+                        </span>
+                        <span className="font-semibold text-white">{ns.title}</span>
+                        <LifecycleBadge phase={nsLifecycle.phase} kind="stage" onDark />
+                        {ns.start_date && (
+                          <span className="font-mono text-slate-200 tabular-nums">
+                            · {formatDate(ns.start_date)}
+                            {timeWin ? `, ${timeWin}` : ''}
+                          </span>
+                        )}
+                      </div>
+                      {ns.venue_address && (
+                        <div className="mt-0.5 text-[11px] text-slate-300 truncate">
+                          {ns.venue_address}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <Button
+                      type="button"
+                      variant="default"
+                      onClick={() => onSelectEvent(spotlight.id)}
+                    >
+                      {canRegisterSpotlight
+                        ? ns
+                          ? `${t.catalog.applyBtn} (${t.catalog.registerNearestBtn})`
+                          : t.catalog.applyBtn
+                        : t.catalog.detailsBtn}
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => onOpenStandings(spotlight.id)}
+                      className="border-white/35 bg-white/15 text-white hover:bg-white/25 hover:border-white/60"
+                    >
+                      <Trophy className="h-3.5 w-3.5 text-[#FF5F00]" />
+                      {t.catalog.standingsBtn}
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
-          ) : (
+            );
+          })() : (
             <div className="rounded-[20px] border border-white/40 dark:border-white/20 bg-white/30 dark:bg-white/8 p-8 text-sm text-muted-foreground">
               {t.catalog.loadingSpotlight}
             </div>
@@ -600,6 +647,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           <div className="lg:col-span-4 space-y-3 lg:max-h-[600px] lg:overflow-y-auto lg:pr-1">
             {events.map((ev) => {
               const active = hoveredMapEventId === ev.id;
+              const evLifecycle = getEventLifecycleState(
+                ev,
+                ev.nearest_stage ? [ev.nearest_stage] : [],
+              );
+              const ns = ev.nearest_stage;
+              const nsLifecycle = ns ? getStageLifecycleState(ns, ev) : null;
+              const regWindow = nsLifecycle?.registration || evLifecycle.registration;
               return (
                 <button
                   key={ev.id}
@@ -616,22 +670,42 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       : 'border-white/60 dark:border-white/28 bg-white/55 dark:bg-white/12 hover:scale-[1.01]'
                   }`}
                 >
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                     <span>
                       {getCityName(ev)} · {getFormatLabel(ev.format)}
                     </span>
-                    <span className="font-mono font-semibold text-brand tabular-nums">
-                      {formatDate(ev.start_date)}
-                    </span>
+                    <LifecycleBadge phase={evLifecycle.phase} kind="event" />
                   </div>
                   <div className="mt-1 text-sm font-bold text-foreground">{ev.title}</div>
-                  {ev.venue_address && (
-                    <div className="mt-0.5 text-xs text-muted-foreground truncate">
-                      {ev.venue_address}
+                  {ns && nsLifecycle && (() => {
+                    const timeWin = formatStageTimeWindow(ns.start_time, ns.end_time);
+                    return (
+                      <div className="mt-1.5 rounded-xl border border-brand/30 bg-brand/8 px-2.5 py-1.5 text-[11px] text-foreground">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-brand truncate">
+                            {t.catalog.nearestStageLabel}: {ns.title}
+                          </span>
+                          <LifecycleBadge phase={nsLifecycle.phase} kind="stage" />
+                        </div>
+                        {(ns.start_date || timeWin) && (
+                          <div className="font-mono text-muted-foreground tabular-nums mt-0.5">
+                            {ns.start_date ? formatDate(ns.start_date) : ''}
+                            {ns.start_date && timeWin ? ' · ' : ''}
+                            {timeWin || ''}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {(ev.nearest_stage?.venue_address || ev.venue_address) && (
+                    <div className="mt-1 text-xs text-muted-foreground truncate">
+                      {ev.nearest_stage?.venue_address || ev.venue_address}
                     </div>
                   )}
                   <div className="mt-1.5 text-xs font-mono text-muted-foreground tabular-nums">
-                    {t.catalog.deadlineUntil} {formatDate(ev.application_deadline)}
+                    {regWindow.effectiveRegStart && regWindow.effectiveDeadline
+                      ? `${t.lifecycle.regOpensPrefix} ${formatDate(regWindow.effectiveRegStart)} ${t.lifecycle.regClosesPrefix} ${formatDate(regWindow.effectiveDeadline)}`
+                      : `${t.catalog.deadlineUntil} ${formatDate(ev.nearest_stage?.application_deadline || ev.application_deadline)}`}
                   </div>
                 </button>
               );
@@ -640,119 +714,192 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {events.map((ev, idx) => (
-            <div
-              key={ev.id}
-              className="feed-card-item h-full animate-ios-card"
-              style={{animationDelay: `${Math.min(idx, 8) * 32}ms`}}
-              onMouseEnter={() => setSelectedWeatherEvent(ev)}
-            >
-              <Card
-                interactive
-                className="group relative flex h-full flex-col overflow-hidden"
+          {events.map((ev, idx) => {
+            const evLifecycle = getEventLifecycleState(
+              ev,
+              ev.nearest_stage ? [ev.nearest_stage] : [],
+            );
+            const ns = ev.nearest_stage;
+            const nsLifecycle = ns ? getStageLifecycleState(ns, ev) : null;
+            const canApplyCard = ns
+              ? Boolean(nsLifecycle?.registration.isOpen)
+              : evLifecycle.registration.isOpen;
+            const regInfo = nsLifecycle?.registration || evLifecycle.registration;
+            return (
+              <div
+                key={ev.id}
+                className="feed-card-item h-full animate-ios-card"
+                style={{animationDelay: `${Math.min(idx, 8) * 32}ms`}}
+                onMouseEnter={() => setSelectedWeatherEvent(ev)}
               >
-                <div
-                  className={`relative w-full bg-[#141517] overflow-hidden ${
-                    ev.image_mobile_url ? 'aspect-[4/3] sm:aspect-[16/9]' : 'aspect-[16/9]'
-                  }`}
+                <Card
+                  interactive
+                  className="group relative flex h-full flex-col overflow-hidden"
                 >
-                  {ev.image_url || ev.image_mobile_url ? (
-                    <>
-                      <picture className="contents">
-                        {ev.image_mobile_url && (
-                          <source
-                            media="(max-width: 639px)"
-                            srcSet={ev.image_mobile_url}
+                  <div
+                    className={`relative w-full bg-[#141517] overflow-hidden ${
+                      ev.image_mobile_url ? 'aspect-[4/3] sm:aspect-[16/9]' : 'aspect-[16/9]'
+                    }`}
+                  >
+                    {ev.image_url || ev.image_mobile_url ? (
+                      <>
+                        <picture className="contents">
+                          {ev.image_mobile_url && (
+                            <source
+                              media="(max-width: 639px)"
+                              srcSet={ev.image_mobile_url}
+                            />
+                          )}
+                          <img
+                            src={ev.image_url || ev.image_mobile_url || ''}
+                            alt={ev.title}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.03]"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).style.display = 'none';
+                            }}
                           />
-                        )}
-                        <img
-                          src={ev.image_url || ev.image_mobile_url || ''}
-                          alt={ev.title}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:scale-[1.03]"
-                          onError={(e) => {
-                            (e.currentTarget as HTMLImageElement).style.display = 'none';
-                          }}
-                        />
-                      </picture>
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/80 via-[#121316]/20 to-transparent" />
-                    </>
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-xs font-mono text-slate-300">
-                      {getFormatLabel(ev.format)}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex flex-1 flex-col p-5 sm:p-6">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-                    <span>{getFormatLabel(ev.format)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1 text-foreground">
-                      <MapPin className="h-3 w-3 text-brand" />
-                      {getCityName(ev)},{' '}
-                      {getCountryName({
-                        iso: ev.country_iso,
-                        name_ru: ev.country_name,
-                        name_en: ev.country_name_en,
-                      })}
-                    </span>
+                        </picture>
+                        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#121316]/80 via-[#121316]/20 to-transparent" />
+                      </>
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-xs font-mono text-slate-300">
+                        {getFormatLabel(ev.format)}
+                      </div>
+                    )}
                   </div>
 
-                  <h2 className="mt-2 font-display text-lg font-bold leading-snug text-foreground">
-                    {ev.title}
-                  </h2>
-
-                  {ev.venue_address && (
-                    <div className="mt-1 text-xs font-medium text-foreground/80 truncate">
-                      {ev.venue_address}
-                    </div>
-                  )}
-
-                  <p className="mt-2 line-clamp-2 text-sm text-muted-foreground leading-relaxed">
-                    {ev.description}
-                  </p>
-
-                  <div className="mt-auto pt-5">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/10 dark:border-white/15 pt-3.5 text-xs text-muted-foreground tabular-nums">
-                      <span className="inline-flex items-center gap-1.5 font-mono">
-                        <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-                        {formatDate(ev.start_date)}
-                      </span>
-                      <span className="inline-flex items-center gap-1.5">
-                        <Users className="h-3.5 w-3.5 text-muted-foreground" />
-                        {ev.team_limit === 0
-                          ? t.catalog.teamUnlimited
-                          : `${t.catalog.teamUpTo} ${ev.team_limit}`}{' '}
-                        · {t.catalog.appsCount}: {ev.applications_count ?? 0}
-                      </span>
+                  <div className="flex flex-1 flex-col p-5 sm:p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span>{getFormatLabel(ev.format)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 text-foreground">
+                          <MapPin className="h-3 w-3 text-brand" />
+                          {getCityName(ev)},{' '}
+                          {getCountryName({
+                            iso: ev.country_iso,
+                            name_ru: ev.country_name,
+                            name_en: ev.country_name_en,
+                          })}
+                        </span>
+                      </div>
+                      <LifecycleBadge phase={evLifecycle.phase} kind="event" />
                     </div>
 
-                    <div className="mt-4 flex items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="default"
-                        onClick={() => onSelectEvent(ev.id)}
-                        className="flex-1 min-h-[40px]"
-                      >
-                        {t.catalog.openAndApply}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        onClick={() => onOpenStandings(ev.id)}
-                        className="min-h-[40px]"
-                      >
-                        {t.catalog.tableShort}
-                      </Button>
+                    <h2 className="mt-2 font-display text-lg font-bold leading-snug text-foreground">
+                      {ev.title}
+                    </h2>
+
+                    {ev.venue_address && (
+                      <div className="mt-1 text-xs font-medium text-foreground/80 truncate">
+                        {ev.venue_address}
+                      </div>
+                    )}
+
+                    <p className="mt-2 line-clamp-2 text-sm text-muted-foreground leading-relaxed">
+                      {ev.description}
+                    </p>
+
+                    {ns && nsLifecycle && (() => {
+                      const timeWin = formatStageTimeWindow(ns.start_time, ns.end_time);
+                      return (
+                        <div className="mt-3 rounded-xl border border-brand/30 bg-brand/8 px-3 py-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-brand">
+                              {t.catalog.nearestStageLabel}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <LifecycleBadge phase={nsLifecycle.phase} kind="stage" />
+                              {typeof ev.stages_count === 'number' && ev.stages_count > 0 && (
+                                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  {t.catalog.stageCountPrefix} {ev.stages_count}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="mt-0.5 font-semibold text-foreground truncate">
+                            {ns.title}
+                          </div>
+                          {(ns.start_date || timeWin) && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+                              {ns.start_date && (
+                                <span className="inline-flex items-center gap-1">
+                                  <Calendar className="h-3 w-3 text-brand" />
+                                  {formatDate(ns.start_date)}
+                                </span>
+                              )}
+                              {timeWin && (
+                                <span className="inline-flex items-center gap-1">
+                                  <Clock className="h-3 w-3 text-brand" />
+                                  {timeWin}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {ns.venue_address && (
+                            <div className="mt-0.5 text-[11px] text-foreground/80 truncate">
+                              {ns.venue_address}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    <div className="mt-auto pt-5">
+                      {(regInfo.effectiveRegStart || regInfo.effectiveDeadline) && (
+                        <div className="mb-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {regInfo.effectiveRegStart && regInfo.effectiveDeadline
+                            ? `${t.lifecycle.regOpensPrefix} ${formatDate(regInfo.effectiveRegStart)} ${t.lifecycle.regClosesPrefix} ${formatDate(regInfo.effectiveDeadline)}`
+                            : regInfo.effectiveRegStart
+                              ? `${t.lifecycle.regOpensPrefix} ${formatDate(regInfo.effectiveRegStart)}`
+                              : `${t.lifecycle.regOpenUntilPrefix} ${formatDate(regInfo.effectiveDeadline!)}`}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/10 dark:border-white/15 pt-3.5 text-xs text-muted-foreground tabular-nums">
+                        <span className="inline-flex items-center gap-1.5 font-mono">
+                          <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
+                          {formatDate(ev.nearest_stage?.start_date || ev.start_date)}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <Users className="h-3.5 w-3.5 text-muted-foreground" />
+                          {ev.team_limit === 0
+                            ? t.catalog.teamUnlimited
+                            : `${t.catalog.teamUpTo} ${ev.team_limit}`}{' '}
+                          · {t.catalog.appsCount}: {ev.applications_count ?? 0}
+                        </span>
+                      </div>
+
+                      <div className="mt-4 flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant={canApplyCard ? 'default' : 'secondary'}
+                          onClick={() => onSelectEvent(ev.id)}
+                          className="flex-1 min-h-[40px]"
+                        >
+                          {canApplyCard
+                            ? ns
+                              ? `${t.catalog.openAndApply} · ${t.catalog.registerNearestBtn}`
+                              : t.catalog.openAndApply
+                            : t.catalog.detailsBtn}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => onOpenStandings(ev.id)}
+                          className="min-h-[40px]"
+                        >
+                          {t.catalog.tableShort}
+                        </Button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              </Card>
-            </div>
-          ))}
+                </Card>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

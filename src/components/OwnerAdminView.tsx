@@ -1,12 +1,21 @@
-import {Ban, CheckCircle2, Eye, EyeOff, FileClock, ShieldCheck, UserPlus} from 'lucide-react';
+import {Ban, CheckCircle2, Eye, EyeOff, FileClock, ShieldCheck, Trash2, UserPlus} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest} from '../lib/api';
+import {getEventLifecycleState, hasEventStarted} from '../lib/stageHelpers';
 import type {AuthUser, EventItem, UserRolesPayload} from '../types';
+import {LifecycleBadge} from './LifecycleBadge';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
-import {Input, Select} from './ui/input';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
+import {Input, Select, Textarea} from './ui/input';
 import {
   Table,
   TableBody,
@@ -69,6 +78,10 @@ export const OwnerAdminView: React.FC<{
   const [newEventId, setNewEventId] = useState<string>('');
   const [creatingUser, setCreatingUser] = useState(false);
   const [updatingRoleId, setUpdatingRoleId] = useState<number | null>(null);
+  const [cancelEventTarget, setCancelEventTarget] = useState<EventItem | null>(null);
+  const [cancelEventReason, setCancelEventReason] = useState('');
+  const [deleteEventTarget, setDeleteEventTarget] = useState<EventItem | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
 
   const loadAdmin = () => {
     if (!user || !isOwner) return;
@@ -299,7 +312,8 @@ export const OwnerAdminView: React.FC<{
 
   const handleModerateEvent = async (ev: EventItem) => {
     setError(null);
-    const action = ev.status === 'hidden' ? 'publish' : 'hide';
+    setFeedback(null);
+    const action = ev.status === 'hidden' || ev.status === 'cancelled' ? 'publish' : 'hide';
     try {
       await apiRequest(`/events/${ev.id}/${action}`, {method: 'POST'});
       setFeedback(
@@ -310,6 +324,45 @@ export const OwnerAdminView: React.FC<{
       loadAdmin();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : lang === 'en' ? 'Moderation error' : 'Ошибка модерации');
+    }
+  };
+
+  const handleCancelEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelEventTarget || lifecycleBusy) return;
+    setLifecycleBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/events/${cancelEventTarget.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({reason: cancelEventReason.trim() || null}),
+      });
+      setFeedback(`${cancelEventTarget.title} (${t.admin.cancelled})`);
+      setCancelEventTarget(null);
+      setCancelEventReason('');
+      loadAdmin();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.organizer.errSave);
+    } finally {
+      setLifecycleBusy(false);
+    }
+  };
+
+  const handleDeleteEvent = async () => {
+    if (!deleteEventTarget || lifecycleBusy) return;
+    setLifecycleBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await apiRequest(`/events/${deleteEventTarget.id}`, {method: 'DELETE'});
+      setFeedback(`${deleteEventTarget.title} — ${t.organizer.msgEventDeleted}`);
+      setDeleteEventTarget(null);
+      loadAdmin();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.organizer.errSave);
+    } finally {
+      setLifecycleBusy(false);
     }
   };
 
@@ -547,41 +600,83 @@ export const OwnerAdminView: React.FC<{
               </TableRow>
             </TableHeader>
             <TableBody>
-              {events.map((ev) => (
-                <TableRow key={ev.id}>
-                  <TableCell className="font-semibold text-foreground">{ev.title}</TableCell>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {getFormatLabel(ev.format)} · {getCityName(ev)}
-                  </TableCell>
-                  <TableCell className="text-xs font-semibold">
-                    {ev.status === 'published' ? (
-                      <span className="text-emerald-700 dark:text-emerald-400">
-                        {t.admin.published}
-                      </span>
-                    ) : (
-                      <span className="text-brand">{t.admin.hidden}</span>
-                    )}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleModerateEvent(ev)}
-                    >
-                      {ev.status === 'hidden' ? (
-                        <>
-                          <Eye className="h-3.5 w-3.5" /> {t.admin.showInCatalog}
-                        </>
-                      ) : (
-                        <>
-                          <EyeOff className="h-3.5 w-3.5" /> {t.admin.hideFromCatalog}
-                        </>
+              {events.map((ev) => {
+                const eventStarted = hasEventStarted(ev);
+                return (
+                  <TableRow key={ev.id}>
+                    <TableCell className="font-semibold text-foreground">{ev.title}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {getFormatLabel(ev.format)} · {getCityName(ev)}
+                    </TableCell>
+                    <TableCell className="text-xs font-semibold">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <LifecycleBadge phase={getEventLifecycleState(ev).phase} kind="event" />
+                        {ev.status === 'cancelled' ? (
+                          <span className="text-red-700 dark:text-red-400">
+                            {t.admin.cancelled}
+                          </span>
+                        ) : ev.status === 'published' ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            {t.admin.published}
+                          </span>
+                        ) : (
+                          <span className="text-brand">{t.admin.hidden}</span>
+                        )}
+                      </div>
+                      {ev.status === 'cancelled' && ev.cancel_reason && (
+                        <div className="mt-0.5 font-normal text-[11px] text-muted-foreground">
+                          {ev.cancel_reason}
+                        </div>
                       )}
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={ev.status === 'cancelled' && eventStarted}
+                          onClick={() => handleModerateEvent(ev)}
+                        >
+                          {ev.status === 'hidden' || ev.status === 'cancelled' ? (
+                            <>
+                              <Eye className="h-3.5 w-3.5" /> {t.admin.showInCatalog}
+                            </>
+                          ) : (
+                            <>
+                              <EyeOff className="h-3.5 w-3.5" /> {t.admin.hideFromCatalog}
+                            </>
+                          )}
+                        </Button>
+                        {ev.status !== 'cancelled' && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={eventStarted || lifecycleBusy}
+                            onClick={() => {
+                              setCancelEventReason('');
+                              setCancelEventTarget(ev);
+                            }}
+                            className="border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+                          >
+                            <Ban className="h-3.5 w-3.5" /> {t.admin.cancelEventBtn}
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          disabled={eventStarted || lifecycleBusy}
+                          onClick={() => setDeleteEventTarget(ev)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> {t.admin.deleteEventBtn}
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         </Card>
@@ -649,6 +744,86 @@ export const OwnerAdminView: React.FC<{
           </Table>
         </Card>
       )}
+
+      <Dialog
+        open={Boolean(cancelEventTarget)}
+        onOpenChange={(o) => !o && setCancelEventTarget(null)}
+      >
+        <DialogContent className="max-w-md">
+          {cancelEventTarget && (
+            <form onSubmit={handleCancelEvent} className="space-y-4">
+              <DialogHeader>
+                <DialogTitle>{t.organizer.cancelEventModalTitle}</DialogTitle>
+                <DialogDescription>{t.organizer.cancelEventModalDesc}</DialogDescription>
+              </DialogHeader>
+              <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs font-semibold text-foreground">
+                {cancelEventTarget.title}
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-foreground/85 mb-1">
+                  {t.organizer.cancelReasonLabel}
+                </label>
+                <Textarea
+                  rows={2}
+                  value={cancelEventReason}
+                  onChange={(e) => setCancelEventReason(e.target.value)}
+                  placeholder={t.organizer.cancelReasonPlaceholder}
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setCancelEventTarget(null)}
+                >
+                  {t.organizer.cancelStageBtn}
+                </Button>
+                <Button type="submit" variant="destructive" disabled={lifecycleBusy}>
+                  <Ban className="h-4 w-4" />
+                  {t.organizer.confirmCancelBtn}
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteEventTarget)}
+        onOpenChange={(o) => !o && setDeleteEventTarget(null)}
+      >
+        <DialogContent className="max-w-md">
+          {deleteEventTarget && (
+            <div className="space-y-4">
+              <DialogHeader>
+                <DialogTitle>{t.organizer.deleteEventModalTitle}</DialogTitle>
+                <DialogDescription>{t.organizer.deleteEventModalDesc}</DialogDescription>
+              </DialogHeader>
+              <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs font-semibold text-foreground">
+                {deleteEventTarget.title}
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setDeleteEventTarget(null)}
+                >
+                  {t.organizer.cancelStageBtn}
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={lifecycleBusy}
+                  onClick={handleDeleteEvent}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {t.organizer.confirmDeleteBtn}
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

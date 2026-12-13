@@ -1,15 +1,24 @@
-import {AlertTriangle, CheckCircle2, Info} from 'lucide-react';
+import {AlertTriangle, Calendar, CheckCircle2, Info, MapPin} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest, createIdempotencyKey} from '../lib/api';
 import {isFieldVisible, parseFieldOptions} from '../lib/formScenarios';
+import {
+  formatStageTimeWindow,
+  getStageLifecycleState,
+  pickNearestStage,
+  resolveEventRegistrationState,
+  resolveStageRegistrationState,
+} from '../lib/stageHelpers';
 import type {
   AuthUser,
   DictionaryPhoneCode,
   DictionaryPlateFormat,
   EventItem,
   FormFieldItem,
+  StageItem,
 } from '../types';
+import {getLifecycleLabel} from './LifecycleBadge';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Dialog, DialogContent, DialogHeader, DialogTitle} from './ui/dialog';
@@ -19,6 +28,8 @@ interface ApplicationModalProps {
   open: boolean;
   onClose: () => void;
   event: EventItem;
+  stages?: StageItem[];
+  defaultStageId?: number | null;
   fields: FormFieldItem[];
   user: AuthUser | null;
   inviteContext?: {
@@ -34,14 +45,19 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
   open,
   onClose,
   event,
+  stages,
+  defaultStageId,
   fields,
   user,
   inviteContext,
   onSuccess,
   onOpenLogin,
 }) => {
-  const {t} = useLanguage();
+  const {t, formatDate} = useLanguage();
   const [values, setValues] = useState<Record<string, string>>({});
+  const [selectedStageId, setSelectedStageId] = useState<number | null>(
+    defaultStageId ?? pickNearestStage(stages, event)?.id ?? null,
+  );
   const [teamName, setTeamName] = useState(inviteContext?.teamName || '');
   const [isCaptain, setIsCaptain] = useState(false);
   const [pdnConsent, setPdnConsent] = useState(true);
@@ -67,6 +83,8 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
       setTeamName(inviteContext.teamName);
       setIsCaptain(false);
     }
+    const nearest = pickNearestStage(stages, event);
+    setSelectedStageId(defaultStageId ?? nearest?.id ?? null);
     setError(null);
     setFieldErrors({});
     Promise.all([
@@ -78,7 +96,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
         setPlateFormats(pf.items);
       })
       .catch(() => {});
-  }, [open, inviteContext]);
+  }, [open, inviteContext, defaultStageId, stages, event]);
 
   useEffect(() => {
     const clean = teamName.trim();
@@ -119,6 +137,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
         idempotencyKey: createIdempotencyKey('app'),
         body: JSON.stringify({
           values,
+          stageId: selectedStageId ?? undefined,
           teamName: teamName.trim() || undefined,
           isCaptain,
           submitNow,
@@ -154,6 +173,25 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
     }
   };
 
+  const activeStages = (stages || []).filter((st) => st.status !== 'cancelled');
+  const nearestStage = pickNearestStage(activeStages, event);
+  const activeStage =
+    activeStages.find((st) => st.id === selectedStageId) ||
+    nearestStage ||
+    activeStages[0] ||
+    null;
+  const eventRegState = resolveEventRegistrationState(event);
+  const activeStageRegState = activeStage
+    ? resolveStageRegistrationState(activeStage, event)
+    : null;
+  const hasAnyOpenStage = activeStages.some(
+    (st) => resolveStageRegistrationState(st, event).isOpen,
+  );
+  const canSubmitApplication =
+    activeStages.length > 0
+      ? Boolean(activeStageRegState?.isOpen)
+      : eventRegState.isOpen;
+
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
       <DialogContent className="max-w-2xl">
@@ -172,6 +210,19 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
           </Alert>
         )}
 
+        {!canSubmitApplication && (
+          <Alert variant="warning" className="mt-4">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-brand" />
+            <AlertDescription>
+              {activeStages.length > 0
+                ? hasAnyOpenStage
+                  ? t.applicationModal.regUnavailableStage
+                  : t.applicationModal.noOpenStagesBanner
+                : t.applicationModal.regUnavailableEvent}
+            </AlertDescription>
+          </Alert>
+        )}
+
         {error && (
           <Alert variant="destructive" className="mt-4">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
@@ -180,6 +231,60 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
         )}
 
         <div className="mt-6 space-y-5">
+          {activeStages.length > 0 && activeStage && (() => {
+            const timeWin = formatStageTimeWindow(activeStage.start_time, activeStage.end_time);
+            return (
+              <div className="rounded-xl border border-brand/30 bg-brand/8 p-3.5 space-y-2 text-xs">
+                <label className="block font-semibold text-foreground">
+                  {t.applicationModal.stageSelectLabel}
+                </label>
+                {activeStages.length > 1 ? (
+                  <Select
+                    value={activeStage.id}
+                    onChange={(e) => setSelectedStageId(Number(e.target.value))}
+                  >
+                    {activeStages.map((st) => {
+                      const stLc = getStageLifecycleState(st, event);
+                      const phaseText = getLifecycleLabel(t, stLc.phase, 'stage');
+                      return (
+                        <option key={st.id} value={st.id} disabled={!stLc.registration.isOpen}>
+                          {st.title}
+                          {nearestStage?.id === st.id
+                            ? ` (${t.applicationModal.nearestStageTag})`
+                            : ''}
+                          {` · ${phaseText}`}
+                          {st.start_date ? ` · ${formatDate(st.start_date)}` : ''}
+                        </option>
+                      );
+                    })}
+                  </Select>
+                ) : (
+                  <div className="font-semibold text-foreground">
+                    {t.applicationModal.applyingForStage} {activeStage.title}{' '}
+                    <span className="text-brand">({t.applicationModal.nearestStageTag})</span>
+                  </div>
+                )}
+                {(activeStage.start_date || timeWin || activeStage.venue_address) && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                    {activeStage.start_date && (
+                      <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                        <Calendar className="h-3 w-3 text-brand" />
+                        {formatDate(activeStage.start_date)}
+                        {timeWin ? `, ${timeWin}` : ''}
+                      </span>
+                    )}
+                    {activeStage.venue_address && (
+                      <span className="inline-flex items-center gap-1">
+                        <MapPin className="h-3 w-3 text-brand" />
+                        {activeStage.venue_address}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {!user && (
             <div className="rounded-xl border border-border bg-muted/50 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -469,7 +574,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
             type="button"
             variant="outline"
             size="lg"
-            disabled={submitting}
+            disabled={submitting || !canSubmitApplication}
             onClick={() => handleSave(false)}
           >
             {t.applicationModal.saveDraft}
@@ -478,7 +583,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
             type="button"
             variant="default"
             size="lg"
-            disabled={submitting}
+            disabled={submitting || !canSubmitApplication}
             onClick={() => handleSave(true)}
           >
             <CheckCircle2 className="h-4 w-4" />

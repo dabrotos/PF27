@@ -40,16 +40,56 @@ export interface ApiRequestOptions extends RequestInit {
   idempotencyKey?: string;
 }
 
+function mapHttpErrorMessage(status: number): string {
+  let lang: 'ru' | 'en' = 'ru';
+  try {
+    if (typeof window !== 'undefined' && window.localStorage.getItem('pf_lang') === 'en') {
+      lang = 'en';
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  if (lang === 'en') {
+    if (status === 401) return 'Session expired or authorization is required (HTTP 401).';
+    if (status === 403) return 'Request was blocked by access control or security filter (HTTP 403).';
+    if (status === 404) return 'Requested API endpoint was not found (HTTP 404).';
+    if (status === 413) return 'Request payload is too large (HTTP 413).';
+    if (status >= 500) return `Server is temporarily unavailable (HTTP ${status}). Please try again later.`;
+    return `Request failed (HTTP ${status}).`;
+  }
+
+  if (status === 401) return 'Сессия истекла или требуется авторизация (HTTP 401).';
+  if (status === 403) return 'Запрос отклонён системой доступа или фильтром безопасности (HTTP 403).';
+  if (status === 404) return 'Запрошенный метод API не найден (HTTP 404).';
+  if (status === 413) return 'Превышен допустимый размер запроса (HTTP 413).';
+  if (status >= 500) return `Сервер временно недоступен (HTTP ${status}). Повторите попытку чуть позже.`;
+  return `Ошибка выполнения запроса (HTTP ${status}).`;
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<T> {
   const {idempotencyKey, headers: customHeaders, ...fetchOptions} = options;
+  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  let requestBody = fetchOptions.body;
+  if (
+    requestBody === undefined &&
+    (method === 'POST' || method === 'PUT' || method === 'PATCH')
+  ) {
+    requestBody = '{}';
+  }
+
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     ...((customHeaders as Record<string, string>) || {}),
   };
+
+  if (requestBody !== undefined && !headers['Content-Type'] && !headers['content-type']) {
+    headers['Content-Type'] = 'application/json';
+  }
 
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`;
@@ -60,25 +100,46 @@ export async function apiRequest<T = unknown>(
 
   const response = await fetch(`/api/v1${path}`, {
     ...fetchOptions,
+    method,
+    ...(requestBody !== undefined ? {body: requestBody} : {}),
     credentials: 'include',
     headers,
   });
 
   const text = await response.text();
+  const contentType = response.headers.get('content-type') || '';
+  const looksLikeHtml =
+    /text\/html|application\/xhtml\+xml/i.test(contentType) ||
+    /^\s*(?:<!doctype|<html|<head|<body)/i.test(text);
+
   let data: Record<string, unknown> = {};
-  if (text) {
+  if (text && !looksLikeHtml) {
     try {
-      data = JSON.parse(text) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      } else {
+        data = {message: String(parsed)};
+      }
     } catch {
-      data = {message: text};
+      const cleaned = text.replace(/\s+/g, ' ').trim();
+      data = {
+        message: cleaned.length > 0 && cleaned.length <= 240 ? cleaned : mapHttpErrorMessage(response.status),
+      };
     }
   }
 
   if (!response.ok) {
+    const code = looksLikeHtml
+      ? `HTTP_${response.status}`
+      : String(data.code || 'API_ERROR');
+    const message = looksLikeHtml
+      ? mapHttpErrorMessage(response.status)
+      : String(data.message || mapHttpErrorMessage(response.status));
     throw new ApiError(
       response.status,
-      String(data.code || 'API_ERROR'),
-      String(data.message || 'Ошибка выполнения запроса'),
+      code,
+      message,
       data.details,
       data,
     );

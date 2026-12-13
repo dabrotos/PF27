@@ -218,6 +218,31 @@ export async function seedDemoData(): Promise<void> {
         title,
       );
     }
+    const demoStageSchedules: Array<[string, string, string, string, string, string, string]> = [
+      ['Замер звукового давления (SPL)', '2027-05-15', '2027-05-15', '10:00', '15:00', '2027-05-10', 'Ак Барс Арена, Сектор SPL-A'],
+      ['Качество инсталляции (баллы)', '2027-05-16', '2027-05-16', '11:00', '17:00', '2027-05-12', 'Ак Барс Арена, ПавильонSQ'],
+      ['Этап 1: Конфигурация А (время, сек)', '2027-06-05', '2027-06-05', '09:30', '14:00', '2027-06-01', 'Лужники, Южное ядро'],
+      ['Этап 2: Супер-слалом (время, сек)', '2027-06-06', '2027-06-06', '10:00', '16:30', '2027-06-03', 'Лужники, Площадка Р18'],
+      ['Этап 1: Исторический центр', '2027-06-20', '2027-06-20', '21:00', '23:55', '2027-06-18', 'Дворцовая площадь, 1 (старт)'],
+      ['Этап 2: Ночные мосты', '2027-06-21', '2027-06-21', '00:15', '03:00', '2027-06-18', 'Стрелка Васильевского острова'],
+      ['Оценка жюри и зрителей', '2027-07-11', '2027-07-12', '12:00', '19:00', '2027-07-05', 'Сириус Автодром, Главная аллея'],
+      ['Отборочный тур', '2027-04-25', '2027-04-25', '17:00', '20:30', '2027-04-22', 'Минск-Арена, Конференц-зал А'],
+    ];
+    for (const [stTitle, sDate, eDate, sTime, eTime, ddl, vAddr] of demoStageSchedules) {
+      await dbRun(
+        `UPDATE stages
+         SET start_date = ?, end_date = ?, start_time = ?, end_time = ?,
+             application_deadline = ?, venue_address = ?
+         WHERE title = ? AND (start_date IS NULL OR TRIM(start_date) = '')`,
+        sDate,
+        eDate,
+        sTime,
+        eTime,
+        ddl,
+        vAddr,
+        stTitle,
+      );
+    }
     return;
   }
 
@@ -480,10 +505,20 @@ export async function seedDemoData(): Promise<void> {
     judgesCount: number,
     status: string,
     publishedAt: string | null,
+    schedule?: {
+      startDate?: string;
+      endDate?: string;
+      startTime?: string;
+      endTime?: string;
+      deadline?: string;
+      venueAddress?: string;
+    },
   ) => {
     const r = await dbRun(
-      `INSERT INTO stages (event_id, stage_order, title, metric_type, judges_count, status, published_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO stages (
+        event_id, stage_order, title, metric_type, judges_count, status, published_at,
+        start_date, end_date, start_time, end_time, application_deadline, venue_address
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       eventId,
       order,
       title,
@@ -491,19 +526,81 @@ export async function seedDemoData(): Promise<void> {
       judgesCount,
       status,
       publishedAt,
+      schedule?.startDate ?? null,
+      schedule?.endDate ?? null,
+      schedule?.startTime ?? null,
+      schedule?.endTime ?? null,
+      schedule?.deadline ?? null,
+      schedule?.venueAddress ?? null,
     );
     return r.lastInsertRowid;
   };
 
-  const e1s1 = await insertStage(event1Id, 1, 'Замер звукового давления (SPL)', 'db', 2, 'published', '2026-12-01T18:00:00Z');
-  const e1s2 = await insertStage(event1Id, 2, 'Качество инсталляции (баллы)', 'points', 2, 'active', null);
-  const e2s1 = await insertStage(event2Id, 1, 'Этап 1: Конфигурация А (время, сек)', 'time', 1, 'published', '2026-12-02T17:00:00Z');
-  const e2s2 = await insertStage(event2Id, 2, 'Этап 2: Супер-слалом (время, сек)', 'time', 1, 'published', '2026-12-03T17:00:00Z');
+  const e1s1 = await insertStage(event1Id, 1, 'Замер звукового давления (SPL)', 'db', 2, 'published', '2026-12-01T18:00:00Z', {
+    startDate: '2027-05-15',
+    endDate: '2027-05-15',
+    startTime: '10:00',
+    endTime: '15:00',
+    deadline: '2027-05-10',
+    venueAddress: 'Ак Барс Арена, Сектор SPL-A',
+  });
+  const e1s2 = await insertStage(event1Id, 2, 'Качество инсталляции (баллы)', 'points', 2, 'active', null, {
+    startDate: '2027-05-16',
+    endDate: '2027-05-16',
+    startTime: '11:00',
+    endTime: '17:00',
+    deadline: '2027-05-12',
+    venueAddress: 'Ак Барс Арена, Павильон SQ',
+  });
+  const e2s1 = await insertStage(event2Id, 1, 'Этап 1: Конфигурация А (время, сек)', 'time', 1, 'published', '2026-12-02T17:00:00Z', {
+    startDate: '2027-06-05',
+    endDate: '2027-06-05',
+    startTime: '09:30',
+    endTime: '14:00',
+    deadline: '2027-06-01',
+    venueAddress: 'Лужники, Южное ядро',
+  });
+  const e2s2 = await insertStage(event2Id, 2, 'Этап 2: Супер-слалом (время, сек)', 'time', 1, 'published', '2026-12-03T17:00:00Z', {
+    startDate: '2027-06-06',
+    endDate: '2027-06-06',
+    startTime: '10:00',
+    endTime: '16:30',
+    deadline: '2027-06-03',
+    venueAddress: 'Лужники, Площадка Р18',
+  });
 
-  await insertStage(event3Id, 1, 'Этап 1: Исторический центр', 'points', 1, 'active', null);
-  await insertStage(event3Id, 2, 'Этап 2: Ночные мосты', 'points', 1, 'pending', null);
-  await insertStage(event4Id, 1, 'Оценка жюри и зрителей', 'vote', 3, 'active', null);
-  await insertStage(event5Id, 1, 'Отборочный тур', 'points', 1, 'active', null);
+  await insertStage(event3Id, 1, 'Этап 1: Исторический центр', 'points', 1, 'active', null, {
+    startDate: '2027-06-20',
+    endDate: '2027-06-20',
+    startTime: '21:00',
+    endTime: '23:55',
+    deadline: '2027-06-18',
+    venueAddress: 'Дворцовая площадь, 1 (старт)',
+  });
+  await insertStage(event3Id, 2, 'Этап 2: Ночные мосты', 'points', 1, 'pending', null, {
+    startDate: '2027-06-21',
+    endDate: '2027-06-21',
+    startTime: '00:15',
+    endTime: '03:00',
+    deadline: '2027-06-18',
+    venueAddress: 'Стрелка Васильевского острова',
+  });
+  await insertStage(event4Id, 1, 'Оценка жюри и зрителей', 'vote', 3, 'active', null, {
+    startDate: '2027-07-11',
+    endDate: '2027-07-12',
+    startTime: '12:00',
+    endTime: '19:00',
+    deadline: '2027-07-05',
+    venueAddress: 'Сириус Автодром, Главная аллея',
+  });
+  await insertStage(event5Id, 1, 'Отборочный тур', 'points', 1, 'active', null, {
+    startDate: '2027-04-25',
+    endDate: '2027-04-25',
+    startTime: '17:00',
+    endTime: '20:30',
+    deadline: '2027-04-22',
+    venueAddress: 'Минск-Арена, Конференц-зал А',
+  });
 
   const insertApp = async (
     eventId: number,

@@ -211,6 +211,42 @@ async function startServer() {
   app.use(gzipMiddleware);
   app.use(express.json({limit: '4mb'}));
 
+  app.get('/.well-known/security.txt', (req, res) => {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'placefest.ru')
+      .split(',')[0]
+      .trim()
+      .replace(/[^a-zA-Z0-9.:-]/g, '');
+    const hostnameOnly = rawHost.split(':')[0] || 'placefest.ru';
+    const isIpOrLocal =
+      hostnameOnly === 'localhost' ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostnameOnly) ||
+      hostnameOnly.includes(':');
+    const proto = isHttpsRequest(req) ? 'https' : 'http';
+    const canonicalOrigin = `${proto}://${rawHost || 'placefest.ru'}`;
+
+    const envFromMatch = String(process.env.SMTP_FROM || '').match(
+      /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,
+    );
+    const contactEmail =
+      process.env.SECURITY_CONTACT_EMAIL?.trim() ||
+      (envFromMatch ? envFromMatch[0] : null) ||
+      `security@${isIpOrLocal ? 'placefest.ru' : hostnameOnly}`;
+
+    const body = [
+      `Contact: mailto:${contactEmail}`,
+      'Expires: 2027-12-31T23:59:59.000Z',
+      'Preferred-Languages: ru, en',
+      `Canonical: ${canonicalOrigin}/.well-known/security.txt`,
+      '',
+    ].join('\n');
+
+    res
+      .status(200)
+      .setHeader('Content-Type', 'text/plain; charset=utf-8')
+      .setHeader('Cache-Control', 'public, max-age=86400')
+      .send(body);
+  });
+
   registerApiRoutes(app);
 
   // Explicit JSON 404 for unknown API routes

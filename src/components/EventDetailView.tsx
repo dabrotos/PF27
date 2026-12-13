@@ -1,6 +1,8 @@
 import {
   AlertCircle,
   ArrowLeft,
+  Calendar,
+  Clock,
   Cloud,
   CloudFog,
   CloudRain,
@@ -25,6 +27,12 @@ import {
   triggerAnchorNavigation,
   type GeoCoords,
 } from '../lib/navigation';
+import {
+  formatStageTimeWindow,
+  getEventLifecycleState,
+  getStageLifecycleState,
+  pickNearestStage,
+} from '../lib/stageHelpers';
 import type {
   AuthUser,
   EffectiveAccess,
@@ -33,6 +41,7 @@ import type {
   StageItem,
 } from '../types';
 import {ApplicationModal} from './ApplicationModal';
+import {LifecycleBadge} from './LifecycleBadge';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
@@ -160,6 +169,28 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
     name_ru: event.country_name,
     name_en: event.country_name_en,
   });
+  const isEventCancelled = event.status === 'cancelled';
+  const activeStages = stages.filter((st) => st.status !== 'cancelled');
+  const allStagesCancelled = stages.length > 0 && activeStages.length === 0;
+  const nearestStage = event.nearest_stage || pickNearestStage(stages, event);
+  const eventLifecycle = getEventLifecycleState(event, stages);
+  const nearestStageLifecycle = nearestStage
+    ? getStageLifecycleState(nearestStage, event)
+    : null;
+  const hasAnyOpenStage = activeStages.some(
+    (st) => getStageLifecycleState(st, event).registration.isOpen,
+  );
+  const canApplyNow =
+    !isEventCancelled &&
+    !access?.staffConflictBlocked &&
+    (stages.length > 0 ? hasAnyOpenStage : eventLifecycle.registration.isOpen);
+  const nearestTimeWin = nearestStage
+    ? formatStageTimeWindow(nearestStage.start_time, nearestStage.end_time)
+    : null;
+  const routeAddress =
+    nearestStage?.venue_address || event.venue_address || `${cityLabel}, ${countryLabel}`;
+  const routeLat = Number(nearestStage?.venue_lat ?? event.venue_lat ?? event.lat);
+  const routeLng = Number(nearestStage?.venue_lng ?? event.venue_lng ?? event.lng);
 
   return (
     <div className="space-y-8">
@@ -171,6 +202,20 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         <ArrowLeft className="h-4 w-4" />
         {t.detail.backToCatalog}
       </button>
+
+      {isEventCancelled && (
+        <Alert variant="destructive">
+          <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+          <AlertDescription className="text-sm font-medium">
+            <div>{t.detail.eventCancelledBanner}</div>
+            {event.cancel_reason && (
+              <div className="mt-1 text-xs font-normal">
+                <strong>{t.detail.eventCancelReasonLabel}</strong> {event.cancel_reason}
+              </div>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* Hero Split */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
@@ -253,8 +298,11 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
 
         <Card variant="matte" className="lg:col-span-5 flex flex-col justify-between p-6 sm:p-7">
           <div>
-            <div className="font-mono text-xs text-brand">
-              {getFormatLabel(event.format)} · {cityLabel}, {countryLabel}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-mono text-xs text-brand">
+                {getFormatLabel(event.format)} · {cityLabel}, {countryLabel}
+              </div>
+              <LifecycleBadge phase={eventLifecycle.phase} kind="event" />
             </div>
             <h1 className="mt-2 font-display text-2xl sm:text-[1.65rem] font-extrabold leading-tight tracking-tight text-foreground [text-wrap:balance]">
               {event.title}
@@ -276,6 +324,14 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   {formatDate(event.application_deadline)}
                 </dd>
               </div>
+              {event.registration_start_date && (
+                <div>
+                  <dt className="text-muted-foreground">{t.detail.regStartLabel}</dt>
+                  <dd className="mt-0.5 font-semibold font-mono text-foreground tabular-nums">
+                    {formatDate(event.registration_start_date)}
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt className="text-muted-foreground">{t.detail.teamLimitLabel}</dt>
                 <dd className="mt-0.5 font-semibold font-mono text-foreground tabular-nums">
@@ -345,35 +401,124 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                     {getAppStatusLabel(access.myApplication.status)}
                   </span>
                 </div>
+                {access.myApplication.stage_title && (
+                  <div className="mt-1 font-medium text-foreground">
+                    {t.detail.stageRegisteredLabel}: «{access.myApplication.stage_title}»
+                  </div>
+                )}
                 {access.myApplication.team_name && (
                   <div className="mt-1 font-medium text-foreground">
                     {t.detail.teamPrefix} «{access.myApplication.team_name}»
                   </div>
                 )}
               </div>
+            ) : isEventCancelled ? (
+              <div className="rounded-2xl border border-red-500/35 bg-red-500/10 p-3.5 text-xs font-semibold text-red-700 dark:text-red-400">
+                {t.detail.eventCancelledBanner}
+              </div>
             ) : (
-              <Button
-                type="button"
-                size="lg"
-                disabled={Boolean(access?.staffConflictBlocked)}
-                onClick={() => setApplyOpen(true)}
-                className="w-full"
-              >
-                {t.detail.applyCta}
-              </Button>
+              <div className="space-y-2.5">
+                {nearestStage && nearestStageLifecycle ? (
+                  <div className="rounded-2xl border border-brand/35 bg-brand/8 p-3.5 text-xs space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-brand">
+                        {t.detail.nearestStageBadge}
+                      </span>
+                      <LifecycleBadge phase={nearestStageLifecycle.phase} kind="stage" />
+                    </div>
+                    <div className="text-sm font-bold text-foreground">
+                      {nearestStage.title}
+                    </div>
+                    {(nearestStage.start_date || nearestTimeWin) && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {nearestStage.start_date && (
+                          <span className="inline-flex items-center gap-1">
+                            <Calendar className="h-3 w-3 text-brand" />
+                            {formatDate(nearestStage.start_date)}
+                            {nearestStage.end_date &&
+                            nearestStage.end_date !== nearestStage.start_date
+                              ? ` — ${formatDate(nearestStage.end_date)}`
+                              : ''}
+                          </span>
+                        )}
+                        {nearestTimeWin && (
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3 text-brand" />
+                            {nearestTimeWin}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {(nearestStageLifecycle.registration.effectiveRegStart ||
+                      nearestStageLifecycle.registration.effectiveDeadline) && (
+                      <div className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {nearestStageLifecycle.registration.effectiveRegStart &&
+                        nearestStageLifecycle.registration.effectiveDeadline
+                          ? `${t.lifecycle.regOpensPrefix} ${formatDate(nearestStageLifecycle.registration.effectiveRegStart)} ${t.lifecycle.regClosesPrefix} ${formatDate(nearestStageLifecycle.registration.effectiveDeadline)}`
+                          : nearestStageLifecycle.registration.effectiveRegStart
+                            ? `${t.lifecycle.regOpensPrefix} ${formatDate(nearestStageLifecycle.registration.effectiveRegStart)}`
+                            : `${t.detail.stageDeadlineLabel}: ${formatDate(nearestStageLifecycle.registration.effectiveDeadline!)}`}
+                      </div>
+                    )}
+                    {nearestStage.venue_address && (
+                      <div className="flex items-start gap-1.5 text-foreground/85 pt-0.5">
+                        <MapPin className="h-3.5 w-3.5 text-brand shrink-0 mt-0.5" />
+                        <span>{nearestStage.venue_address}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : allStagesCancelled ? (
+                  <div className="rounded-2xl border border-red-500/30 bg-red-500/8 p-3 text-xs font-medium text-red-700 dark:text-red-400">
+                    {t.detail.allStagesCancelledHint}
+                  </div>
+                ) : null}
+
+                {eventLifecycle.phase === 'in_progress' && (
+                  <div className="rounded-2xl border border-[#FF5F00]/35 bg-[#FF5F00]/10 p-3 text-xs font-medium text-[#CC4B00] dark:text-[#FF8533]">
+                    {t.detail.eventInProgressBanner}
+                  </div>
+                )}
+
+                {!canApplyNow && !allStagesCancelled && !access?.staffConflictBlocked && (
+                  <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs font-medium text-amber-800 dark:text-amber-300">
+                    {eventLifecycle.phase === 'completed'
+                      ? t.detail.eventCompletedBanner
+                      : eventLifecycle.registration.reason === 'not_started_yet'
+                        ? eventLifecycle.registration.effectiveRegStart
+                          ? t.detail.regNotStartedBanner.replace(
+                              '{date}',
+                              formatDate(eventLifecycle.registration.effectiveRegStart),
+                            )
+                          : t.detail.regNotStartedNoDateBanner
+                        : t.detail.regClosedBanner}
+                  </div>
+                )}
+
+                <Button
+                  type="button"
+                  size="lg"
+                  disabled={!canApplyNow}
+                  onClick={() => setApplyOpen(true)}
+                  className="w-full"
+                >
+                  {stages.length > 0 && nearestStage
+                    ? t.detail.nearestStageApplyCta
+                    : t.detail.applyCta}
+                </Button>
+              </div>
             )}
 
             {(() => {
-              const targetLat = Number(event.venue_lat ?? event.lat);
-              const targetLng = Number(event.venue_lng ?? event.lng);
+              const targetLat = routeLat;
+              const targetLng = routeLng;
               const hasTargetCoords = Number.isFinite(targetLat) && Number.isFinite(targetLng);
               if (!hasTargetCoords) return null;
 
               const links = buildNavigatorLinks({
                 lat: targetLat,
                 lng: targetLng,
-                address: event.venue_address || `${cityLabel}, ${countryLabel}`,
-                title: event.title,
+                address: routeAddress,
+                title: nearestStage ? `${event.title} — ${nearestStage.title}` : event.title,
                 fromCoords: userCoords,
               });
               const {isMobile, isIOS} = detectNavigatorPlatform();
@@ -390,8 +535,8 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                 const freshLinks = buildNavigatorLinks({
                   lat: targetLat,
                   lng: targetLng,
-                  address: event.venue_address || `${cityLabel}, ${countryLabel}`,
-                  title: event.title,
+                  address: routeAddress,
+                  title: nearestStage ? `${event.title} — ${nearestStage.title}` : event.title,
                   fromCoords: coords,
                 });
                 triggerAnchorNavigation(freshLinks.primaryUrl);
@@ -514,62 +659,123 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
 
       {/* Stages & Teams Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <Card className="lg:col-span-7 p-6">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-base font-bold text-foreground">
-              {t.detail.stagesTitle}
-            </h2>
-            <span className="font-mono text-xs text-muted-foreground tabular-nums">
-              {t.detail.totalStages}: {stages.length}
-            </span>
-          </div>
-          <div className="mt-4 divide-y divide-border">
-            {stages.map((st) => (
-              <div
-                key={st.id}
-                className="flex flex-wrap items-center justify-between gap-2 py-3.5 text-sm"
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <span className="mt-0.5 shrink-0 font-mono text-xs font-semibold text-muted-foreground tabular-nums">
-                    {String(st.stage_order).padStart(2, '0')}
-                  </span>
-                  <div className="min-w-0 break-words">
-                    <div className="flex items-center gap-2">
-                      {st.status === 'active' && (
-                        <span
-                          className="h-2 w-2 rounded-[2px] bg-primary inline-block shrink-0"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="font-semibold text-foreground">{st.title}</span>
+        {stages.length > 0 && (
+          <Card className="lg:col-span-7 p-6">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-base font-bold text-foreground">
+                {t.detail.stagesTitle}
+              </h2>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {t.detail.totalStages}: {activeStages.length}
+              </span>
+            </div>
+            <div className="mt-4 divide-y divide-border">
+              {stages.map((st) => {
+                const isNearest = nearestStage?.id === st.id;
+                const isCancelled = st.status === 'cancelled';
+                const stageLifecycle = getStageLifecycleState(st, event);
+                const timeWin = formatStageTimeWindow(st.start_time, st.end_time);
+                return (
+                  <div
+                    key={st.id}
+                    className="flex flex-wrap items-start justify-between gap-3 py-3.5 text-sm"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <span className="mt-0.5 shrink-0 font-mono text-xs font-semibold text-muted-foreground tabular-nums">
+                        {String(st.stage_order).padStart(2, '0')}
+                      </span>
+                      <div className="min-w-0 break-words space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {stageLifecycle.phase === 'in_progress' && (
+                            <span
+                              className="h-2 w-2 rounded-[2px] bg-primary inline-block shrink-0"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span
+                            className={`font-semibold ${
+                              isCancelled
+                                ? 'line-through text-muted-foreground'
+                                : 'text-foreground'
+                            }`}
+                          >
+                            {st.title}
+                          </span>
+                          {isNearest && (
+                            <span className="rounded-md bg-brand/15 px-2 py-0.5 text-[11px] font-semibold text-brand">
+                              {t.detail.nearestStageBadge}
+                            </span>
+                          )}
+                        </div>
+                        {st.description && (
+                          <p className="text-xs text-foreground/80 leading-relaxed">
+                            {st.description}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                          <span>
+                            {t.detail.metricPrefix}: {getMetricLabel(st.metric_type)} ·{' '}
+                            {t.detail.judgesPrefix}: {st.judges_count}
+                          </span>
+                          {st.start_date && (
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                              <Calendar className="h-3 w-3 text-brand" />
+                              {formatDate(st.start_date)}
+                              {st.end_date && st.end_date !== st.start_date
+                                ? ` — ${formatDate(st.end_date)}`
+                                : ''}
+                            </span>
+                          )}
+                          {timeWin && (
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                              <Clock className="h-3 w-3 text-brand" />
+                              {timeWin}
+                            </span>
+                          )}
+                        </div>
+                        {st.venue_address && (
+                          <div className="inline-flex items-center gap-1 text-xs text-foreground/85">
+                            <MapPin className="h-3 w-3 text-brand shrink-0" />
+                            <span>{st.venue_address}</span>
+                          </div>
+                        )}
+                        {(stageLifecycle.registration.effectiveRegStart ||
+                          stageLifecycle.registration.effectiveDeadline) && (
+                          <div className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                            {stageLifecycle.registration.effectiveRegStart &&
+                            stageLifecycle.registration.effectiveDeadline
+                              ? `${t.lifecycle.regOpensPrefix} ${formatDate(stageLifecycle.registration.effectiveRegStart)} ${t.lifecycle.regClosesPrefix} ${formatDate(stageLifecycle.registration.effectiveDeadline)}`
+                              : stageLifecycle.registration.effectiveRegStart
+                                ? `${t.lifecycle.regOpensPrefix} ${formatDate(stageLifecycle.registration.effectiveRegStart)}`
+                                : `${t.detail.stageDeadlineLabel}: ${formatDate(stageLifecycle.registration.effectiveDeadline!)}`}
+                          </div>
+                        )}
+                        {isCancelled && st.cancel_reason && (
+                          <div className="text-xs text-red-700 dark:text-red-400">
+                            {t.detail.eventCancelReasonLabel} {st.cancel_reason}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-0.5 text-xs text-muted-foreground">
-                      {t.detail.metricPrefix}: {getMetricLabel(st.metric_type)} ·{' '}
-                      {t.detail.judgesPrefix}: {st.judges_count}
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <LifecycleBadge phase={stageLifecycle.phase} kind="stage" />
+                      {st.status === 'published' && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          {t.detail.stagePublished}
+                        </span>
+                      )}
                     </div>
                   </div>
-                </div>
-                <span
-                  className={`shrink-0 text-xs font-semibold ${
-                    st.status === 'published'
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : st.status === 'active'
-                        ? 'text-brand'
-                        : 'text-muted-foreground'
-                  }`}
-                >
-                  {st.status === 'published'
-                    ? t.detail.stagePublished
-                    : st.status === 'active'
-                      ? t.detail.stageActive
-                      : t.detail.stagePending}
-                </span>
-              </div>
-            ))}
-          </div>
-        </Card>
+                );
+              })}
+            </div>
+          </Card>
+        )}
 
-        <Card variant="framed" className="lg:col-span-5 p-6">
+        <Card
+          variant="framed"
+          className={`${stages.length > 0 ? 'lg:col-span-5' : 'lg:col-span-12'} p-6`}
+        >
           <div className="flex items-center justify-between gap-2">
             <h2 className="font-display text-base font-bold text-foreground">
               {t.detail.teamsTitle} ({teams.length})
@@ -611,6 +817,8 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
         open={applyOpen}
         onClose={() => setApplyOpen(false)}
         event={event}
+        stages={stages}
+        defaultStageId={nearestStage?.id ?? null}
         fields={fields}
         user={user}
         onOpenLogin={() => {
