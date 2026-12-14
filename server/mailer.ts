@@ -90,7 +90,17 @@ function getSmtpTransporter(): Transporter | null {
 
 export type EmailProviderKind = 'brevo' | 'resend' | 'smtp' | 'none';
 
+export function resetSmtpTransporterCache(): void {
+  cachedTransporter = null;
+  cachedKey = '';
+}
+
 export function getActiveEmailProvider(): EmailProviderKind {
+  const preferred = (process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
+  if (preferred === 'brevo' && (process.env.BREVO_API_KEY || '').trim()) return 'brevo';
+  if (preferred === 'resend' && (process.env.RESEND_API_KEY || '').trim()) return 'resend';
+  if (preferred === 'smtp' && (process.env.SMTP_HOST || '').trim()) return 'smtp';
+
   if ((process.env.BREVO_API_KEY || '').trim()) return 'brevo';
   if ((process.env.RESEND_API_KEY || '').trim()) return 'resend';
   if ((process.env.SMTP_HOST || '').trim()) return 'smtp';
@@ -99,6 +109,37 @@ export function getActiveEmailProvider(): EmailProviderKind {
 
 export function isSmtpConfigured(): boolean {
   return getActiveEmailProvider() !== 'none';
+}
+
+export function getEmailConfigDetails(): {
+  activeProvider: EmailProviderKind;
+  preferredProvider: string;
+  configured: boolean;
+  hasBrevoKey: boolean;
+  hasResendKey: boolean;
+  hasSmtpPass: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpFrom: string;
+  smtpReplyTo: string;
+} {
+  const port = Number(process.env.SMTP_PORT || 587);
+  return {
+    activeProvider: getActiveEmailProvider(),
+    preferredProvider: (process.env.EMAIL_PROVIDER || '').trim().toLowerCase() || 'auto',
+    configured: isSmtpConfigured(),
+    hasBrevoKey: Boolean((process.env.BREVO_API_KEY || '').trim()),
+    hasResendKey: Boolean((process.env.RESEND_API_KEY || '').trim()),
+    hasSmtpPass: Boolean((process.env.SMTP_PASS || '').trim()),
+    smtpHost: (process.env.SMTP_HOST || '').trim(),
+    smtpPort: Number.isFinite(port) && port > 0 ? port : 587,
+    smtpSecure: process.env.SMTP_SECURE === 'true' || port === 465,
+    smtpUser: (process.env.SMTP_USER || '').trim(),
+    smtpFrom: (process.env.SMTP_FROM || '').trim() || 'PlaceFest <noreply@placefest.ru>',
+    smtpReplyTo: (process.env.SMTP_REPLY_TO || '').trim(),
+  };
 }
 
 function resolveFromAddress(): string {

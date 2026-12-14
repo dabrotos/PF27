@@ -497,32 +497,74 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
   }
 }
 
-let telegramPollingStarted = false;
+export function getMessengerAdminDetails(): {
+  telegram: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
+  max: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
+  vk: {
+    configured: boolean;
+    publicHandle: string;
+    groupId: string;
+    hasConfirmationCode: boolean;
+    hasCallbackSecret: boolean;
+  };
+} {
+  return {
+    telegram: {
+      configured: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
+      publicHandle: cleanHandle(process.env.TELEGRAM_BOT_USERNAME) || '',
+      hasWebhookSecret: Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || '').trim()),
+    },
+    max: {
+      configured: Boolean((process.env.MAX_BOT_TOKEN || '').trim()),
+      publicHandle: cleanHandle(process.env.MAX_BOT_USERNAME) || '',
+      hasWebhookSecret: Boolean((process.env.MAX_WEBHOOK_SECRET || '').trim()),
+    },
+    vk: {
+      configured: Boolean((process.env.VK_BOT_TOKEN || '').trim()),
+      publicHandle: cleanHandle(process.env.VK_GROUP_SCREEN_NAME) || '',
+      groupId: (process.env.VK_GROUP_ID || '').trim(),
+      hasConfirmationCode: Boolean((process.env.VK_CONFIRMATION_CODE || '').trim()),
+      hasCallbackSecret: Boolean((process.env.VK_CALLBACK_SECRET || '').trim()),
+    },
+  };
+}
+
+let telegramPollingAbort: AbortController | null = null;
+
+export function restartTelegramBotPolling(): void {
+  if (telegramPollingAbort) {
+    telegramPollingAbort.abort();
+    telegramPollingAbort = null;
+  }
+  startTelegramBotPolling();
+}
 
 export function startTelegramBotPolling(): void {
-  if (telegramPollingStarted) return;
+  if (telegramPollingAbort) return;
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!botToken || process.env.TELEGRAM_POLLING === 'false') return;
-  telegramPollingStarted = true;
+  const controller = new AbortController();
+  telegramPollingAbort = controller;
 
   void (async () => {
     try {
       const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
       });
       const infoJson = (await infoRes.json().catch(() => null)) as {
         ok?: boolean;
         result?: {url?: string};
       } | null;
       if (infoJson?.ok && infoJson.result?.url) {
+        if (telegramPollingAbort === controller) telegramPollingAbort = null;
         return;
       }
     } catch {
-      // Proceed to polling attempt
+      if (controller.signal.aborted) return;
     }
 
     let offset = 0;
-    while (telegramPollingStarted) {
+    while (!controller.signal.aborted) {
       try {
         const params = new URLSearchParams({
           offset: String(offset),
@@ -531,10 +573,9 @@ export function startTelegramBotPolling(): void {
         });
         const res = await fetch(
           `https://api.telegram.org/bot${botToken}/getUpdates?${params.toString()}`,
-          {signal: AbortSignal.timeout(25_000)},
+          {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)])},
         );
         if (res.status === 409) {
-          // A webhook was registered; stop polling to avoid conflict.
           break;
         }
         const json = (await res.json().catch(() => null)) as {
@@ -557,8 +598,12 @@ export function startTelegramBotPolling(): void {
           await new Promise((r) => setTimeout(r, 3_000));
         }
       } catch {
+        if (controller.signal.aborted) break;
         await new Promise((r) => setTimeout(r, 3_000));
       }
+    }
+    if (telegramPollingAbort === controller) {
+      telegramPollingAbort = null;
     }
   })();
 }

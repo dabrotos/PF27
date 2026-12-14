@@ -1304,3 +1304,70 @@ export async function activatePostgresAndWriteEnv(
 
   fs.writeFileSync(envPath, nextEnvContent, {encoding: 'utf8', mode: 0o600});
 }
+
+export function updateEnvVariables(
+  updates: Record<string, string | null | undefined>,
+): void {
+  const sanitizedUpdates = new Map<string, string | null>();
+  for (const [rawKey, rawVal] of Object.entries(updates)) {
+    const key = rawKey.trim();
+    if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(key)) {
+      throw new Error(`Недопустимое имя переменной окружения: ${rawKey}`);
+    }
+    if (rawVal === undefined) continue;
+    if (rawVal === null || rawVal === '') {
+      sanitizedUpdates.set(key, null);
+    } else {
+      sanitizedUpdates.set(key, sanitizeEnvValue(rawVal, key));
+    }
+  }
+
+  for (const [key, val] of sanitizedUpdates.entries()) {
+    if (val === null) {
+      delete process.env[key];
+    } else {
+      process.env[key] = val;
+    }
+  }
+
+  const envPath = path.resolve(process.cwd(), '.env');
+  const existingLines = fs.existsSync(envPath)
+    ? fs.readFileSync(envPath, 'utf8').split(/\r?\n/)
+    : [];
+
+  const nextLines: string[] = [];
+  const writtenKeys = new Set<string>();
+
+  for (const line of existingLines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      nextLines.push(line);
+      continue;
+    }
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) {
+      nextLines.push(line);
+      continue;
+    }
+    const key = trimmed.slice(0, eq).trim();
+    if (!sanitizedUpdates.has(key)) {
+      nextLines.push(line);
+      continue;
+    }
+    const nextVal = sanitizedUpdates.get(key);
+    writtenKeys.add(key);
+    if (nextVal !== null && nextVal !== undefined) {
+      nextLines.push(formatEnvLine(key, nextVal));
+    }
+  }
+
+  for (const [key, val] of sanitizedUpdates.entries()) {
+    if (!writtenKeys.has(key) && val !== null) {
+      nextLines.push(formatEnvLine(key, val));
+    }
+  }
+
+  const finalText =
+    nextLines.filter((l, idx, arr) => !(idx === arr.length - 1 && l === '')).join('\n') + '\n';
+  fs.writeFileSync(envPath, finalText, {encoding: 'utf8', mode: 0o600});
+}

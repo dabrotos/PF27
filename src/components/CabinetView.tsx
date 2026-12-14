@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Globe,
   KeyRound,
   Link2,
   Lock,
@@ -12,6 +13,8 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Server,
+  Settings,
   Shield,
   ShieldCheck,
   Trash2,
@@ -24,7 +27,7 @@ import type {ApplicationRow, AuthUser, UserRolesPayload} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
 import {Card} from './ui/card';
-import {Input} from './ui/input';
+import {Input, Select} from './ui/input';
 import {
   Table,
   TableBody,
@@ -33,6 +36,7 @@ import {
   TableHeader,
   TableRow,
 } from './ui/table';
+import {TabsList, TabsTrigger} from './ui/tabs';
 
 interface CabinetViewProps {
   user: AuthUser | null;
@@ -78,6 +82,38 @@ interface LinkDraft {
   command: string;
   deepLinkUrl: string | null;
   expiresAt: string;
+}
+
+interface OwnerEmailConfig {
+  activeProvider: 'brevo' | 'resend' | 'smtp' | 'none';
+  preferredProvider: string;
+  configured: boolean;
+  hasBrevoKey: boolean;
+  hasResendKey: boolean;
+  hasSmtpPass: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpFrom: string;
+  smtpReplyTo: string;
+}
+
+interface OwnerMessengersConfig {
+  telegram: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
+  max: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
+  vk: {
+    configured: boolean;
+    publicHandle: string;
+    groupId: string;
+    hasConfirmationCode: boolean;
+    hasCallbackSecret: boolean;
+  };
+}
+
+interface OwnerIntegrationsStatus {
+  email: OwnerEmailConfig;
+  messengers: OwnerMessengersConfig;
 }
 
 interface TeamDetail {
@@ -139,6 +175,59 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [linkDraft, setLinkDraft] = useState<LinkDraft | null>(null);
   const [messengerBusy, setMessengerBusy] = useState<string | null>(null);
 
+  const [ownerIntStatus, setOwnerIntStatus] = useState<OwnerIntegrationsStatus | null>(null);
+  const [ownerIntTab, setOwnerIntTab] = useState<'bots' | 'email'>('bots');
+  const [ownerIntSaving, setOwnerIntSaving] = useState(false);
+  const [ownerSyncingWebhooks, setOwnerSyncingWebhooks] = useState(false);
+  const [ownerTestingEmail, setOwnerTestingEmail] = useState(false);
+  const [webhookBaseUrl, setWebhookBaseUrl] = useState(() =>
+    typeof window !== 'undefined' ? window.location.origin : '',
+  );
+  const [webhookSyncResult, setWebhookSyncResult] = useState<Record<
+    string,
+    {ok: boolean; detail: string}
+  > | null>(null);
+
+  const [tgUsername, setTgUsername] = useState('');
+  const [tgToken, setTgToken] = useState('');
+  const [tgWebhookSecret, setTgWebhookSecret] = useState('');
+  const [maxUsername, setMaxUsername] = useState('');
+  const [maxToken, setMaxToken] = useState('');
+  const [maxWebhookSecret, setMaxWebhookSecret] = useState('');
+  const [vkScreenName, setVkScreenName] = useState('');
+  const [vkGroupId, setVkGroupId] = useState('');
+  const [vkToken, setVkToken] = useState('');
+  const [vkConfirmCode, setVkConfirmCode] = useState('');
+  const [vkCallbackSecret, setVkCallbackSecret] = useState('');
+
+  const [emailPreferredProvider, setEmailPreferredProvider] = useState('auto');
+  const [brevoKey, setBrevoKey] = useState('');
+  const [resendKey, setResendKey] = useState('');
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [smtpSecure, setSmtpSecure] = useState(false);
+  const [smtpUser, setSmtpUser] = useState('');
+  const [smtpPass, setSmtpPass] = useState('');
+  const [smtpFrom, setSmtpFrom] = useState('');
+  const [smtpReplyTo, setSmtpReplyTo] = useState('');
+  const [testEmailTo, setTestEmailTo] = useState(user?.email || '');
+
+  const hydrateOwnerForm = (data: OwnerIntegrationsStatus) => {
+    setOwnerIntStatus(data);
+    setTgUsername(data.messengers.telegram.publicHandle || '');
+    setMaxUsername(data.messengers.max.publicHandle || '');
+    setVkScreenName(data.messengers.vk.publicHandle || '');
+    setVkGroupId(data.messengers.vk.groupId || '');
+
+    setEmailPreferredProvider(data.email.preferredProvider || 'auto');
+    setSmtpHost(data.email.smtpHost || '');
+    setSmtpPort(String(data.email.smtpPort || 587));
+    setSmtpSecure(Boolean(data.email.smtpSecure));
+    setSmtpUser(data.email.smtpUser || '');
+    setSmtpFrom(data.email.smtpFrom || '');
+    setSmtpReplyTo(data.email.smtpReplyTo || '');
+  };
+
   const loadCabinet = async () => {
     if (!user) return;
     try {
@@ -161,6 +250,17 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       if (msgRes) {
         setMessengerProviders(msgRes.providers);
         setMessengerLinks(msgRes.links || []);
+      }
+
+      if (meRes.globalRoles.some((r) => r.role_code === 'owner')) {
+        const ownerRes = await apiRequest<OwnerIntegrationsStatus>(
+          '/admin/integrations/status',
+        ).catch(() => null);
+        if (ownerRes) {
+          hydrateOwnerForm(ownerRes);
+        }
+      } else {
+        setOwnerIntStatus(null);
       }
 
       const teamsMap: Record<number, TeamDetail> = {};
@@ -365,6 +465,175 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       setMessengerBusy(null);
     }
   };
+
+  const handleSaveOwnerBots = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setOwnerIntSaving(true);
+    try {
+      const res = await apiRequest<{ok: boolean; messengers: OwnerMessengersConfig}>(
+        '/admin/integrations/messengers',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            telegram: {
+              username: tgUsername,
+              ...(tgToken.trim() ? {token: tgToken.trim()} : {}),
+              ...(tgWebhookSecret.trim() ? {webhookSecret: tgWebhookSecret.trim()} : {}),
+            },
+            max: {
+              username: maxUsername,
+              ...(maxToken.trim() ? {token: maxToken.trim()} : {}),
+              ...(maxWebhookSecret.trim() ? {webhookSecret: maxWebhookSecret.trim()} : {}),
+            },
+            vk: {
+              screenName: vkScreenName,
+              groupId: vkGroupId,
+              ...(vkToken.trim() ? {token: vkToken.trim()} : {}),
+              ...(vkConfirmCode.trim() ? {confirmationCode: vkConfirmCode.trim()} : {}),
+              ...(vkCallbackSecret.trim() ? {callbackSecret: vkCallbackSecret.trim()} : {}),
+            },
+          }),
+        },
+      );
+      setTgToken('');
+      setTgWebhookSecret('');
+      setMaxToken('');
+      setMaxWebhookSecret('');
+      setVkToken('');
+      setVkConfirmCode('');
+      setVkCallbackSecret('');
+      if (ownerIntStatus) {
+        setOwnerIntStatus({...ownerIntStatus, messengers: res.messengers});
+      }
+      setFeedback(t.cabinet.ownerIntBotsSaved);
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerIntSaving(false);
+    }
+  };
+
+  const handleClearOwnerBotSecret = async (
+    payload: Record<string, Record<string, boolean>>,
+  ) => {
+    setError(null);
+    setFeedback(null);
+    setOwnerIntSaving(true);
+    try {
+      await apiRequest('/admin/integrations/messengers', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      setFeedback(t.cabinet.ownerIntBotsSaved);
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerIntSaving(false);
+    }
+  };
+
+  const handleSyncWebhooks = async () => {
+    setError(null);
+    setFeedback(null);
+    setOwnerSyncingWebhooks(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        result: Record<string, {ok: boolean; detail: string}>;
+      }>('/admin/integrations/sync-webhooks', {
+        method: 'POST',
+        body: JSON.stringify({baseUrl: webhookBaseUrl}),
+      });
+      setWebhookSyncResult(res.result);
+      setFeedback(t.cabinet.ownerIntSyncDone);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerSyncingWebhooks(false);
+    }
+  };
+
+  const handleSaveOwnerEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setFeedback(null);
+    setOwnerIntSaving(true);
+    try {
+      const res = await apiRequest<{ok: boolean; email: OwnerEmailConfig}>(
+        '/admin/integrations/email',
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            preferredProvider: emailPreferredProvider,
+            ...(brevoKey.trim() ? {brevoApiKey: brevoKey.trim()} : {}),
+            ...(resendKey.trim() ? {resendApiKey: resendKey.trim()} : {}),
+            smtpHost,
+            smtpPort: Number(smtpPort || 587),
+            smtpSecure,
+            smtpUser,
+            ...(smtpPass.trim() ? {smtpPass: smtpPass.trim()} : {}),
+            smtpFrom,
+            smtpReplyTo,
+          }),
+        },
+      );
+      setBrevoKey('');
+      setResendKey('');
+      setSmtpPass('');
+      if (ownerIntStatus) {
+        setOwnerIntStatus({...ownerIntStatus, email: res.email});
+      }
+      setFeedback(t.cabinet.ownerIntEmailSaved);
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerIntSaving(false);
+    }
+  };
+
+  const handleClearOwnerEmailSecret = async (
+    flag: 'clearBrevoKey' | 'clearResendKey' | 'clearSmtpPass',
+  ) => {
+    setError(null);
+    setFeedback(null);
+    setOwnerIntSaving(true);
+    try {
+      await apiRequest('/admin/integrations/email', {
+        method: 'PUT',
+        body: JSON.stringify({[flag]: true}),
+      });
+      setFeedback(t.cabinet.ownerIntEmailSaved);
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerIntSaving(false);
+    }
+  };
+
+  const handleSendOwnerTestEmail = async () => {
+    setError(null);
+    setFeedback(null);
+    setOwnerTestingEmail(true);
+    try {
+      const res = await apiRequest<{ok: boolean; to: string}>('/admin/integrations/test-email', {
+        method: 'POST',
+        body: JSON.stringify({to: testEmailTo || user.email}),
+      });
+      setFeedback(`${t.cabinet.ownerIntTestEmailSent} ${res.to}`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerTestingEmail(false);
+    }
+  };
+
+  const isOwner = Boolean(roles?.globalRoles.some((r) => r.role_code === 'owner'));
 
   const canCreateEvent = Boolean(
     roles &&
@@ -765,6 +1034,660 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           {t.cabinet.messengerBotCommandsHint}
         </div>
       </Card>
+
+      {isOwner && ownerIntStatus && (
+        <Card variant="framed" className="p-6 space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Settings className="h-4 w-4 text-brand shrink-0" />
+                <h2 className="font-display text-base font-bold text-foreground">
+                  {t.cabinet.ownerIntTitle}
+                </h2>
+              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground max-w-3xl">
+                {t.cabinet.ownerIntDesc}
+              </p>
+            </div>
+            <TabsList className="w-full lg:w-auto shrink-0">
+              <TabsTrigger
+                active={ownerIntTab === 'bots'}
+                onClick={() => setOwnerIntTab('bots')}
+                className="flex-1 lg:flex-initial whitespace-nowrap"
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                {t.cabinet.ownerIntTabBots}
+              </TabsTrigger>
+              <TabsTrigger
+                active={ownerIntTab === 'email'}
+                onClick={() => setOwnerIntTab('email')}
+                className="flex-1 lg:flex-initial whitespace-nowrap"
+              >
+                <Server className="h-3.5 w-3.5" />
+                {t.cabinet.ownerIntTabEmail}
+              </TabsTrigger>
+            </TabsList>
+          </div>
+
+          {ownerIntTab === 'bots' ? (
+            <form onSubmit={handleSaveOwnerBots} className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <div className="rounded-xl border border-border bg-muted/30 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-foreground">
+                      {t.cabinet.messengerTelegram}
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        ownerIntStatus.messengers.telegram.configured
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {ownerIntStatus.messengers.telegram.configured
+                        ? t.cabinet.ownerIntConfigured
+                        : t.cabinet.ownerIntNotConfigured}
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntTgUsername}
+                    </label>
+                    <Input
+                      type="text"
+                      value={tgUsername}
+                      onChange={(e) => setTgUsername(e.target.value)}
+                      placeholder="PlaceFest_bot"
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntTgToken}
+                      </label>
+                      {ownerIntStatus.messengers.telegram.configured && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() =>
+                            handleClearOwnerBotSecret({telegram: {clearToken: true}})
+                          }
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={tgToken}
+                      onChange={(e) => setTgToken(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.messengers.telegram.configured
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntWebhookSecret}
+                      </label>
+                      {ownerIntStatus.messengers.telegram.hasWebhookSecret && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() =>
+                            handleClearOwnerBotSecret({telegram: {clearWebhookSecret: true}})
+                          }
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={tgWebhookSecret}
+                      onChange={(e) => setTgWebhookSecret(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.messengers.telegram.hasWebhookSecret
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-border bg-muted/30 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-foreground">
+                      {t.cabinet.messengerMax}
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        ownerIntStatus.messengers.max.configured
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {ownerIntStatus.messengers.max.configured
+                        ? t.cabinet.ownerIntConfigured
+                        : t.cabinet.ownerIntNotConfigured}
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntMaxUsername}
+                    </label>
+                    <Input
+                      type="text"
+                      value={maxUsername}
+                      onChange={(e) => setMaxUsername(e.target.value)}
+                      placeholder="placefest_bot"
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntMaxToken}
+                      </label>
+                      {ownerIntStatus.messengers.max.configured && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() => handleClearOwnerBotSecret({max: {clearToken: true}})}
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={maxToken}
+                      onChange={(e) => setMaxToken(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.messengers.max.configured
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntWebhookSecret}
+                      </label>
+                      {ownerIntStatus.messengers.max.hasWebhookSecret && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() =>
+                            handleClearOwnerBotSecret({max: {clearWebhookSecret: true}})
+                          }
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={maxWebhookSecret}
+                      onChange={(e) => setMaxWebhookSecret(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.messengers.max.hasWebhookSecret
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-border bg-muted/30 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-foreground">
+                      {t.cabinet.messengerVk}
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        ownerIntStatus.messengers.vk.configured
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {ownerIntStatus.messengers.vk.configured
+                        ? t.cabinet.ownerIntConfigured
+                        : t.cabinet.ownerIntNotConfigured}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntVkScreenName}
+                      </label>
+                      <Input
+                        type="text"
+                        value={vkScreenName}
+                        onChange={(e) => setVkScreenName(e.target.value)}
+                        placeholder="placefest"
+                        className="text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntVkGroupId}
+                      </label>
+                      <Input
+                        type="text"
+                        value={vkGroupId}
+                        onChange={(e) => setVkGroupId(e.target.value)}
+                        placeholder="123456789"
+                        className="text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntVkToken}
+                      </label>
+                      {ownerIntStatus.messengers.vk.configured && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() => handleClearOwnerBotSecret({vk: {clearToken: true}})}
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={vkToken}
+                      onChange={(e) => setVkToken(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.messengers.vk.configured
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <label className="block text-[11px] font-medium text-muted-foreground truncate">
+                          {t.cabinet.ownerIntVkConfirm}
+                        </label>
+                        {ownerIntStatus.messengers.vk.hasConfirmationCode && (
+                          <button
+                            type="button"
+                            disabled={ownerIntSaving}
+                            onClick={() =>
+                              handleClearOwnerBotSecret({vk: {clearConfirmationCode: true}})
+                            }
+                            className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer shrink-0"
+                          >
+                            {t.cabinet.ownerIntClearSecretBtn}
+                          </button>
+                        )}
+                      </div>
+                      <Input
+                        type="password"
+                        autoComplete="off"
+                        value={vkConfirmCode}
+                        onChange={(e) => setVkConfirmCode(e.target.value)}
+                        placeholder={
+                          ownerIntStatus.messengers.vk.hasConfirmationCode
+                            ? t.cabinet.ownerIntSecretSavedHint
+                            : t.cabinet.ownerIntEnterTokenPlaceholder
+                        }
+                        className="text-xs font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <label className="block text-[11px] font-medium text-muted-foreground truncate">
+                          {t.cabinet.ownerIntVkSecret}
+                        </label>
+                        {ownerIntStatus.messengers.vk.hasCallbackSecret && (
+                          <button
+                            type="button"
+                            disabled={ownerIntSaving}
+                            onClick={() =>
+                              handleClearOwnerBotSecret({vk: {clearCallbackSecret: true}})
+                            }
+                            className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer shrink-0"
+                          >
+                            {t.cabinet.ownerIntClearSecretBtn}
+                          </button>
+                        )}
+                      </div>
+                      <Input
+                        type="password"
+                        autoComplete="off"
+                        value={vkCallbackSecret}
+                        onChange={(e) => setVkCallbackSecret(e.target.value)}
+                        placeholder={
+                          ownerIntStatus.messengers.vk.hasCallbackSecret
+                            ? t.cabinet.ownerIntSecretSavedHint
+                            : t.cabinet.ownerIntEnterTokenPlaceholder
+                        }
+                        className="text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <Button type="submit" disabled={ownerIntSaving} className="whitespace-nowrap">
+                  <CheckCircle2 className="h-4 w-4" />
+                  {ownerIntSaving ? t.cabinet.ownerIntSavingBtn : t.cabinet.ownerIntSaveBotsBtn}
+                </Button>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-2.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                  <Globe className="h-3.5 w-3.5 text-brand shrink-0" />
+                  {t.cabinet.ownerIntWebhookSyncTitle}
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {t.cabinet.ownerIntWebhookSyncHint}
+                </p>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    type="url"
+                    value={webhookBaseUrl}
+                    onChange={(e) => setWebhookBaseUrl(e.target.value)}
+                    placeholder="https://portal.example.ru"
+                    className="text-xs font-mono flex-1"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={ownerSyncingWebhooks}
+                    onClick={handleSyncWebhooks}
+                    className="shrink-0 whitespace-nowrap"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {t.cabinet.ownerIntSyncWebhooksBtn}
+                  </Button>
+                </div>
+                {webhookSyncResult && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                    {Object.entries(webhookSyncResult).map(([prov, res]) => (
+                      <div
+                        key={prov}
+                        className="rounded-lg border border-border bg-background/60 px-3 py-2 text-[11px]"
+                      >
+                        <div className="font-mono font-bold uppercase text-foreground">
+                          {prov}: {res.ok ? 'OK' : '—'}
+                        </div>
+                        <div className="text-muted-foreground break-words mt-0.5">{res.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleSaveOwnerEmail} className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntEmailProviderLabel}
+                    </label>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        ownerIntStatus.email.configured
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {ownerIntStatus.email.configured
+                        ? ownerIntStatus.email.activeProvider.toUpperCase()
+                        : t.cabinet.ownerIntNotConfigured}
+                    </span>
+                  </div>
+                  <Select
+                    value={emailPreferredProvider}
+                    onChange={(e) => setEmailPreferredProvider(e.target.value)}
+                    className="text-xs"
+                  >
+                    <option value="auto">{t.cabinet.ownerIntEmailProviderAuto}</option>
+                    <option value="brevo">{t.cabinet.ownerIntEmailProviderBrevo}</option>
+                    <option value="resend">{t.cabinet.ownerIntEmailProviderResend}</option>
+                    <option value="smtp">{t.cabinet.ownerIntEmailProviderSmtp}</option>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-muted-foreground">
+                    {t.cabinet.ownerIntSmtpFrom}
+                  </label>
+                  <Input
+                    type="text"
+                    value={smtpFrom}
+                    onChange={(e) => setSmtpFrom(e.target.value)}
+                    placeholder="PlaceFest <noreply@placefest.ru>"
+                    className="text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntBrevoKey}
+                    </label>
+                    {ownerIntStatus.email.hasBrevoKey && (
+                      <button
+                        type="button"
+                        disabled={ownerIntSaving}
+                        onClick={() => handleClearOwnerEmailSecret('clearBrevoKey')}
+                        className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                      >
+                        {t.cabinet.ownerIntClearSecretBtn}
+                      </button>
+                    )}
+                  </div>
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    value={brevoKey}
+                    onChange={(e) => setBrevoKey(e.target.value)}
+                    placeholder={
+                      ownerIntStatus.email.hasBrevoKey
+                        ? t.cabinet.ownerIntSecretSavedHint
+                        : t.cabinet.ownerIntEnterTokenPlaceholder
+                    }
+                    className="text-xs font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntResendKey}
+                    </label>
+                    {ownerIntStatus.email.hasResendKey && (
+                      <button
+                        type="button"
+                        disabled={ownerIntSaving}
+                        onClick={() => handleClearOwnerEmailSecret('clearResendKey')}
+                        className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                      >
+                        {t.cabinet.ownerIntClearSecretBtn}
+                      </button>
+                    )}
+                  </div>
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    value={resendKey}
+                    onChange={(e) => setResendKey(e.target.value)}
+                    placeholder={
+                      ownerIntStatus.email.hasResendKey
+                        ? t.cabinet.ownerIntSecretSavedHint
+                        : t.cabinet.ownerIntEnterTokenPlaceholder
+                    }
+                    className="text-xs font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-muted-foreground">
+                    {t.cabinet.ownerIntSmtpReplyTo}
+                  </label>
+                  <Input
+                    type="email"
+                    value={smtpReplyTo}
+                    onChange={(e) => setSmtpReplyTo(e.target.value)}
+                    placeholder="support@placefest.ru"
+                    className="text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/25 p-4 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntSmtpHost}
+                    </label>
+                    <Input
+                      type="text"
+                      value={smtpHost}
+                      onChange={(e) => setSmtpHost(e.target.value)}
+                      placeholder="smtp.yandex.ru"
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntSmtpPort}
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={smtpPort}
+                      onChange={(e) => setSmtpPort(e.target.value)}
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="flex items-end pb-2">
+                    <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={smtpSecure}
+                        onChange={(e) => setSmtpSecure(e.target.checked)}
+                        className="h-4 w-4 accent-primary rounded"
+                      />
+                      <span>{t.cabinet.ownerIntSmtpSecure}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntSmtpUser}
+                    </label>
+                    <Input
+                      type="text"
+                      value={smtpUser}
+                      onChange={(e) => setSmtpUser(e.target.value)}
+                      placeholder="noreply@yourdomain.ru"
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntSmtpPass}
+                      </label>
+                      {ownerIntStatus.email.hasSmtpPass && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() => handleClearOwnerEmailSecret('clearSmtpPass')}
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={smtpPass}
+                      onChange={(e) => setSmtpPass(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.email.hasSmtpPass
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <Button type="submit" disabled={ownerIntSaving} className="whitespace-nowrap">
+                  <CheckCircle2 className="h-4 w-4" />
+                  {ownerIntSaving ? t.cabinet.ownerIntSavingBtn : t.cabinet.ownerIntSaveEmailBtn}
+                </Button>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                  <Mail className="h-3.5 w-3.5 text-brand shrink-0" />
+                  {t.cabinet.ownerIntTestEmailTitle}
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Input
+                    type="email"
+                    value={testEmailTo}
+                    onChange={(e) => setTestEmailTo(e.target.value)}
+                    placeholder={user.email}
+                    className="text-xs font-mono flex-1"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={ownerTestingEmail || !ownerIntStatus.email.configured}
+                    onClick={handleSendOwnerTestEmail}
+                    className="shrink-0 whitespace-nowrap"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {t.cabinet.ownerIntTestEmailBtn}
+                  </Button>
+                </div>
+              </div>
+            </form>
+          )}
+        </Card>
+      )}
 
       <Card variant="framed" className="p-6">
         <div className="flex items-center gap-2">

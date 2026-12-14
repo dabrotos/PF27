@@ -16,16 +16,24 @@ import {
   verifyToken,
   verifyTwoFaPendingToken,
 } from './auth.ts';
-import {assignUserRole, dbAll, dbGet, dbRun} from './db.ts';
-import {getActiveEmailProvider, isSmtpConfigured, sendMailIfConfigured} from './mailer.ts';
+import {assignUserRole, dbAll, dbGet, dbRun, updateEnvVariables} from './db.ts';
+import {
+  getActiveEmailProvider,
+  getEmailConfigDetails,
+  isSmtpConfigured,
+  resetSmtpTransporterCache,
+  sendMailIfConfigured,
+} from './mailer.ts';
 import {
   createMessengerLinkToken,
   consumeMessengerLinkToken,
   dispatchEventPushToUser,
   extractLinkTokenFromText,
   formatUserAppliedEventsSummary,
+  getMessengerAdminDetails,
   getMessengerConfigStatus,
   handleTelegramUpdate,
+  restartTelegramBotPolling,
   safeTimingEquals,
   sendMessengerMessage,
   syncMessengerWebhooks,
@@ -7837,11 +7845,254 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
       res.json({
-        email: {
-          provider: getActiveEmailProvider(),
-          configured: isSmtpConfigured(),
-        },
-        messengers: getMessengerConfigStatus(),
+        email: getEmailConfigDetails(),
+        messengers: getMessengerAdminDetails(),
+      });
+    }),
+  );
+
+  app.put(
+    `${apiPrefix}/admin/integrations/messengers`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+
+      const body = req.body as {
+        telegram?: {
+          username?: string;
+          token?: string;
+          clearToken?: boolean;
+          webhookSecret?: string;
+          clearWebhookSecret?: boolean;
+        };
+        max?: {
+          username?: string;
+          token?: string;
+          clearToken?: boolean;
+          webhookSecret?: string;
+          clearWebhookSecret?: boolean;
+        };
+        vk?: {
+          screenName?: string;
+          groupId?: string;
+          token?: string;
+          clearToken?: boolean;
+          confirmationCode?: string;
+          clearConfirmationCode?: boolean;
+          callbackSecret?: string;
+          clearCallbackSecret?: boolean;
+        };
+      };
+
+      const sanitizeHandle = (raw: string | undefined): string =>
+        (raw || '').trim().replace(/^@/, '');
+
+      const validateHandle = (val: string, label: string): boolean => {
+        if (!val) return true;
+        return /^[a-zA-Z0-9_.-]{2,80}$/.test(val);
+      };
+
+      const tgHandle = body.telegram ? sanitizeHandle(body.telegram.username) : undefined;
+      const maxHandle = body.max ? sanitizeHandle(body.max.username) : undefined;
+      const vkHandle = body.vk ? sanitizeHandle(body.vk.screenName) : undefined;
+
+      if (
+        (tgHandle !== undefined && !validateHandle(tgHandle, 'Telegram')) ||
+        (maxHandle !== undefined && !validateHandle(maxHandle, 'MAX')) ||
+        (vkHandle !== undefined && !validateHandle(vkHandle, 'VK'))
+      ) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Имя бота / сообщества должно содержать только латиницу, цифры, «_», «.» или «-»',
+        });
+        return;
+      }
+
+      const updates: Record<string, string | null | undefined> = {};
+
+      if (body.telegram) {
+        if (tgHandle !== undefined) updates.TELEGRAM_BOT_USERNAME = tgHandle || null;
+        if (body.telegram.clearToken) {
+          updates.TELEGRAM_BOT_TOKEN = null;
+        } else if (body.telegram.token && body.telegram.token.trim()) {
+          updates.TELEGRAM_BOT_TOKEN = body.telegram.token.trim();
+        }
+        if (body.telegram.clearWebhookSecret) {
+          updates.TELEGRAM_WEBHOOK_SECRET = null;
+        } else if (body.telegram.webhookSecret && body.telegram.webhookSecret.trim()) {
+          updates.TELEGRAM_WEBHOOK_SECRET = body.telegram.webhookSecret.trim();
+        }
+      }
+
+      if (body.max) {
+        if (maxHandle !== undefined) updates.MAX_BOT_USERNAME = maxHandle || null;
+        if (body.max.clearToken) {
+          updates.MAX_BOT_TOKEN = null;
+        } else if (body.max.token && body.max.token.trim()) {
+          updates.MAX_BOT_TOKEN = body.max.token.trim();
+        }
+        if (body.max.clearWebhookSecret) {
+          updates.MAX_WEBHOOK_SECRET = null;
+        } else if (body.max.webhookSecret && body.max.webhookSecret.trim()) {
+          updates.MAX_WEBHOOK_SECRET = body.max.webhookSecret.trim();
+        }
+      }
+
+      if (body.vk) {
+        if (vkHandle !== undefined) updates.VK_GROUP_SCREEN_NAME = vkHandle || null;
+        if (body.vk.groupId !== undefined) {
+          const cleanGroupId = body.vk.groupId.trim();
+          if (cleanGroupId && !/^\d{1,20}$/.test(cleanGroupId)) {
+            res.status(400).json({
+              code: 'VALIDATION_ERROR',
+              message: 'ID сообщества VK должен состоять только из цифр',
+            });
+            return;
+          }
+          updates.VK_GROUP_ID = cleanGroupId || null;
+        }
+        if (body.vk.clearToken) {
+          updates.VK_BOT_TOKEN = null;
+        } else if (body.vk.token && body.vk.token.trim()) {
+          updates.VK_BOT_TOKEN = body.vk.token.trim();
+        }
+        if (body.vk.clearConfirmationCode) {
+          updates.VK_CONFIRMATION_CODE = null;
+        } else if (body.vk.confirmationCode && body.vk.confirmationCode.trim()) {
+          updates.VK_CONFIRMATION_CODE = body.vk.confirmationCode.trim();
+        }
+        if (body.vk.clearCallbackSecret) {
+          updates.VK_CALLBACK_SECRET = null;
+        } else if (body.vk.callbackSecret && body.vk.callbackSecret.trim()) {
+          updates.VK_CALLBACK_SECRET = body.vk.callbackSecret.trim();
+        }
+      }
+
+      try {
+        updateEnvVariables(updates);
+      } catch (err) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: err instanceof Error ? err.message : 'Некорректные параметры',
+        });
+        return;
+      }
+
+      restartTelegramBotPolling();
+
+      res.json({
+        ok: true,
+        messengers: getMessengerAdminDetails(),
+      });
+    }),
+  );
+
+  app.put(
+    `${apiPrefix}/admin/integrations/email`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+
+      const body = req.body as {
+        preferredProvider?: string;
+        brevoApiKey?: string;
+        clearBrevoKey?: boolean;
+        resendApiKey?: string;
+        clearResendKey?: boolean;
+        smtpHost?: string;
+        smtpPort?: number | string;
+        smtpSecure?: boolean;
+        smtpUser?: string;
+        smtpPass?: string;
+        clearSmtpPass?: boolean;
+        smtpFrom?: string;
+        smtpReplyTo?: string;
+      };
+
+      const updates: Record<string, string | null | undefined> = {};
+
+      if (body.preferredProvider !== undefined) {
+        const pref = body.preferredProvider.trim().toLowerCase();
+        if (!['auto', 'brevo', 'resend', 'smtp'].includes(pref)) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Неизвестный почтовый провайдер'});
+          return;
+        }
+        updates.EMAIL_PROVIDER = pref === 'auto' ? null : pref;
+      }
+
+      if (body.clearBrevoKey) {
+        updates.BREVO_API_KEY = null;
+      } else if (body.brevoApiKey && body.brevoApiKey.trim()) {
+        updates.BREVO_API_KEY = body.brevoApiKey.trim();
+      }
+
+      if (body.clearResendKey) {
+        updates.RESEND_API_KEY = null;
+      } else if (body.resendApiKey && body.resendApiKey.trim()) {
+        updates.RESEND_API_KEY = body.resendApiKey.trim();
+      }
+
+      if (body.smtpHost !== undefined) {
+        updates.SMTP_HOST = body.smtpHost.trim() || null;
+      }
+      if (body.smtpPort !== undefined) {
+        const p = Number(body.smtpPort || 587);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Порт SMTP должен быть от 1 до 65535'});
+          return;
+        }
+        updates.SMTP_PORT = String(p);
+      }
+      if (body.smtpSecure !== undefined) {
+        updates.SMTP_SECURE = body.smtpSecure ? 'true' : 'false';
+      }
+      if (body.smtpUser !== undefined) {
+        updates.SMTP_USER = body.smtpUser.trim() || null;
+      }
+      if (body.clearSmtpPass) {
+        updates.SMTP_PASS = null;
+      } else if (body.smtpPass && body.smtpPass.trim()) {
+        updates.SMTP_PASS = body.smtpPass.trim();
+      }
+
+      if (body.smtpFrom !== undefined) {
+        const cleanFrom = body.smtpFrom.trim();
+        if (cleanFrom && !cleanFrom.includes('@')) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректный адрес отправителя (SMTP_FROM)'});
+          return;
+        }
+        updates.SMTP_FROM = cleanFrom || null;
+      }
+      if (body.smtpReplyTo !== undefined) {
+        const cleanReply = body.smtpReplyTo.trim();
+        if (cleanReply && !cleanReply.includes('@')) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректный Reply-To email'});
+          return;
+        }
+        updates.SMTP_REPLY_TO = cleanReply || null;
+      }
+
+      try {
+        updateEnvVariables(updates);
+      } catch (err) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: err instanceof Error ? err.message : 'Некорректные настройки почты',
+        });
+        return;
+      }
+
+      resetSmtpTransporterCache();
+
+      res.json({
+        ok: true,
+        email: getEmailConfigDetails(),
       });
     }),
   );
