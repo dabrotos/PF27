@@ -25,10 +25,12 @@ import {
   extractLinkTokenFromText,
   formatUserAppliedEventsSummary,
   getMessengerConfigStatus,
+  handleTelegramUpdate,
   safeTimingEquals,
   sendMessengerMessage,
   syncMessengerWebhooks,
   type MessengerProvider,
+  type TelegramUpdate,
 } from './messengers.ts';
 import {
   getAllUserRolesWithScope,
@@ -7629,67 +7631,7 @@ export function registerApiRoutes(app: Express): void {
         }
       }
 
-      const update = req.body as {
-        message?: {
-          chat?: {id?: number | string};
-          from?: {username?: string; first_name?: string};
-          text?: string;
-        };
-      };
-      const msg = update?.message;
-      const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id) : '';
-      const text = (msg?.text || '').trim();
-      const username = msg?.from?.username || msg?.from?.first_name || null;
-
-      if (chatId) {
-        const lower = text.toLowerCase();
-        if (lower === '/myevents' || lower === 'заявки' || lower === '/events') {
-          const summary = await formatUserAppliedEventsSummary('telegram', chatId);
-          await sendMessengerMessage('telegram', chatId, summary);
-        } else if (lower === '/stop' || lower === '/unsubscribe') {
-          await dbRun(
-            `UPDATE user_messenger_links SET enabled = 0, updated_at = datetime('now')
-             WHERE provider = 'telegram' AND external_chat_id = ?`,
-            chatId,
-          );
-          await sendMessengerMessage(
-            'telegram',
-            chatId,
-            'Push-уведомления PlaceFest в Telegram отключены. Включить обратно можно в личном кабинете.',
-          );
-        } else {
-          const token = extractLinkTokenFromText(text);
-          if (token) {
-            const linked = await consumeMessengerLinkToken({
-              provider: 'telegram',
-              token,
-              externalChatId: chatId,
-              externalUsername: username,
-            });
-            if (linked.ok) {
-              const summary = await formatUserAppliedEventsSummary('telegram', chatId);
-              await sendMessengerMessage(
-                'telegram',
-                chatId,
-                `Аккаунт PlaceFest (${linked.fullName}) успешно привязан к Telegram! Вы будете получать push-уведомления по вашим заявкам и мероприятиям.\n\n${summary}\n\nКоманды: /myevents — список заявок, /stop — отключить пуши.`,
-              );
-            } else {
-              await sendMessengerMessage(
-                'telegram',
-                chatId,
-                'Код привязки недействителен или истёк. Создайте новый код в личном кабинете PlaceFest.',
-              );
-            }
-          } else if (lower.startsWith('/start')) {
-            await sendMessengerMessage(
-              'telegram',
-              chatId,
-              'Привет! Чтобы получать уведомления по мероприятиям PlaceFest, откройте личный кабинет, нажмите «Привязать Telegram» и отправьте сюда полученный код вида PF-XXXXXXXXXX.',
-            );
-          }
-        }
-      }
-
+      await handleTelegramUpdate(req.body as TelegramUpdate);
       res.json({ok: true});
     }),
   );

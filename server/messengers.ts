@@ -424,3 +424,141 @@ export async function syncMessengerWebhooks(appBaseUrl: string): Promise<{
 
   return out;
 }
+
+export interface TelegramUpdate {
+  update_id?: number;
+  message?: {
+    chat?: {id?: number | string};
+    from?: {username?: string; first_name?: string};
+    text?: string;
+  };
+}
+
+export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
+  const msg = update?.message;
+  const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id) : '';
+  const text = (msg?.text || '').trim();
+  const username = msg?.from?.username || msg?.from?.first_name || null;
+
+  if (!chatId) return;
+
+  const lower = text.toLowerCase();
+  if (lower === '/myevents' || lower === 'заявки' || lower === '/events') {
+    const summary = await formatUserAppliedEventsSummary('telegram', chatId);
+    await sendMessengerMessage('telegram', chatId, summary);
+    return;
+  }
+
+  if (lower === '/stop' || lower === '/unsubscribe') {
+    await dbRun(
+      `UPDATE user_messenger_links SET enabled = 0, updated_at = datetime('now')
+       WHERE provider = 'telegram' AND external_chat_id = ?`,
+      chatId,
+    );
+    await sendMessengerMessage(
+      'telegram',
+      chatId,
+      'Push-уведомления PlaceFest в Telegram отключены. Включить обратно можно в личном кабинете.',
+    );
+    return;
+  }
+
+  const token = extractLinkTokenFromText(text);
+  if (token) {
+    const linked = await consumeMessengerLinkToken({
+      provider: 'telegram',
+      token,
+      externalChatId: chatId,
+      externalUsername: username,
+    });
+    if (linked.ok) {
+      const summary = await formatUserAppliedEventsSummary('telegram', chatId);
+      await sendMessengerMessage(
+        'telegram',
+        chatId,
+        `Аккаунт PlaceFest (${linked.fullName}) успешно привязан к Telegram! Вы будете получать push-уведомления по вашим заявкам и мероприятиям.\n\n${summary}\n\nКоманды: /myevents — список заявок, /stop — отключить пуши.`,
+      );
+    } else {
+      await sendMessengerMessage(
+        'telegram',
+        chatId,
+        'Код привязки недействителен или истёк. Создайте новый код в личном кабинете PlaceFest.',
+      );
+    }
+    return;
+  }
+
+  if (lower.startsWith('/start')) {
+    await sendMessengerMessage(
+      'telegram',
+      chatId,
+      'Привет! Чтобы получать уведомления по мероприятиям PlaceFest, откройте личный кабинет, нажмите «Получить код привязки» в блоке Telegram и отправьте сюда полученный код вида PF-XXXXXXXXXX.',
+    );
+  }
+}
+
+let telegramPollingStarted = false;
+
+export function startTelegramBotPolling(): void {
+  if (telegramPollingStarted) return;
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken || process.env.TELEGRAM_POLLING === 'false') return;
+  telegramPollingStarted = true;
+
+  void (async () => {
+    try {
+      const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
+        signal: AbortSignal.timeout(8_000),
+      });
+      const infoJson = (await infoRes.json().catch(() => null)) as {
+        ok?: boolean;
+        result?: {url?: string};
+      } | null;
+      if (infoJson?.ok && infoJson.result?.url) {
+        return;
+      }
+    } catch {
+      // Proceed to polling attempt
+    }
+
+    let offset = 0;
+    while (telegramPollingStarted) {
+      try {
+        const params = new URLSearchParams({
+          offset: String(offset),
+          timeout: '20',
+          allowed_updates: JSON.stringify(['message']),
+        });
+        const res = await fetch(
+          `https://api.telegram.org/bot${botToken}/getUpdates?${params.toString()}`,
+          {signal: AbortSignal.timeout(25_000)},
+        );
+        if (res.status === 409) {
+          // A webhook was registered; stop polling to avoid conflict.
+          break;
+        }
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          result?: TelegramUpdate[];
+        } | null;
+        if (json?.ok && Array.isArray(json.result)) {
+          for (const upd of json.result) {
+            if (typeof upd.update_id === 'number' && upd.update_id >= offset) {
+              offset = upd.update_id + 1;
+            }
+            await handleTelegramUpdate(upd).catch((err) => {
+              console.error(
+                'Telegram update handler error:',
+                err instanceof Error ? err.message : String(err),
+              );
+            });
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 3_000));
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, 3_000));
+      }
+    }
+  })();
+}

@@ -5,6 +5,7 @@ import zlib from 'node:zlib';
 import dotenv from 'dotenv';
 import express, {type NextFunction, type Request, type Response} from 'express';
 import {initDatabase} from './server/db.ts';
+import {startTelegramBotPolling} from './server/messengers.ts';
 import {registerApiRoutes} from './server/routes.ts';
 import {seedDictionariesAndDemoData} from './server/seed.ts';
 
@@ -411,6 +412,7 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`PlaceFest server running on http://0.0.0.0:${port} (db: ${mode})`);
+    startTelegramBotPolling();
   });
 }
 
