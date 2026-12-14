@@ -101,6 +101,8 @@
     overscroll-behavior-x: none;
     scrollbar-gutter: stable;
     touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
 
   body {
@@ -409,10 +411,12 @@
 }
 
 /* Prevent iOS Safari / Mobile / PWA auto-zoom when focusing or typing into form fields */
-@media (max-width: 767px), (max-width: 1024px) and (pointer: coarse) {
+@media (max-width: 1024px), (pointer: coarse) {
   input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file'])::placeholder,
   select,
-  textarea {
+  textarea,
+  textarea::placeholder {
     font-size: 16px !important;
   }
 }
