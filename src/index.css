@@ -99,12 +99,14 @@
     font-family: var(--font-sans);
     scroll-behavior: smooth;
     overscroll-behavior-x: none;
+    scrollbar-gutter: stable;
+    touch-action: manipulation;
   }
 
   body {
     background-color: var(--background);
     color: var(--foreground);
-    overflow-x: hidden;
+    overflow-x: clip;
     overscroll-behavior-x: none;
     transition: background-color 220ms cubic-bezier(0.16, 1, 0.3, 1),
       color 220ms cubic-bezier(0.16, 1, 0.3, 1);
@@ -403,6 +405,15 @@
 
   .mesh-orb {
     filter: blur(50px);
+  }
+}
+
+/* Prevent iOS Safari / Mobile / PWA auto-zoom when focusing or typing into form fields */
+@media (max-width: 767px), (max-width: 1024px) and (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+  select,
+  textarea {
+    font-size: 16px !important;
   }
 }
 

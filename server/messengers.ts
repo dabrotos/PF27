@@ -26,15 +26,54 @@ function cleanHandle(raw: string | undefined): string | null {
   return /^[a-zA-Z0-9_.-]{2,80}$/.test(v) ? v : null;
 }
 
+let cachedTelegramMe: {token: string; username: string | null; checkedAt: number} | null = null;
+
+export async function ensureTelegramBotHandle(): Promise<string | null> {
+  const fromEnv = cleanHandle(process.env.TELEGRAM_BOT_USERNAME);
+  if (fromEnv) return fromEnv;
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken) return null;
+
+  if (
+    cachedTelegramMe &&
+    cachedTelegramMe.token === botToken &&
+    Date.now() - cachedTelegramMe.checkedAt < 10 * 60_000
+  ) {
+    return cachedTelegramMe.username;
+  }
+
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+      signal: AbortSignal.timeout(4_000),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: {username?: string};
+    } | null;
+    const uname = json?.ok ? cleanHandle(json.result?.username) : null;
+    cachedTelegramMe = {token: botToken, username: uname, checkedAt: Date.now()};
+    if (uname && !process.env.TELEGRAM_BOT_USERNAME) {
+      process.env.TELEGRAM_BOT_USERNAME = uname;
+    }
+    return uname;
+  } catch {
+    return cachedTelegramMe?.token === botToken ? cachedTelegramMe.username : null;
+  }
+}
+
 export function getMessengerConfigStatus(): Record<
   MessengerProvider,
   MessengerProviderConfigStatus
 > {
+  const tgCachedHandle =
+    cachedTelegramMe && cachedTelegramMe.token === (process.env.TELEGRAM_BOT_TOKEN || '').trim()
+      ? cachedTelegramMe.username
+      : null;
   return {
     telegram: {
       provider: 'telegram',
       configured: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
-      publicHandle: cleanHandle(process.env.TELEGRAM_BOT_USERNAME),
+      publicHandle: cleanHandle(process.env.TELEGRAM_BOT_USERNAME) || tgCachedHandle,
     },
     max: {
       provider: 'max',
@@ -77,13 +116,18 @@ export async function createMessengerLinkToken(
   userId: number,
   provider: MessengerProvider,
 ): Promise<{token: string; expiresAt: string; deepLinkUrl: string | null; command: string}> {
+  if (provider === 'telegram') {
+    await ensureTelegramBotHandle();
+  }
   const token = `PF-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
 
   await dbRun(
-    `DELETE FROM messenger_link_tokens WHERE user_id = ? AND provider = ? AND used_at IS NULL`,
+    `DELETE FROM messenger_link_tokens WHERE user_id = ? AND provider = ? AND (used_at IS NOT NULL OR expires_at < ?)`,
     userId,
     provider,
+    nowIso,
   );
   await dbRun(
     `INSERT INTO messenger_link_tokens (token, user_id, provider, expires_at)
@@ -93,6 +137,10 @@ export async function createMessengerLinkToken(
     provider,
     expiresAt,
   );
+
+  if (provider === 'telegram') {
+    startTelegramBotPolling();
+  }
 
   return {
     token,
@@ -350,7 +398,7 @@ export async function formatUserAppliedEventsSummary(
 
 export function extractLinkTokenFromText(rawText: string | undefined | null): string | null {
   if (!rawText) return null;
-  const match = rawText.toUpperCase().match(/\bPF-[A-F0-9]{10}\b/);
+  const match = rawText.toUpperCase().match(/PF-[A-F0-9]{10}/);
   return match ? match[0] : null;
 }
 
@@ -434,19 +482,22 @@ export interface TelegramUpdate {
   };
 }
 
-export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
+export async function handleTelegramUpdate(
+  update: TelegramUpdate,
+  opts?: {silentInvalidToken?: boolean},
+): Promise<'consumed' | 'unrecognized_token' | 'ignored'> {
   const msg = update?.message;
   const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id) : '';
   const text = (msg?.text || '').trim();
   const username = msg?.from?.username || msg?.from?.first_name || null;
 
-  if (!chatId) return;
+  if (!chatId) return 'ignored';
 
   const lower = text.toLowerCase();
   if (lower === '/myevents' || lower === 'заявки' || lower === '/events') {
     const summary = await formatUserAppliedEventsSummary('telegram', chatId);
     await sendMessengerMessage('telegram', chatId, summary);
-    return;
+    return 'consumed';
   }
 
   if (lower === '/stop' || lower === '/unsubscribe') {
@@ -460,7 +511,7 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       chatId,
       'Push-уведомления PlaceFest в Telegram отключены. Включить обратно можно в личном кабинете.',
     );
-    return;
+    return 'consumed';
   }
 
   const token = extractLinkTokenFromText(text);
@@ -478,14 +529,16 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
         chatId,
         `Аккаунт PlaceFest (${linked.fullName}) успешно привязан к Telegram! Вы будете получать push-уведомления по вашим заявкам и мероприятиям.\n\n${summary}\n\nКоманды: /myevents — список заявок, /stop — отключить пуши.`,
       );
-    } else {
+      return 'consumed';
+    }
+    if (!opts?.silentInvalidToken) {
       await sendMessengerMessage(
         'telegram',
         chatId,
         'Код привязки недействителен или истёк. Создайте новый код в личном кабинете PlaceFest.',
       );
     }
-    return;
+    return 'unrecognized_token';
   }
 
   if (lower.startsWith('/start')) {
@@ -494,7 +547,10 @@ export async function handleTelegramUpdate(update: TelegramUpdate): Promise<void
       chatId,
       'Привет! Чтобы получать уведомления по мероприятиям PlaceFest, откройте личный кабинет, нажмите «Получить код привязки» в блоке Telegram и отправьте сюда полученный код вида PF-XXXXXXXXXX.',
     );
+    return 'consumed';
   }
+
+  return 'ignored';
 }
 
 export function getMessengerAdminDetails(): {
@@ -508,10 +564,11 @@ export function getMessengerAdminDetails(): {
     hasCallbackSecret: boolean;
   };
 } {
+  const tgHandle = cleanHandle(process.env.TELEGRAM_BOT_USERNAME) || cachedTelegramMe?.username || '';
   return {
     telegram: {
       configured: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
-      publicHandle: cleanHandle(process.env.TELEGRAM_BOT_USERNAME) || '',
+      publicHandle: tgHandle,
       hasWebhookSecret: Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || '').trim()),
     },
     max: {
@@ -530,12 +587,77 @@ export function getMessengerAdminDetails(): {
 }
 
 let telegramPollingAbort: AbortController | null = null;
+let telegramLastOffset = 0;
+
+async function hasLocalTelegramActivity(): Promise<boolean> {
+  try {
+    const pending = await dbGet<{cnt: number}>(
+      `SELECT COUNT(*) AS cnt FROM messenger_link_tokens
+       WHERE provider = 'telegram' AND used_at IS NULL AND expires_at > ?`,
+      new Date().toISOString(),
+    );
+    if (Number(pending?.cnt || 0) > 0) return true;
+    const links = await dbGet<{cnt: number}>(
+      `SELECT COUNT(*) AS cnt FROM user_messenger_links WHERE provider = 'telegram'`,
+    );
+    return Number(links?.cnt || 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function flushPendingTelegramUpdatesForUser(userId: number): Promise<void> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken || process.env.TELEGRAM_POLLING === 'false') return;
+  try {
+    const pending = await dbGet<{cnt: number}>(
+      `SELECT COUNT(*) AS cnt FROM messenger_link_tokens
+       WHERE user_id = ? AND provider = 'telegram' AND used_at IS NULL AND expires_at > ?`,
+      userId,
+      new Date().toISOString(),
+    );
+    if (Number(pending?.cnt || 0) === 0) return;
+
+    const params = new URLSearchParams({
+      offset: String(telegramLastOffset),
+      timeout: '0',
+      allowed_updates: JSON.stringify(['message']),
+    });
+    const res = await fetch(
+      `https://api.telegram.org/bot${botToken}/getUpdates?${params.toString()}`,
+      {signal: AbortSignal.timeout(4_000)},
+    );
+    if (!res.ok) return;
+    const json = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: TelegramUpdate[];
+    } | null;
+    if (!json?.ok || !Array.isArray(json.result)) return;
+
+    const isDev = process.env.NODE_ENV !== 'production';
+    for (const upd of json.result) {
+      const outcome = await handleTelegramUpdate(upd, {silentInvalidToken: isDev}).catch(
+        () => 'ignored' as const,
+      );
+      if (
+        !(isDev && outcome === 'unrecognized_token') &&
+        typeof upd.update_id === 'number' &&
+        upd.update_id >= telegramLastOffset
+      ) {
+        telegramLastOffset = upd.update_id + 1;
+      }
+    }
+  } catch {
+    // Non-fatal; background poller or next refresh will pick it up
+  }
+}
 
 export function restartTelegramBotPolling(): void {
   if (telegramPollingAbort) {
     telegramPollingAbort.abort();
     telegramPollingAbort = null;
   }
+  cachedTelegramMe = null;
   startTelegramBotPolling();
 }
 
@@ -547,6 +669,8 @@ export function startTelegramBotPolling(): void {
   telegramPollingAbort = controller;
 
   void (async () => {
+    await ensureTelegramBotHandle();
+
     try {
       const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
@@ -563,36 +687,63 @@ export function startTelegramBotPolling(): void {
       if (controller.signal.aborted) return;
     }
 
-    let offset = 0;
+    const isDev = process.env.NODE_ENV !== 'production';
+
     while (!controller.signal.aborted) {
       try {
+        if (isDev && !(await hasLocalTelegramActivity())) {
+          await new Promise((r) => setTimeout(r, 4_000));
+          continue;
+        }
+
+        const pollTimeoutSec = isDev ? 2 : 15;
         const params = new URLSearchParams({
-          offset: String(offset),
-          timeout: '20',
+          offset: String(telegramLastOffset),
+          timeout: String(pollTimeoutSec),
           allowed_updates: JSON.stringify(['message']),
         });
         const res = await fetch(
           `https://api.telegram.org/bot${botToken}/getUpdates?${params.toString()}`,
-          {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)])},
+          {
+            signal: AbortSignal.any([
+              controller.signal,
+              AbortSignal.timeout((pollTimeoutSec + 6) * 1000),
+            ]),
+          },
         );
         if (res.status === 409) {
-          break;
+          await new Promise((r) => setTimeout(r, 4_000));
+          continue;
         }
         const json = (await res.json().catch(() => null)) as {
           ok?: boolean;
           result?: TelegramUpdate[];
         } | null;
         if (json?.ok && Array.isArray(json.result)) {
+          let blockedByForeignToken = false;
           for (const upd of json.result) {
-            if (typeof upd.update_id === 'number' && upd.update_id >= offset) {
-              offset = upd.update_id + 1;
+            const outcome = await handleTelegramUpdate(upd, {silentInvalidToken: isDev}).catch(
+              (err) => {
+                console.error(
+                  'Telegram update handler error:',
+                  err instanceof Error ? err.message : String(err),
+                );
+                return 'ignored' as const;
+              },
+            );
+            if (isDev && outcome === 'unrecognized_token') {
+              blockedByForeignToken = true;
+              break;
             }
-            await handleTelegramUpdate(upd).catch((err) => {
-              console.error(
-                'Telegram update handler error:',
-                err instanceof Error ? err.message : String(err),
-              );
-            });
+            if (
+              typeof upd.update_id === 'number' &&
+              upd.update_id >= telegramLastOffset
+            ) {
+              telegramLastOffset = upd.update_id + 1;
+            }
+          }
+          if (blockedByForeignToken) {
+            await new Promise((r) => setTimeout(r, 4_000));
           }
         } else {
           await new Promise((r) => setTimeout(r, 3_000));

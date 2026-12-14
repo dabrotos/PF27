@@ -61,8 +61,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   ].slice(0, 6) as Array<{id: AppView; label: string}>;
 
   return (
-    <header className="sticky top-4 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6">
-      <div className="liquid-glass flex h-14 items-center justify-between gap-1.5 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-2 sm:px-4 backdrop-blur-2xl">
+    <header className="pointer-events-none fixed top-0 inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] sm:pt-4">
+      <div className="pointer-events-auto liquid-glass flex h-14 items-center justify-between gap-1.5 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-2 sm:px-4 backdrop-blur-2xl">
         {/* Logo */}
         <button
           type="button"
@@ -118,7 +118,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               }}
               placeholder={t.nav.searchPlaceholder}
               aria-label={t.nav.searchAria}
-              className="h-9 w-32 xl:w-40 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all xl:focus:w-48 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
+              className="h-9 w-32 xl:w-40 rounded-full border border-slate-900/12 dark:border-white/25 bg-white/60 dark:bg-white/12 pl-8 pr-3 text-base md:text-xs text-foreground placeholder:text-muted-foreground/80 backdrop-blur-xl transition-all xl:focus:w-48 focus:border-primary focus:bg-white/85 dark:focus:bg-white/20 focus:outline-none"
             />
           </div>
 
@@ -205,7 +205,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   ];
 
   return (
-    <div className="pointer-events-none fixed bottom-3 inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 md:hidden">
+    <div className="pointer-events-none fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 md:hidden">
       <nav
         aria-label={t.nav.mobileNavAria}
         className={`pointer-events-auto liquid-glass grid h-14 w-full ${

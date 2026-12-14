@@ -28,7 +28,9 @@ import {
   createMessengerLinkToken,
   consumeMessengerLinkToken,
   dispatchEventPushToUser,
+  ensureTelegramBotHandle,
   extractLinkTokenFromText,
+  flushPendingTelegramUpdatesForUser,
   formatUserAppliedEventsSummary,
   getMessengerAdminDetails,
   getMessengerConfigStatus,
@@ -7508,6 +7510,10 @@ export function registerApiRoutes(app: Express): void {
     `${apiPrefix}/users/me/messengers`,
     requireAuth,
     ah(async (req, res) => {
+      await Promise.all([
+        ensureTelegramBotHandle(),
+        flushPendingTelegramUpdatesForUser(req.authUser!.id),
+      ]);
       const links = await dbAll<{
         id: number;
         provider: MessengerProvider;
@@ -7844,6 +7850,7 @@ export function registerApiRoutes(app: Express): void {
         res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
         return;
       }
+      await ensureTelegramBotHandle();
       res.json({
         email: getEmailConfigDetails(),
         messengers: getMessengerAdminDetails(),

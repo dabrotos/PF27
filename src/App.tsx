@@ -214,7 +214,7 @@ export default function App() {
         } catch {
           // ignore
         }
-        window.scrollTo({top: 0, behavior: 'smooth'});
+        window.scrollTo({top: 0, behavior: 'auto'});
       }
 
       if (uPrivileged && !nextUser.two_fa_enabled) {
@@ -271,7 +271,7 @@ export default function App() {
       } catch {
         // ignore history sandbox restrictions
       }
-      window.scrollTo({top: 0, behavior: 'smooth'});
+      window.scrollTo({top: 0, behavior: 'auto'});
     },
     [],
   );
@@ -281,7 +281,7 @@ export default function App() {
     if (stack.length === 0) {
       if (navStateRef.current.view !== 'catalog') {
         setNavState({view: 'catalog', eventId: null, direction: 'pop'});
-        window.scrollTo({top: 0, behavior: 'smooth'});
+        window.scrollTo({top: 0, behavior: 'auto'});
       }
       return;
     }
@@ -289,7 +289,7 @@ export default function App() {
     const target = nextStack.pop()!;
     setNavHistory(nextStack);
     setNavState({view: target.view, eventId: target.eventId, direction: 'pop'});
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    window.scrollTo({top: 0, behavior: 'auto'});
   }, []);
 
   useEffect(() => {
@@ -300,10 +300,10 @@ export default function App() {
         const target = nextStack.pop()!;
         setNavHistory(nextStack);
         setNavState({view: target.view, eventId: target.eventId, direction: 'pop'});
-        window.scrollTo({top: 0, behavior: 'smooth'});
+        window.scrollTo({top: 0, behavior: 'auto'});
       } else if (navStateRef.current.view !== 'catalog' && navStateRef.current.view !== 'setup') {
         setNavState({view: 'catalog', eventId: null, direction: 'pop'});
-        window.scrollTo({top: 0, behavior: 'smooth'});
+        window.scrollTo({top: 0, behavior: 'auto'});
       }
     };
     window.addEventListener('popstate', handlePopState);
@@ -426,7 +426,11 @@ export default function App() {
       )}
 
       <main
-        className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 pt-8 sm:pt-10 pb-24 md:pb-12 ${
+        className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 ${
+          !setupStatus?.setupRequired
+            ? 'pt-[calc(5.25rem+env(safe-area-inset-top))] sm:pt-24'
+            : 'pt-8 sm:pt-10'
+        } pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-12 ${
           swipeEnabled ? 'touch-pan-y' : ''
         }`}
         style={

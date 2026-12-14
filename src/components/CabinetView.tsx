@@ -172,7 +172,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     Record<MessengerProvider, MessengerProviderStatus> | null
   >(null);
   const [messengerLinks, setMessengerLinks] = useState<UserMessengerLink[]>([]);
-  const [linkDraft, setLinkDraft] = useState<LinkDraft | null>(null);
+  const [linkDrafts, setLinkDrafts] = useState<Partial<Record<MessengerProvider, LinkDraft>>>({});
   const [messengerBusy, setMessengerBusy] = useState<string | null>(null);
 
   const [ownerIntStatus, setOwnerIntStatus] = useState<OwnerIntegrationsStatus | null>(null);
@@ -277,6 +277,36 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     loadCabinet();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
+
+  const hasPendingBotDrafts = Object.keys(linkDrafts).length > 0;
+  useEffect(() => {
+    if (!user?.id || !hasPendingBotDrafts) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const msgRes = await apiRequest<{
+          providers: Record<MessengerProvider, MessengerProviderStatus>;
+          links: UserMessengerLink[];
+        }>('/users/me/messengers');
+        setMessengerProviders(msgRes.providers);
+        const nextLinks = msgRes.links || [];
+        setMessengerLinks(nextLinks);
+        setLinkDrafts((prev) => {
+          let changed = false;
+          const copy = {...prev};
+          for (const l of nextLinks) {
+            if (copy[l.provider]) {
+              delete copy[l.provider];
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
+      } catch {
+        // ignore transient poll error
+      }
+    }, 3_500);
+    return () => window.clearInterval(timer);
+  }, [user?.id, hasPendingBotDrafts]);
 
   if (!user) {
     return (
@@ -414,7 +444,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         method: 'POST',
         body: JSON.stringify({provider}),
       });
-      setLinkDraft(res);
+      setLinkDrafts((prev) => ({...prev, [provider]: res}));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
     } finally {
@@ -457,7 +487,12 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     setMessengerBusy(provider);
     try {
       await apiRequest(`/users/me/messengers/${provider}`, {method: 'DELETE'});
-      if (linkDraft?.provider === provider) setLinkDraft(null);
+      setLinkDrafts((prev) => {
+        if (!prev[provider]) return prev;
+        const copy = {...prev};
+        delete copy[provider];
+        return copy;
+      });
       await loadCabinet();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
@@ -903,11 +938,12 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           ).map((item) => {
             const link = messengerLinks.find((l) => l.provider === item.id);
             const status = messengerProviders?.[item.id];
+            const draft = !link ? linkDrafts[item.id] : undefined;
             const isBusy = messengerBusy === item.id;
             return (
               <div
                 key={item.id}
-                className="rounded-xl border border-border bg-muted/35 p-4 flex flex-col justify-between gap-3"
+                className="rounded-xl border border-border bg-muted/35 p-4 flex flex-col justify-between gap-3 min-w-0"
               >
                 <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
@@ -943,20 +979,60 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="space-y-2.5 min-w-0">
                   {!link ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={isBusy}
-                      onClick={() => handleGenerateBotLink(item.id)}
-                      className="w-full whitespace-nowrap"
-                    >
-                      <Link2 className="h-3.5 w-3.5" />
-                      {t.cabinet.messengerConnectBtn}
-                    </Button>
-                  ) : (
                     <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={draft ? 'outline' : 'default'}
+                        disabled={isBusy}
+                        onClick={() => handleGenerateBotLink(item.id)}
+                        className="w-full whitespace-nowrap"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        {t.cabinet.messengerConnectBtn}
+                      </Button>
+
+                      {draft && (
+                        <div className="rounded-xl border border-brand/40 bg-brand/10 p-3 space-y-2 text-xs min-w-0">
+                          <div className="text-foreground font-medium leading-snug">
+                            {t.cabinet.messengerTokenHint}
+                          </div>
+                          <code className="block w-full rounded-lg border border-border bg-background px-2.5 py-2 text-center font-mono text-xs sm:text-sm font-bold text-foreground select-all break-all">
+                            {draft.command}
+                          </code>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {draft.deepLinkUrl && (
+                              <a
+                                href={draft.deepLinkUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex-1 min-w-[135px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground hover:opacity-90 whitespace-nowrap"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                                {t.cabinet.messengerOpenBotBtn}
+                              </a>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(draft.command);
+                                setFeedback(t.cabinet.messengerCmdCopied);
+                              }}
+                              className="flex-1 min-w-[100px] whitespace-nowrap"
+                            >
+                              <Copy className="h-3.5 w-3.5 shrink-0" />
+                              {t.cabinet.messengerCopyCmdBtn}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         type="button"
                         size="sm"
@@ -988,47 +1064,13 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                       >
                         {t.cabinet.messengerDisconnectBtn}
                       </Button>
-                    </>
+                    </div>
                   )}
                 </div>
               </div>
             );
           })}
         </div>
-
-        {linkDraft && (
-          <div className="rounded-xl border border-brand/35 bg-brand/8 p-4 space-y-2.5 text-xs">
-            <div className="text-foreground font-medium">{t.cabinet.messengerTokenHint}</div>
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm font-bold text-foreground select-all">
-                {linkDraft.command}
-              </code>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  navigator.clipboard?.writeText(linkDraft.command);
-                  setFeedback(t.cabinet.messengerCmdCopied);
-                }}
-              >
-                <Copy className="h-3.5 w-3.5" />
-                {t.cabinet.messengerCopyCmdBtn}
-              </Button>
-              {linkDraft.deepLinkUrl && (
-                <a
-                  href={linkDraft.deepLinkUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  {t.cabinet.messengerOpenBotBtn}
-                </a>
-              )}
-            </div>
-          </div>
-        )}
 
         <div className="text-[11px] text-muted-foreground">
           {t.cabinet.messengerBotCommandsHint}
