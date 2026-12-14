@@ -1,0 +1,426 @@
+import crypto from 'node:crypto';
+import {dbAll, dbGet, dbRun} from './db.ts';
+
+export type MessengerProvider = 'telegram' | 'max' | 'vk';
+
+export interface MessengerProviderConfigStatus {
+  provider: MessengerProvider;
+  configured: boolean;
+  publicHandle: string | null;
+}
+
+export interface UserMessengerLinkRow {
+  id: number;
+  user_id: number;
+  provider: MessengerProvider;
+  external_chat_id: string;
+  external_username: string | null;
+  enabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function cleanHandle(raw: string | undefined): string | null {
+  const v = (raw || '').trim().replace(/^@/, '');
+  if (!v) return null;
+  return /^[a-zA-Z0-9_.-]{2,80}$/.test(v) ? v : null;
+}
+
+export function getMessengerConfigStatus(): Record<
+  MessengerProvider,
+  MessengerProviderConfigStatus
+> {
+  return {
+    telegram: {
+      provider: 'telegram',
+      configured: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
+      publicHandle: cleanHandle(process.env.TELEGRAM_BOT_USERNAME),
+    },
+    max: {
+      provider: 'max',
+      configured: Boolean((process.env.MAX_BOT_TOKEN || '').trim()),
+      publicHandle: cleanHandle(process.env.MAX_BOT_USERNAME),
+    },
+    vk: {
+      provider: 'vk',
+      configured: Boolean((process.env.VK_BOT_TOKEN || '').trim()),
+      publicHandle: cleanHandle(process.env.VK_GROUP_SCREEN_NAME),
+    },
+  };
+}
+
+export function buildMessengerDeepLink(
+  provider: MessengerProvider,
+  token: string,
+): string | null {
+  const status = getMessengerConfigStatus()[provider];
+  if (!status.publicHandle) return null;
+  const safeToken = encodeURIComponent(token);
+  switch (provider) {
+    case 'telegram':
+      return `https://t.me/${status.publicHandle}?start=${safeToken}`;
+    case 'max':
+      return `https://max.ru/${status.publicHandle}?start=${safeToken}`;
+    case 'vk':
+      return `https://vk.me/${status.publicHandle}?ref=${safeToken}`;
+  }
+}
+
+export function safeTimingEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export async function createMessengerLinkToken(
+  userId: number,
+  provider: MessengerProvider,
+): Promise<{token: string; expiresAt: string; deepLinkUrl: string | null; command: string}> {
+  const token = `PF-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+
+  await dbRun(
+    `DELETE FROM messenger_link_tokens WHERE user_id = ? AND provider = ? AND used_at IS NULL`,
+    userId,
+    provider,
+  );
+  await dbRun(
+    `INSERT INTO messenger_link_tokens (token, user_id, provider, expires_at)
+     VALUES (?, ?, ?, ?)`,
+    token,
+    userId,
+    provider,
+    expiresAt,
+  );
+
+  return {
+    token,
+    expiresAt,
+    deepLinkUrl: buildMessengerDeepLink(provider, token),
+    command: provider === 'vk' ? token : `/start ${token}`,
+  };
+}
+
+export async function consumeMessengerLinkToken(params: {
+  provider: MessengerProvider;
+  token: string;
+  externalChatId: string;
+  externalUsername?: string | null;
+}): Promise<
+  | {ok: true; userId: number; fullName: string}
+  | {ok: false; reason: 'invalid_or_expired'}
+> {
+  const cleanToken = params.token.trim().toUpperCase();
+  if (!/^PF-[A-F0-9]{10}$/.test(cleanToken)) {
+    return {ok: false, reason: 'invalid_or_expired'};
+  }
+
+  const row = await dbGet<{
+    token: string;
+    user_id: number;
+    provider: string;
+    expires_at: string;
+    used_at: string | null;
+  }>(
+    `SELECT token, user_id, provider, expires_at, used_at
+     FROM messenger_link_tokens
+     WHERE token = ? AND provider = ?`,
+    cleanToken,
+    params.provider,
+  );
+
+  if (!row || row.used_at || row.expires_at < new Date().toISOString()) {
+    return {ok: false, reason: 'invalid_or_expired'};
+  }
+
+  await dbRun(
+    `UPDATE messenger_link_tokens SET used_at = datetime('now') WHERE token = ?`,
+    cleanToken,
+  );
+
+  await dbRun(
+    `DELETE FROM user_messenger_links
+     WHERE (user_id = ? AND provider = ?) OR (provider = ? AND external_chat_id = ?)`,
+    row.user_id,
+    params.provider,
+    params.provider,
+    params.externalChatId,
+  );
+
+  await dbRun(
+    `INSERT INTO user_messenger_links (user_id, provider, external_chat_id, external_username, enabled, updated_at)
+     VALUES (?, ?, ?, ?, 1, datetime('now'))`,
+    row.user_id,
+    params.provider,
+    params.externalChatId,
+    params.externalUsername ? params.externalUsername.slice(0, 100) : null,
+  );
+
+  const user = await dbGet<{full_name: string}>(
+    `SELECT full_name FROM users WHERE id = ?`,
+    row.user_id,
+  );
+
+  return {
+    ok: true,
+    userId: row.user_id,
+    fullName: user?.full_name || 'Участник',
+  };
+}
+
+export async function sendMessengerMessage(
+  provider: MessengerProvider,
+  externalChatId: string,
+  text: string,
+): Promise<{sent: boolean; error?: string}> {
+  try {
+    if (provider === 'telegram') {
+      const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+      if (!botToken) return {sent: false, error: 'TELEGRAM_BOT_TOKEN не задан'};
+      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          chat_id: externalChatId,
+          text: text.slice(0, 4000),
+          disable_web_page_preview: true,
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        return {sent: false, error: `Telegram ${res.status}: ${body.slice(0, 180)}`};
+      }
+      return {sent: true};
+    }
+
+    if (provider === 'max') {
+      const botToken = (process.env.MAX_BOT_TOKEN || '').trim();
+      if (!botToken) return {sent: false, error: 'MAX_BOT_TOKEN не задан'};
+      const isNumericId = /^\d+$/.test(externalChatId);
+      const queryKey = isNumericId ? 'chat_id' : 'chat_id';
+      const res = await fetch(
+        `https://platform-api.max.ru/messages?${queryKey}=${encodeURIComponent(externalChatId)}`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: botToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            text: text.slice(0, 3900),
+          }),
+        },
+      );
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        return {sent: false, error: `MAX ${res.status}: ${body.slice(0, 180)}`};
+      }
+      return {sent: true};
+    }
+
+    if (provider === 'vk') {
+      const botToken = (process.env.VK_BOT_TOKEN || '').trim();
+      if (!botToken) return {sent: false, error: 'VK_BOT_TOKEN не задан'};
+      const randomId = crypto.randomInt(1, 2_000_000_000);
+      const bodyParams = new URLSearchParams({
+        peer_id: externalChatId,
+        random_id: String(randomId),
+        message: text.slice(0, 4000),
+        access_token: botToken,
+        v: '5.199',
+      });
+      const res = await fetch('https://api.vk.com/method/messages.send', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: bodyParams.toString(),
+      });
+      const json = (await res.json().catch(() => null)) as
+        | {response?: unknown; error?: {error_msg?: string; error_code?: number}}
+        | null;
+      if (!res.ok || json?.error) {
+        return {
+          sent: false,
+          error: json?.error?.error_msg || `VK HTTP ${res.status}`,
+        };
+      }
+      return {sent: true};
+    }
+
+    return {sent: false, error: 'Unsupported provider'};
+  } catch (err) {
+    return {
+      sent: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function dispatchEventPushToUser(params: {
+  userId: number;
+  recipientEmail: string;
+  eventId: number | null;
+  type: string;
+  subject: string;
+  body: string;
+}): Promise<void> {
+  if (!params.userId || !params.eventId) return;
+
+  const links = await dbAll<UserMessengerLinkRow>(
+    `SELECT * FROM user_messenger_links WHERE user_id = ? AND enabled = 1`,
+    params.userId,
+  );
+  if (links.length === 0) return;
+
+  const messageText = `${params.subject}\n\n${params.body}`;
+
+  await Promise.all(
+    links.map(async (link) => {
+      const result = await sendMessengerMessage(
+        link.provider,
+        link.external_chat_id,
+        messageText,
+      );
+      if (result.sent) {
+        await dbRun(
+          `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          params.userId,
+          params.recipientEmail,
+          params.type,
+          link.provider,
+          params.subject,
+          params.body,
+          params.eventId,
+        ).catch(() => {});
+      }
+    }),
+  );
+}
+
+export async function formatUserAppliedEventsSummary(
+  provider: MessengerProvider,
+  externalChatId: string,
+): Promise<string> {
+  const link = await dbGet<{user_id: number; full_name: string}>(
+    `SELECT l.user_id, u.full_name
+     FROM user_messenger_links l
+     JOIN users u ON u.id = l.user_id
+     WHERE l.provider = ? AND l.external_chat_id = ?`,
+    provider,
+    externalChatId,
+  );
+  if (!link) {
+    return 'Ваш аккаунт ещё не привязан. Откройте личный кабинет на портале PlaceFest и сгенерируйте код привязки.';
+  }
+
+  const apps = await dbAll<{
+    event_title: string;
+    start_date: string;
+    status: string;
+    stage_title: string | null;
+  }>(
+    `SELECT e.title AS event_title, e.start_date, a.status, s.title AS stage_title
+     FROM applications a
+     JOIN events e ON e.id = a.event_id
+     LEFT JOIN stages s ON s.id = a.stage_id
+     WHERE a.user_id = ?
+     ORDER BY e.start_date ASC
+     LIMIT 10`,
+    link.user_id,
+  );
+
+  if (apps.length === 0) {
+    return `${link.full_name}, у вас пока нет заявок на мероприятия PlaceFest.`;
+  }
+
+  const statusLabels: Record<string, string> = {
+    draft: 'Черновик',
+    submitted: 'Подана',
+    accepted: 'Принята',
+    rejected: 'Отклонена',
+  };
+
+  const lines = apps.map(
+    (a, i) =>
+      `${i + 1}. ${a.event_title}${a.stage_title ? ` (${a.stage_title})` : ''} — ${a.start_date} [${statusLabels[a.status] || a.status}]`,
+  );
+  return `Ваши заявки на мероприятия:\n${lines.join('\n')}`;
+}
+
+export function extractLinkTokenFromText(rawText: string | undefined | null): string | null {
+  if (!rawText) return null;
+  const match = rawText.toUpperCase().match(/\bPF-[A-F0-9]{10}\b/);
+  return match ? match[0] : null;
+}
+
+export async function syncMessengerWebhooks(appBaseUrl: string): Promise<{
+  telegram?: {ok: boolean; detail: string};
+  max?: {ok: boolean; detail: string};
+  vk?: {ok: boolean; detail: string};
+}> {
+  const cleanBase = appBaseUrl.trim().replace(/\/+$/, '');
+  const out: {
+    telegram?: {ok: boolean; detail: string};
+    max?: {ok: boolean; detail: string};
+    vk?: {ok: boolean; detail: string};
+  } = {};
+
+  const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (tgToken) {
+    const tgSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${tgToken}/setWebhook`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          url: `${cleanBase}/api/v1/bots/telegram/webhook`,
+          ...(tgSecret ? {secret_token: tgSecret} : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {ok?: boolean; description?: string};
+      out.telegram = {
+        ok: Boolean(json.ok),
+        detail: json.description || (json.ok ? 'Webhook установлен' : 'Ошибка Telegram setWebhook'),
+      };
+    } catch (err) {
+      out.telegram = {ok: false, detail: err instanceof Error ? err.message : 'Ошибка сети'};
+    }
+  }
+
+  const maxToken = (process.env.MAX_BOT_TOKEN || '').trim();
+  if (maxToken) {
+    const maxSecret = (process.env.MAX_WEBHOOK_SECRET || '').trim();
+    try {
+      const res = await fetch('https://platform-api.max.ru/subscriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: maxToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          url: `${cleanBase}/api/v1/bots/max/webhook`,
+          update_types: ['bot_started', 'message_created'],
+          ...(maxSecret ? {secret: maxSecret} : {}),
+        }),
+      });
+      const body = await res.text().catch(() => '');
+      out.max = {
+        ok: res.ok,
+        detail: res.ok ? 'Подписка MAX установлена' : `MAX ${res.status}: ${body.slice(0, 140)}`,
+      };
+    } catch (err) {
+      out.max = {ok: false, detail: err instanceof Error ? err.message : 'Ошибка сети'};
+    }
+  }
+
+  const vkToken = (process.env.VK_BOT_TOKEN || '').trim();
+  if (vkToken) {
+    out.vk = {
+      ok: true,
+      detail: `Укажите Callback URL в настройках сообщества VK: ${cleanBase}/api/v1/bots/vk/webhook`,
+    };
+  }
+
+  return out;
+}

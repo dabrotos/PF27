@@ -134,6 +134,7 @@ const TABLES_WITHOUT_ID = new Set([
   'portal_config',
   'login_attempts',
   'idempotency_keys',
+  'messenger_link_tokens',
 ]);
 
 function shouldAppendReturningId(sql: string): boolean {
@@ -536,6 +537,28 @@ const POSTGRES_SCHEMA_SQL = `
     PRIMARY KEY (idempotency_key, method, path, actor_key)
   );
 
+  CREATE TABLE IF NOT EXISTS user_messenger_links (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK(provider IN ('telegram', 'max', 'vk')),
+    external_chat_id TEXT NOT NULL,
+    external_username TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    UNIQUE(user_id, provider),
+    UNIQUE(provider, external_chat_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS messenger_link_tokens (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK(provider IN ('telegram', 'max', 'vk')),
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
   CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
@@ -546,6 +569,8 @@ const POSTGRES_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_notifications_user_sent ON notifications(user_id, sent_at);
   CREATE INDEX IF NOT EXISTS idx_form_fields_event ON form_fields(event_id, field_order);
   CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
+  CREATE INDEX IF NOT EXISTS idx_messenger_links_user ON user_messenger_links(user_id, provider);
+  CREATE INDEX IF NOT EXISTS idx_messenger_tokens_user ON messenger_link_tokens(user_id, provider);
 `;
 
 const SQLITE_SCHEMA_SQL = `
@@ -832,6 +857,28 @@ const SQLITE_SCHEMA_SQL = `
     PRIMARY KEY (idempotency_key, method, path, actor_key)
   );
 
+  CREATE TABLE IF NOT EXISTS user_messenger_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK(provider IN ('telegram', 'max', 'vk')),
+    external_chat_id TEXT NOT NULL,
+    external_username TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_id, provider),
+    UNIQUE(provider, external_chat_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS messenger_link_tokens (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK(provider IN ('telegram', 'max', 'vk')),
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
@@ -842,6 +889,8 @@ const SQLITE_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_notifications_user_sent ON notifications(user_id, sent_at);
   CREATE INDEX IF NOT EXISTS idx_form_fields_event ON form_fields(event_id, field_order);
   CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
+  CREATE INDEX IF NOT EXISTS idx_messenger_links_user ON user_messenger_links(user_id, provider);
+  CREATE INDEX IF NOT EXISTS idx_messenger_tokens_user ON messenger_link_tokens(user_id, provider);
 `;
 
 export async function initSchema(): Promise<void> {

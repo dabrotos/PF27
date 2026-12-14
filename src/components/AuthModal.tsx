@@ -56,7 +56,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [password, setPassword] = useState('');
   const [pdnConsent, setPdnConsent] = useState(true);
   const [resetCode, setResetCode] = useState('');
-  const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
+  const [resetProofToken, setResetProofToken] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetStep, setResetStep] = useState<'request' | 'verify' | 'confirm'>('request');
+  const [resetResendCooldown, setResetResendCooldown] = useState(0);
   const [ownerPasscode, setOwnerPasscode] = useState('');
   const [ownerStatus, setOwnerStatus] = useState<{
     ownerClaimed: boolean;
@@ -82,14 +85,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   }, [cooldownSeconds]);
 
   useEffect(() => {
+    if (resetResendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResetResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resetResendCooldown]);
+
+  useEffect(() => {
     if (!open) return;
     setError(null);
     setInfo(null);
     setTwoFaChallenge(null);
     setTwoFaCode('');
     setCooldownSeconds(0);
+    setResetResendCooldown(0);
     setResetStep('request');
     setResetCode('');
+    setResetProofToken('');
+    setConfirmPassword('');
     setMode(initialMode === 'owner' ? 'login' : initialMode);
 
     apiRequest<{items: DemoAccount[]}>('/auth/demo-accounts')
@@ -117,7 +131,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setMode('reset');
     setResetStep('request');
     setResetCode('');
+    setResetProofToken('');
     setPassword('');
+    setConfirmPassword('');
     setError(null);
     setInfo(null);
   };
@@ -214,17 +230,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleResetRequest = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleResetRequest = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<{message: string}>('/auth/password-reset', {
-        method: 'POST',
-        body: JSON.stringify({email}),
-      });
+      const res = await apiRequest<{message: string; cooldownSeconds?: number}>(
+        '/auth/password-reset',
+        {
+          method: 'POST',
+          body: JSON.stringify({email}),
+        },
+      );
       setInfo(res.message || t.auth.resetEmailNotice);
-      setResetStep('confirm');
+      setResetResendCooldown(Number(res.cooldownSeconds || 45));
+      setResetStep('verify');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.resetError);
     } finally {
@@ -232,21 +252,55 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const handleResetVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ok: boolean; resetProofToken: string; message?: string}>(
+        '/auth/password-reset/verify',
+        {
+          method: 'POST',
+          body: JSON.stringify({email, code: resetCode}),
+        },
+      );
+      setResetProofToken(res.resetProofToken);
+      setInfo(res.message || t.auth.resetStepHintConfirm);
+      setResetStep('confirm');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.auth.confirmError);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleResetConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (password !== confirmPassword) {
+      setError(t.auth.resetPasswordMismatch);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
       await apiRequest('/auth/password-reset/confirm', {
         method: 'POST',
-        body: JSON.stringify({email, code: resetCode, newPassword: password}),
+        body: JSON.stringify({
+          email,
+          code: resetCode,
+          resetProofToken,
+          newPassword: password,
+        }),
       });
       setCooldownSeconds(0);
+      setResetResendCooldown(0);
       setInfo(t.auth.resetSuccess);
       setMode('login');
       setResetStep('request');
       setResetCode('');
+      setResetProofToken('');
       setPassword('');
+      setConfirmPassword('');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.auth.confirmError);
     } finally {
@@ -559,34 +613,86 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
         {!twoFaChallenge && mode === 'reset' && (
           <form
-            onSubmit={resetStep === 'request' ? handleResetRequest : handleResetConfirm}
+            onSubmit={
+              resetStep === 'request'
+                ? handleResetRequest
+                : resetStep === 'verify'
+                  ? handleResetVerify
+                  : handleResetConfirm
+            }
             className="mt-5 space-y-4"
           >
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {resetStep === 'request'
+                ? t.auth.resetStepHintRequest
+                : resetStep === 'verify'
+                  ? t.auth.resetStepHintVerify
+                  : t.auth.resetStepHintConfirm}
+            </p>
             <div>
-              <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
-                {t.auth.accountEmail}
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-semibold text-foreground/85">
+                  {t.auth.accountEmail}
+                </label>
+                {resetStep !== 'request' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetStep('request');
+                      setResetCode('');
+                      setResetProofToken('');
+                      setError(null);
+                    }}
+                    className="text-xs font-medium text-brand hover:underline cursor-pointer"
+                  >
+                    {t.auth.changeEmailBtn}
+                  </button>
+                )}
+              </div>
               <Input
                 type="email"
                 required
+                readOnly={resetStep !== 'request'}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                placeholder="name@example.ru"
               />
             </div>
-            {resetStep === 'confirm' && (
-              <>
-                <div>
-                  <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
+
+            {resetStep === 'verify' && (
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-xs font-semibold text-foreground/85">
                     {t.auth.resetCode}
                   </label>
-                  <Input
-                    type="text"
-                    required
-                    value={resetCode}
-                    onChange={(e) => setResetCode(e.target.value)}
-                    className="font-mono uppercase"
-                  />
+                  <button
+                    type="button"
+                    disabled={loading || resetResendCooldown > 0}
+                    onClick={() => handleResetRequest()}
+                    className="text-xs font-medium text-brand hover:underline disabled:opacity-50 cursor-pointer"
+                  >
+                    {resetResendCooldown > 0
+                      ? `${t.auth.resendWaitPrefix} ${resetResendCooldown}s`
+                      : t.auth.resendCodeBtn}
+                  </button>
                 </div>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={12}
+                  required
+                  autoFocus
+                  value={resetCode}
+                  onChange={(e) => setResetCode(e.target.value.trim().toUpperCase())}
+                  placeholder="000000"
+                  className="text-center font-mono text-base tracking-[0.25em] uppercase"
+                />
+              </div>
+            )}
+
+            {resetStep === 'confirm' && (
+              <>
                 <div>
                   <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
                     {t.auth.newPassword}
@@ -595,14 +701,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     type="password"
                     required
                     minLength={6}
+                    autoFocus
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-semibold text-foreground/85 mb-1.5">
+                    {t.auth.confirmPassword}
+                  </label>
+                  <Input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                  />
+                </div>
               </>
             )}
+
             <Button type="submit" size="lg" disabled={loading} className="w-full">
-              {resetStep === 'request' ? t.auth.sendResetCode : t.auth.saveNewPassword}
+              {resetStep === 'request'
+                ? t.auth.sendResetCode
+                : resetStep === 'verify'
+                  ? loading
+                    ? t.auth.verifyingResetCodeBtn
+                    : t.auth.verifyResetCodeBtn
+                  : t.auth.saveNewPassword}
             </Button>
           </form>
         )}

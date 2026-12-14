@@ -1,12 +1,16 @@
 import {
+  Bell,
   CheckCircle2,
   Copy,
+  ExternalLink,
   KeyRound,
   Link2,
   Lock,
   LogOut,
   Mail,
+  MessageSquare,
   Plus,
+  RefreshCw,
   Send,
   Shield,
   ShieldCheck,
@@ -46,9 +50,34 @@ interface CabinetViewProps {
 interface NotificationItem {
   id: number;
   type: string;
+  channel?: string;
   subject: string;
   body: string;
   sent_at: string;
+}
+
+type MessengerProvider = 'telegram' | 'max' | 'vk';
+
+interface MessengerProviderStatus {
+  provider: MessengerProvider;
+  configured: boolean;
+  publicHandle: string | null;
+}
+
+interface UserMessengerLink {
+  id: number;
+  provider: MessengerProvider;
+  external_chat_id: string;
+  external_username: string | null;
+  enabled: number;
+}
+
+interface LinkDraft {
+  provider: MessengerProvider;
+  token: string;
+  command: string;
+  deepLinkUrl: string | null;
+  expiresAt: string;
 }
 
 interface TeamDetail {
@@ -103,14 +132,24 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [changingPassword, setChangingPassword] = useState(false);
+  const [messengerProviders, setMessengerProviders] = useState<
+    Record<MessengerProvider, MessengerProviderStatus> | null
+  >(null);
+  const [messengerLinks, setMessengerLinks] = useState<UserMessengerLink[]>([]);
+  const [linkDraft, setLinkDraft] = useState<LinkDraft | null>(null);
+  const [messengerBusy, setMessengerBusy] = useState<string | null>(null);
 
   const loadCabinet = async () => {
     if (!user) return;
     try {
-      const [meRes, appsRes, teamsRes] = await Promise.all([
+      const [meRes, appsRes, teamsRes, msgRes] = await Promise.all([
         apiRequest<UserRolesPayload & {notifications: NotificationItem[]}>('/users/me'),
         apiRequest<{items: ApplicationRow[]}>('/users/me/applications'),
         apiRequest<{items: TeamDetail[]}>('/users/me/teams'),
+        apiRequest<{
+          providers: Record<MessengerProvider, MessengerProviderStatus>;
+          links: UserMessengerLink[];
+        }>('/users/me/messengers').catch(() => null),
       ]);
       setRoles({
         globalRoles: meRes.globalRoles,
@@ -119,6 +158,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       });
       setNotifications(meRes.notifications || []);
       setApplications(appsRes.items);
+      if (msgRes) {
+        setMessengerProviders(msgRes.providers);
+        setMessengerLinks(msgRes.links || []);
+      }
 
       const teamsMap: Record<number, TeamDetail> = {};
       for (const td of teamsRes.items || []) {
@@ -259,6 +302,67 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       setError(err instanceof ApiError ? err.message : t.cabinet.errPasswordChange);
     } finally {
       setChangingPassword(false);
+    }
+  };
+
+  const handleGenerateBotLink = async (provider: MessengerProvider) => {
+    setError(null);
+    setFeedback(null);
+    setMessengerBusy(provider);
+    try {
+      const res = await apiRequest<LinkDraft>('/users/me/messengers/link-token', {
+        method: 'POST',
+        body: JSON.stringify({provider}),
+      });
+      setLinkDraft(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setMessengerBusy(null);
+    }
+  };
+
+  const handleToggleBot = async (provider: MessengerProvider, enabled: boolean) => {
+    setError(null);
+    setMessengerBusy(provider);
+    try {
+      await apiRequest(`/users/me/messengers/${provider}`, {
+        method: 'PATCH',
+        body: JSON.stringify({enabled}),
+      });
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setMessengerBusy(null);
+    }
+  };
+
+  const handleTestBot = async (provider: MessengerProvider) => {
+    setError(null);
+    setFeedback(null);
+    setMessengerBusy(provider);
+    try {
+      await apiRequest(`/users/me/messengers/${provider}/test`, {method: 'POST'});
+      setFeedback(t.cabinet.messengerTestSent);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setMessengerBusy(null);
+    }
+  };
+
+  const handleDisconnectBot = async (provider: MessengerProvider) => {
+    setError(null);
+    setMessengerBusy(provider);
+    try {
+      await apiRequest(`/users/me/messengers/${provider}`, {method: 'DELETE'});
+      if (linkDraft?.provider === provider) setLinkDraft(null);
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setMessengerBusy(null);
     }
   };
 
@@ -493,6 +597,173 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
             </div>
           </form>
         )}
+      </Card>
+
+      <Card variant="framed" className="p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-brand shrink-0" />
+              <h2 className="font-display text-base font-bold text-foreground">
+                {t.cabinet.messengerCardTitle}
+              </h2>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground max-w-2xl">
+              {t.cabinet.messengerCardDesc}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={loadCabinet}
+            className="shrink-0 whitespace-nowrap"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            {t.cabinet.messengerRefreshBtn}
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {(
+            [
+              {id: 'telegram', label: t.cabinet.messengerTelegram},
+              {id: 'max', label: t.cabinet.messengerMax},
+              {id: 'vk', label: t.cabinet.messengerVk},
+            ] as const
+          ).map((item) => {
+            const link = messengerLinks.find((l) => l.provider === item.id);
+            const status = messengerProviders?.[item.id];
+            const isBusy = messengerBusy === item.id;
+            return (
+              <div
+                key={item.id}
+                className="rounded-xl border border-border bg-muted/35 p-4 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-sm font-bold text-foreground">
+                      <MessageSquare className="h-4 w-4 text-brand shrink-0" />
+                      {item.label}
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        link
+                          ? link.enabled
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {link
+                        ? link.enabled
+                          ? t.cabinet.messengerConnected
+                          : t.cabinet.messengerPaused
+                        : t.cabinet.messengerNotConnected}
+                    </span>
+                  </div>
+                  {link?.external_username && (
+                    <div className="font-mono text-[11px] text-muted-foreground truncate">
+                      @{link.external_username}
+                    </div>
+                  )}
+                  {!status?.configured && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {t.cabinet.messengerBotOffline}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {!link ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => handleGenerateBotLink(item.id)}
+                      className="w-full whitespace-nowrap"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      {t.cabinet.messengerConnectBtn}
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={isBusy}
+                        onClick={() => handleToggleBot(item.id, !link.enabled)}
+                        className="whitespace-nowrap"
+                      >
+                        {link.enabled ? t.cabinet.messengerPauseBtn : t.cabinet.messengerResumeBtn}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={isBusy || !link.enabled || !status?.configured}
+                        onClick={() => handleTestBot(item.id)}
+                        className="whitespace-nowrap"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {t.cabinet.messengerTestBtn}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={isBusy}
+                        onClick={() => handleDisconnectBot(item.id)}
+                        className="text-red-600 dark:text-red-400 whitespace-nowrap"
+                      >
+                        {t.cabinet.messengerDisconnectBtn}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {linkDraft && (
+          <div className="rounded-xl border border-brand/35 bg-brand/8 p-4 space-y-2.5 text-xs">
+            <div className="text-foreground font-medium">{t.cabinet.messengerTokenHint}</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="rounded-lg border border-border bg-background px-3 py-1.5 font-mono text-sm font-bold text-foreground select-all">
+                {linkDraft.command}
+              </code>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  navigator.clipboard?.writeText(linkDraft.command);
+                  setFeedback(t.cabinet.messengerCmdCopied);
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {t.cabinet.messengerCopyCmdBtn}
+              </Button>
+              {linkDraft.deepLinkUrl && (
+                <a
+                  href={linkDraft.deepLinkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  {t.cabinet.messengerOpenBotBtn}
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="text-[11px] text-muted-foreground">
+          {t.cabinet.messengerBotCommandsHint}
+        </div>
       </Card>
 
       <Card variant="framed" className="p-6">
@@ -860,6 +1131,11 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-foreground flex items-center gap-1.5 min-w-0 break-words">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    {n.channel && (
+                      <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                        {n.channel}
+                      </span>
+                    )}
                     {n.subject}
                   </span>
                   <span className="shrink-0 text-xs font-mono text-muted-foreground tabular-nums">

@@ -483,7 +483,8 @@ export const EventDetailView: React.FC<EventDetailViewProps> = ({
                   <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs font-medium text-amber-800 dark:text-amber-300">
                     {eventLifecycle.phase === 'completed'
                       ? t.detail.eventCompletedBanner
-                      : eventLifecycle.registration.reason === 'not_started_yet'
+                      : eventLifecycle.phase === 'upcoming' ||
+                          eventLifecycle.registration.reason === 'not_started_yet'
                         ? eventLifecycle.registration.effectiveRegStart
                           ? t.detail.regNotStartedBanner.replace(
                               '{date}',

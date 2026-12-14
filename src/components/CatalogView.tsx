@@ -297,18 +297,21 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   </>
                 )}
 
-                <div className="relative z-10 p-5 sm:p-6 flex flex-col gap-3">
+                <div className="relative z-10 p-5 sm:p-6 flex flex-col gap-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-200">
                     <div className="flex flex-wrap items-center gap-2">
-                      <LifecycleBadge phase={spotlightLifecycle.phase} kind="event" onDark />
+                      <LifecycleBadge
+                        phase={nsLifecycle ? nsLifecycle.phase : spotlightLifecycle.phase}
+                        kind={nsLifecycle ? 'stage' : 'event'}
+                        onDark
+                      />
                       <span className="font-medium">
-                        {t.catalog.popularUpcoming} · {getFormatLabel(spotlight.format)} ·{' '}
-                        {getCityName(spotlight)}
+                        {getFormatLabel(spotlight.format)} · {getCityName(spotlight)}
                       </span>
                     </div>
                     <span className="font-mono font-semibold text-[#FF6E1A] tabular-nums">
-                      {t.catalog.appsCount}: {spotlight.applications_count ?? 0} ·{' '}
-                      {formatDate(spotlight.start_date)}
+                      {formatDate(ns?.start_date || spotlight.start_date)}
+                      {timeWin ? ` · ${timeWin}` : ''}
                     </span>
                   </div>
 
@@ -316,26 +319,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     {spotlight.title}
                   </h2>
 
-                  {ns && nsLifecycle && (
-                    <div className="rounded-xl border border-white/25 bg-black/35 px-3.5 py-2 text-xs text-slate-100 backdrop-blur-md">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="font-semibold text-[#FF6E1A]">
-                          {t.catalog.nearestStageLabel}:
-                        </span>
-                        <span className="font-semibold text-white">{ns.title}</span>
-                        <LifecycleBadge phase={nsLifecycle.phase} kind="stage" onDark />
-                        {ns.start_date && (
-                          <span className="font-mono text-slate-200 tabular-nums">
-                            · {formatDate(ns.start_date)}
-                            {timeWin ? `, ${timeWin}` : ''}
-                          </span>
-                        )}
-                      </div>
-                      {ns.venue_address && (
-                        <div className="mt-0.5 text-[11px] text-slate-300 truncate">
-                          {ns.venue_address}
-                        </div>
-                      )}
+                  {(ns || spotlight.venue_address) && (
+                    <div className="text-xs text-slate-200/90 truncate">
+                      {ns ? `${t.catalog.nearestStageLabel}: ${ns.title}` : ''}
+                      {ns && (ns.venue_address || spotlight.venue_address) ? ' · ' : ''}
+                      {ns?.venue_address || spotlight.venue_address || ''}
                     </div>
                   )}
 
@@ -653,7 +641,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               );
               const ns = ev.nearest_stage;
               const nsLifecycle = ns ? getStageLifecycleState(ns, ev) : null;
-              const regWindow = nsLifecycle?.registration || evLifecycle.registration;
+              const displayPhase = nsLifecycle ? nsLifecycle.phase : evLifecycle.phase;
+              const displayKind = nsLifecycle ? 'stage' : 'event';
+              const displayDate = ns?.start_date || ev.start_date;
+              const displayVenue = ns?.venue_address || ev.venue_address;
               return (
                 <button
                   key={ev.id}
@@ -674,38 +665,17 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     <span>
                       {getCityName(ev)} · {getFormatLabel(ev.format)}
                     </span>
-                    <LifecycleBadge phase={evLifecycle.phase} kind="event" />
+                    <LifecycleBadge phase={displayPhase} kind={displayKind} />
                   </div>
-                  <div className="mt-1 text-sm font-bold text-foreground">{ev.title}</div>
-                  {ns && nsLifecycle && (() => {
-                    const timeWin = formatStageTimeWindow(ns.start_time, ns.end_time);
-                    return (
-                      <div className="mt-1.5 rounded-xl border border-brand/30 bg-brand/8 px-2.5 py-1.5 text-[11px] text-foreground">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-brand truncate">
-                            {t.catalog.nearestStageLabel}: {ns.title}
-                          </span>
-                          <LifecycleBadge phase={nsLifecycle.phase} kind="stage" />
-                        </div>
-                        {(ns.start_date || timeWin) && (
-                          <div className="font-mono text-muted-foreground tabular-nums mt-0.5">
-                            {ns.start_date ? formatDate(ns.start_date) : ''}
-                            {ns.start_date && timeWin ? ' · ' : ''}
-                            {timeWin || ''}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
-                  {(ev.nearest_stage?.venue_address || ev.venue_address) && (
-                    <div className="mt-1 text-xs text-muted-foreground truncate">
-                      {ev.nearest_stage?.venue_address || ev.venue_address}
-                    </div>
-                  )}
-                  <div className="mt-1.5 text-xs font-mono text-muted-foreground tabular-nums">
-                    {regWindow.effectiveRegStart && regWindow.effectiveDeadline
-                      ? `${t.lifecycle.regOpensPrefix} ${formatDate(regWindow.effectiveRegStart)} ${t.lifecycle.regClosesPrefix} ${formatDate(regWindow.effectiveDeadline)}`
-                      : `${t.catalog.deadlineUntil} ${formatDate(ev.nearest_stage?.application_deadline || ev.application_deadline)}`}
+                  <div className="mt-1.5 text-sm font-bold text-foreground line-clamp-2">
+                    {ev.title}
+                  </div>
+                  <div className="mt-1 text-xs text-muted-foreground truncate">
+                    <span className="font-mono tabular-nums text-foreground/85">
+                      {formatDate(displayDate)}
+                    </span>
+                    {ns ? ` · ${ns.title}` : ''}
+                    {displayVenue ? ` · ${displayVenue}` : ''}
                   </div>
                 </button>
               );
@@ -724,7 +694,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             const canApplyCard = ns
               ? Boolean(nsLifecycle?.registration.isOpen)
               : evLifecycle.registration.isOpen;
-            const regInfo = nsLifecycle?.registration || evLifecycle.registration;
+            const displayPhase = nsLifecycle ? nsLifecycle.phase : evLifecycle.phase;
+            const displayKind = nsLifecycle ? 'stage' : 'event';
+            const displayDate = ns?.start_date || ev.start_date;
+            const displayTime = ns ? formatStageTimeWindow(ns.start_time, ns.end_time) : null;
+            const displayVenue = ns?.venue_address || ev.venue_address;
             return (
               <div
                 key={ev.id}
@@ -773,106 +747,59 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
                   <div className="flex flex-1 flex-col p-5 sm:p-6">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0">
                         <span>{getFormatLabel(ev.format)}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1 text-foreground">
-                          <MapPin className="h-3 w-3 text-brand" />
-                          {getCityName(ev)},{' '}
-                          {getCountryName({
-                            iso: ev.country_iso,
-                            name_ru: ev.country_name,
-                            name_en: ev.country_name_en,
-                          })}
+                        <span className="inline-flex items-center gap-1 text-foreground truncate">
+                          <MapPin className="h-3 w-3 shrink-0 text-brand" />
+                          {getCityName(ev)}
                         </span>
                       </div>
-                      <LifecycleBadge phase={evLifecycle.phase} kind="event" />
+                      <LifecycleBadge phase={displayPhase} kind={displayKind} />
                     </div>
 
-                    <h2 className="mt-2 font-display text-lg font-bold leading-snug text-foreground">
+                    <h2 className="mt-2 font-display text-lg font-bold leading-snug text-foreground line-clamp-2">
                       {ev.title}
                     </h2>
 
-                    {ev.venue_address && (
-                      <div className="mt-1 text-xs font-medium text-foreground/80 truncate">
-                        {ev.venue_address}
+                    {ns ? (
+                      <div className="mt-1.5 text-xs font-medium text-brand truncate">
+                        {t.catalog.nearestStageLabel}: {ns.title}
+                        {typeof ev.stages_count === 'number' && ev.stages_count > 1
+                          ? ` (${t.catalog.stageCountPrefix} ${ev.stages_count})`
+                          : ''}
+                      </div>
+                    ) : (
+                      <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground leading-relaxed">
+                        {ev.description}
+                      </p>
+                    )}
+
+                    {displayVenue && (
+                      <div className="mt-1 text-xs text-muted-foreground truncate">
+                        {displayVenue}
                       </div>
                     )}
 
-                    <p className="mt-2 line-clamp-2 text-sm text-muted-foreground leading-relaxed">
-                      {ev.description}
-                    </p>
-
-                    {ns && nsLifecycle && (() => {
-                      const timeWin = formatStageTimeWindow(ns.start_time, ns.end_time);
-                      return (
-                        <div className="mt-3 rounded-xl border border-brand/30 bg-brand/8 px-3 py-2 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-semibold text-brand">
-                              {t.catalog.nearestStageLabel}
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <LifecycleBadge phase={nsLifecycle.phase} kind="stage" />
-                              {typeof ev.stages_count === 'number' && ev.stages_count > 0 && (
-                                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                  {t.catalog.stageCountPrefix} {ev.stages_count}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="mt-0.5 font-semibold text-foreground truncate">
-                            {ns.title}
-                          </div>
-                          {(ns.start_date || timeWin) && (
-                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-muted-foreground tabular-nums">
-                              {ns.start_date && (
-                                <span className="inline-flex items-center gap-1">
-                                  <Calendar className="h-3 w-3 text-brand" />
-                                  {formatDate(ns.start_date)}
-                                </span>
-                              )}
-                              {timeWin && (
-                                <span className="inline-flex items-center gap-1">
-                                  <Clock className="h-3 w-3 text-brand" />
-                                  {timeWin}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          {ns.venue_address && (
-                            <div className="mt-0.5 text-[11px] text-foreground/80 truncate">
-                              {ns.venue_address}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-
-                    <div className="mt-auto pt-5">
-                      {(regInfo.effectiveRegStart || regInfo.effectiveDeadline) && (
-                        <div className="mb-2 font-mono text-[11px] text-muted-foreground tabular-nums">
-                          {regInfo.effectiveRegStart && regInfo.effectiveDeadline
-                            ? `${t.lifecycle.regOpensPrefix} ${formatDate(regInfo.effectiveRegStart)} ${t.lifecycle.regClosesPrefix} ${formatDate(regInfo.effectiveDeadline)}`
-                            : regInfo.effectiveRegStart
-                              ? `${t.lifecycle.regOpensPrefix} ${formatDate(regInfo.effectiveRegStart)}`
-                              : `${t.lifecycle.regOpenUntilPrefix} ${formatDate(regInfo.effectiveDeadline!)}`}
-                        </div>
-                      )}
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/10 dark:border-white/15 pt-3.5 text-xs text-muted-foreground tabular-nums">
+                    <div className="mt-auto pt-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900/10 dark:border-white/15 pt-3 text-xs text-muted-foreground tabular-nums">
                         <span className="inline-flex items-center gap-1.5 font-mono">
                           <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-                          {formatDate(ev.nearest_stage?.start_date || ev.start_date)}
+                          {formatDate(displayDate)}
+                          {displayTime ? (
+                            <>
+                              <Clock className="ml-1 h-3 w-3 text-muted-foreground" />
+                              {displayTime}
+                            </>
+                          ) : null}
                         </span>
                         <span className="inline-flex items-center gap-1.5">
                           <Users className="h-3.5 w-3.5 text-muted-foreground" />
-                          {ev.team_limit === 0
-                            ? t.catalog.teamUnlimited
-                            : `${t.catalog.teamUpTo} ${ev.team_limit}`}{' '}
-                          · {t.catalog.appsCount}: {ev.applications_count ?? 0}
+                          {t.catalog.appsCount}: {ev.applications_count ?? 0}
                         </span>
                       </div>
 
-                      <div className="mt-4 flex items-center gap-2">
+                      <div className="mt-3.5 flex items-center gap-2">
                         <Button
                           type="button"
                           variant={canApplyCard ? 'default' : 'secondary'}
@@ -881,7 +808,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         >
                           {canApplyCard
                             ? ns
-                              ? `${t.catalog.openAndApply} · ${t.catalog.registerNearestBtn}`
+                              ? `${t.catalog.applyBtn} (${t.catalog.registerNearestBtn})`
                               : t.catalog.openAndApply
                             : t.catalog.detailsBtn}
                         </Button>

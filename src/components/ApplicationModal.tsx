@@ -215,10 +215,14 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-brand" />
             <AlertDescription>
               {activeStages.length > 0
-                ? hasAnyOpenStage
-                  ? t.applicationModal.regUnavailableStage
-                  : t.applicationModal.noOpenStagesBanner
-                : t.applicationModal.regUnavailableEvent}
+                ? activeStageRegState?.reason === 'not_started_yet'
+                  ? t.lifecycle.regNotOpenYetHint
+                  : hasAnyOpenStage
+                    ? t.applicationModal.regUnavailableStage
+                    : t.lifecycle.regClosedHint
+                : eventRegState.reason === 'not_started_yet'
+                  ? t.lifecycle.regNotOpenYetHint
+                  : t.lifecycle.regClosedHint}
             </AlertDescription>
           </Alert>
         )}

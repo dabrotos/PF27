@@ -428,9 +428,19 @@ export function getEventLifecycleState(
           s.registration.reason === 'forced_closed',
       )
     ) {
-      return {phase: 'registration_closed', registration: eventReg};
+      const closedStageReg = stageStates.find(
+        (s) => s.phase === 'registration_closed',
+      )?.registration;
+      return {
+        phase: 'registration_closed',
+        registration: closedStageReg || {...eventReg, isOpen: false},
+      };
     }
-    return {phase: 'upcoming', registration: eventReg};
+    const upcomingStageState = stageStates.find((s) => s.phase === 'upcoming');
+    return {
+      phase: 'upcoming',
+      registration: upcomingStageState?.registration || eventReg,
+    };
   }
 
   if (

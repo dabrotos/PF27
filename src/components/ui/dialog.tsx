@@ -14,7 +14,7 @@ const DialogOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-md animate-ios-overlay',
+      'fixed inset-0 z-50 bg-black/55 backdrop-blur-md animate-ios-overlay',
       className,
     )}
     {...props}
@@ -34,7 +34,7 @@ const DialogContent = React.forwardRef<
         <DialogPrimitive.Content
           ref={ref}
           className={cn(
-            'relative w-full max-w-lg rounded-[28px] border border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/75 backdrop-blur-2xl liquid-glass p-5 sm:p-8 text-card-foreground my-auto max-h-[92vh] overflow-y-auto overflow-x-hidden focus:outline-none animate-ios-dialog',
+            'relative w-full max-w-lg rounded-[28px] border border-white/70 dark:border-white/28 bg-white/85 dark:bg-[#242528]/85 backdrop-blur-2xl liquid-glass p-5 sm:p-8 text-card-foreground my-auto max-h-[92vh] overflow-y-auto overflow-x-hidden focus:outline-none animate-ios-dialog',
             className,
           )}
           {...props}
@@ -42,7 +42,7 @@ const DialogContent = React.forwardRef<
           {children}
           <DialogPrimitive.Close
             aria-label={t.dialog.closeAria}
-            className="absolute right-4 top-4 flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground hover:bg-slate-900/10 dark:hover:bg-white/15 hover:text-foreground transition-colors cursor-pointer"
+            className="absolute right-4 top-4 flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground hover:bg-black/10 dark:hover:bg-white/15 hover:text-foreground transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" />
           </DialogPrimitive.Close>

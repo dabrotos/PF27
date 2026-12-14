@@ -412,7 +412,7 @@ export default function App() {
           className={`pointer-events-none fixed left-3 top-1/2 z-50 flex h-11 w-11 items-center justify-center rounded-full border backdrop-blur-2xl shadow-xl transition-colors duration-150 ${
             readyToTrigger
               ? 'border-primary bg-primary text-primary-foreground'
-              : 'border-white/70 dark:border-white/30 bg-white/85 dark:bg-slate-900/80 text-foreground'
+              : 'border-white/70 dark:border-white/30 bg-white/85 dark:bg-[#242528]/85 text-foreground'
           }`}
           style={{
             transform: `translate3d(${Math.min(28, swipeOffset * 0.28)}px, -50%, 0) scale(${
@@ -675,20 +675,6 @@ export default function App() {
               className="hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
             >
               {t.footer.legal}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (user && isOwner) {
-                  pushAndNavigate('admin', selectedEventId);
-                } else {
-                  setAuthModalMode(setupStatus?.hasOwner ? 'login' : 'owner');
-                  setAuthModalOpen(true);
-                }
-              }}
-              className="hover:text-foreground transition-colors cursor-pointer whitespace-nowrap"
-            >
-              {t.footer.owner}
             </button>
             <PWAInstallButton compact />
           </div>

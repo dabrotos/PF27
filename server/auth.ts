@@ -102,6 +102,47 @@ export function verifyTwoFaPendingToken(token: string): {sub: number; email: str
   }
 }
 
+export function issuePasswordResetProofToken(user: {
+  id: number;
+  email: string;
+  token_version?: number;
+}): string {
+  return jwt.sign(
+    {
+      sub: user.id,
+      email: user.email,
+      kind: 'password_reset_verified',
+      tv: Number(user.token_version ?? 0),
+    },
+    getJwtSecret(),
+    {expiresIn: '10m'},
+  );
+}
+
+export function verifyPasswordResetProofToken(
+  token: string,
+): {sub: number; email: string; tv?: number} | null {
+  try {
+    const decoded = jwt.verify(token, getJwtSecret()) as unknown as {
+      sub: number;
+      email: string;
+      kind?: string;
+      tv?: number;
+    };
+    if (
+      !decoded ||
+      typeof decoded.sub !== 'number' ||
+      typeof decoded.email !== 'string' ||
+      decoded.kind !== 'password_reset_verified'
+    ) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
 function isHttpsReq(req: Request): boolean {
   if (req.secure) return true;
   const proto = String(req.headers['x-forwarded-proto'] || '')

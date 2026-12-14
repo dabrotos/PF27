@@ -5,17 +5,31 @@ import {
   clearSessionCookie,
   extractSessionToken,
   hashPassword,
+  issuePasswordResetProofToken,
   issueToken,
   issueTwoFaPendingToken,
   optionalAuth,
   requireAuth,
   setSessionCookie,
   verifyPassword,
+  verifyPasswordResetProofToken,
   verifyToken,
   verifyTwoFaPendingToken,
 } from './auth.ts';
 import {assignUserRole, dbAll, dbGet, dbRun} from './db.ts';
-import {isSmtpConfigured, sendMailIfConfigured} from './mailer.ts';
+import {getActiveEmailProvider, isSmtpConfigured, sendMailIfConfigured} from './mailer.ts';
+import {
+  createMessengerLinkToken,
+  consumeMessengerLinkToken,
+  dispatchEventPushToUser,
+  extractLinkTokenFromText,
+  formatUserAppliedEventsSummary,
+  getMessengerConfigStatus,
+  safeTimingEquals,
+  sendMessengerMessage,
+  syncMessengerWebhooks,
+  type MessengerProvider,
+} from './messengers.ts';
 import {
   getAllUserRolesWithScope,
   getEffectiveEventAccess,
@@ -230,6 +244,13 @@ async function getUserAccessBatch(userId: number): Promise<UserAccessBatch> {
   return {isOwner, globalStaff, eventRolesMap};
 }
 
+const AUTH_ONLY_NOTIFICATION_TYPES = new Set([
+  'password_reset',
+  'email_verification',
+  'account_auto_created',
+  'staff_invite',
+]);
+
 async function queueEmailNotification(params: {
   userId?: number | null;
   recipientEmail: string;
@@ -248,16 +269,38 @@ async function queueEmailNotification(params: {
     params.body,
     params.eventId ?? null,
   );
+
+  let emailSent = false;
   try {
-    return await sendMailIfConfigured({
+    emailSent = await sendMailIfConfigured({
       to: params.recipientEmail,
       subject: params.subject,
       text: params.body,
     });
   } catch (err) {
-    console.error('SMTP delivery error:', err instanceof Error ? err.message : String(err));
-    return false;
+    console.error('Email delivery error:', err instanceof Error ? err.message : String(err));
   }
+
+  if (
+    params.userId &&
+    params.eventId &&
+    !AUTH_ONLY_NOTIFICATION_TYPES.has(params.type)
+  ) {
+    try {
+      await dispatchEventPushToUser({
+        userId: params.userId,
+        recipientEmail: params.recipientEmail,
+        eventId: params.eventId,
+        type: params.type,
+        subject: params.subject,
+        body: params.body,
+      });
+    } catch (err) {
+      console.error('Messenger push error:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return emailSent;
 }
 
 async function logResultAudit(params: {
@@ -1550,85 +1593,116 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  const hashResetOtp = (code: string): string =>
+    crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
+
   app.post(
     `${apiPrefix}/auth/password-reset`,
     ah(async (req, res) => {
       const {email} = req.body as {email?: string};
       const cleanEmail = (email || '').trim().toLowerCase();
-      const genericMessage =
-        'Если аккаунт с таким email зарегистрирован, код восстановления отправлен на вашу почту (действует 30 минут).';
+      const emailConfigured = isSmtpConfigured();
+      const genericMessage = emailConfigured
+        ? 'Если аккаунт с таким email зарегистрирован, 6-значный код восстановления отправлен на вашу почту (действует 30 минут).'
+        : 'Почтовый сервис сейчас не подключён. Код сохранён в журнале уведомлений; администратор может подключить бесплатный Brevo или Resend в настройках сервера.';
 
       if (!cleanEmail || !cleanEmail.includes('@')) {
         res.json({
           ok: true,
-          deliveryMethod: isSmtpConfigured() ? 'smtp' : 'inbox',
+          deliveryMethod: emailConfigured ? 'smtp' : 'inbox',
+          emailProvider: getActiveEmailProvider(),
           message: genericMessage,
         });
         return;
       }
 
-      const user = await dbGet<{id: number; email: string}>(
-        `SELECT id, email FROM users WHERE email = ?`,
+      const user = await dbGet<{
+        id: number;
+        email: string;
+        reset_expires_at: string | null;
+      }>(
+        `SELECT id, email, reset_expires_at FROM users WHERE email = ?`,
         cleanEmail,
       );
 
       if (!user) {
         res.json({
           ok: true,
-          deliveryMethod: isSmtpConfigured() ? 'smtp' : 'inbox',
+          deliveryMethod: emailConfigured ? 'smtp' : 'inbox',
+          emailProvider: getActiveEmailProvider(),
           message: genericMessage,
         });
         return;
       }
-      const resetToken = crypto.randomBytes(6).toString('hex').toUpperCase();
+
+      if (user.reset_expires_at) {
+        const createdAtMs = new Date(user.reset_expires_at).getTime() - 30 * 60_000;
+        const elapsedSec = Math.floor((Date.now() - createdAtMs) / 1000);
+        if (elapsedSec >= 0 && elapsedSec < 45) {
+          res.json({
+            ok: true,
+            deliveryMethod: emailConfigured ? 'smtp' : 'inbox',
+            emailProvider: getActiveEmailProvider(),
+            cooldownSeconds: 45 - elapsedSec,
+            message: genericMessage,
+          });
+          return;
+        }
+      }
+
+      const resetCode = String(crypto.randomInt(100000, 1000000));
+      const resetHash = hashResetOtp(resetCode);
       const expires = new Date(Date.now() + 30 * 60_000).toISOString();
       await dbRun(
         `UPDATE users SET reset_token = ?, reset_expires_at = ?, reset_attempts = 0 WHERE id = ?`,
-        resetToken,
+        resetHash,
         expires,
         user.id,
       );
 
-      const deliveredViaSmtp = await queueEmailNotification({
+      const deliveredViaMail = await queueEmailNotification({
         userId: user.id,
         recipientEmail: user.email,
         type: 'password_reset',
-        subject: 'Восстановление пароля — PlaceFest',
-        body: `Код для сброса пароля в PlaceFest: ${resetToken}\nКод действует 30 минут. Если вы не запрашивали сброс пароля, проигнорируйте это письмо.`,
+        subject: 'Код для сброса пароля — PlaceFest',
+        body: `Ваш 6-значный код для подтверждения сброса пароля в PlaceFest: ${resetCode}\n\nКод действует 30 минут. Введите его на экране восстановления, чтобы перейти к смене пароля.\nЕсли вы не запрашивали сброс пароля, просто проигнорируйте это письмо.`,
       });
 
       res.json({
         ok: true,
-        deliveryMethod: deliveredViaSmtp ? 'smtp' : 'inbox',
+        deliveryMethod: deliveredViaMail ? 'smtp' : 'inbox',
+        emailProvider: getActiveEmailProvider(),
+        cooldownSeconds: 45,
         message: genericMessage,
       });
     }),
   );
 
   app.post(
-    `${apiPrefix}/auth/password-reset/confirm`,
+    `${apiPrefix}/auth/password-reset/verify`,
     ah(async (req, res) => {
-      const {email, code, newPassword} = req.body as {
-        email?: string;
-        code?: string;
-        newPassword?: string;
-      };
+      const {email, code} = req.body as {email?: string; code?: string};
       const cleanEmail = (email || '').trim().toLowerCase();
-      if (!newPassword || newPassword.length < 6) {
+      const cleanCode = (code || '').trim();
+      if (!cleanEmail || !cleanCode) {
         res.status(400).json({
           code: 'VALIDATION_ERROR',
-          message: 'Новый пароль должен содержать минимум 6 символов',
+          message: 'Укажите email и код подтверждения из письма',
         });
         return;
       }
+
       const user = await dbGet<{
         id: number;
         email: string;
         reset_token: string | null;
         reset_expires_at: string | null;
         reset_attempts: number;
+        token_version: number;
       }>(
-        `SELECT id, email, reset_token, reset_expires_at, COALESCE(reset_attempts, 0) AS reset_attempts
+        `SELECT id, email, reset_token, reset_expires_at,
+                COALESCE(reset_attempts, 0) AS reset_attempts,
+                COALESCE(token_version, 0) AS token_version
          FROM users WHERE email = ?`,
         cleanEmail,
       );
@@ -1640,12 +1714,20 @@ export function registerApiRoutes(app: Express): void {
       ) {
         res.status(400).json({
           code: 'INVALID_RESET_CODE',
-          message: 'Код восстановления недействителен или истёк',
+          message: 'Код восстановления недействителен или истёк. Запросите новый код.',
         });
         return;
       }
 
-      if (user.reset_token !== (code || '').trim().toUpperCase()) {
+      const candidateHash = hashResetOtp(cleanCode);
+      const isLegacyMatch =
+        user.reset_token.length <= 16 &&
+        safeTimingEquals(user.reset_token, cleanCode.toUpperCase());
+      const isHashMatch =
+        user.reset_token.length === 64 &&
+        safeTimingEquals(user.reset_token, candidateHash);
+
+      if (!isHashMatch && !isLegacyMatch) {
         const nextAttempts = Number(user.reset_attempts || 0) + 1;
         if (nextAttempts >= 5) {
           await dbRun(
@@ -1665,9 +1747,125 @@ export function registerApiRoutes(app: Express): void {
         );
         res.status(400).json({
           code: 'INVALID_RESET_CODE',
-          message: 'Неверный код восстановления из письма',
+          message: 'Неверный код подтверждения из письма',
         });
         return;
+      }
+
+      await dbRun(`UPDATE users SET reset_attempts = 0 WHERE id = ?`, user.id);
+      const resetProofToken = issuePasswordResetProofToken({
+        id: user.id,
+        email: user.email,
+        token_version: user.token_version,
+      });
+
+      res.json({
+        ok: true,
+        resetProofToken,
+        message: 'Код подтверждён. Теперь задайте новый пароль.',
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/password-reset/confirm`,
+    ah(async (req, res) => {
+      const {email, code, resetProofToken, newPassword} = req.body as {
+        email?: string;
+        code?: string;
+        resetProofToken?: string;
+        newPassword?: string;
+      };
+      const cleanEmail = (email || '').trim().toLowerCase();
+      if (!newPassword || newPassword.length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Новый пароль должен содержать минимум 6 символов',
+        });
+        return;
+      }
+      const user = await dbGet<{
+        id: number;
+        email: string;
+        reset_token: string | null;
+        reset_expires_at: string | null;
+        reset_attempts: number;
+        token_version: number;
+      }>(
+        `SELECT id, email, reset_token, reset_expires_at,
+                COALESCE(reset_attempts, 0) AS reset_attempts,
+                COALESCE(token_version, 0) AS token_version
+         FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+
+      if (
+        !user ||
+        !user.reset_token ||
+        (user.reset_expires_at && user.reset_expires_at < new Date().toISOString())
+      ) {
+        res.status(400).json({
+          code: 'INVALID_RESET_CODE',
+          message: 'Код восстановления недействителен или истёк',
+        });
+        return;
+      }
+
+      if (resetProofToken && typeof resetProofToken === 'string') {
+        const proof = verifyPasswordResetProofToken(resetProofToken);
+        if (
+          !proof ||
+          proof.sub !== user.id ||
+          proof.email !== user.email ||
+          Number(proof.tv ?? 0) !== Number(user.token_version ?? 0)
+        ) {
+          res.status(400).json({
+            code: 'INVALID_RESET_CODE',
+            message: 'Подтверждение кода истекло. Проверьте код заново.',
+          });
+          return;
+        }
+      } else {
+        const cleanCode = (code || '').trim();
+        if (!cleanCode) {
+          res.status(400).json({
+            code: 'VALIDATION_ERROR',
+            message: 'Сначала подтвердите 6-значный код из письма',
+          });
+          return;
+        }
+        const candidateHash = hashResetOtp(cleanCode);
+        const isLegacyMatch =
+          user.reset_token.length <= 16 &&
+          safeTimingEquals(user.reset_token, cleanCode.toUpperCase());
+        const isHashMatch =
+          user.reset_token.length === 64 &&
+          safeTimingEquals(user.reset_token, candidateHash);
+
+        if (!isHashMatch && !isLegacyMatch) {
+          const nextAttempts = Number(user.reset_attempts || 0) + 1;
+          if (nextAttempts >= 5) {
+            await dbRun(
+              `UPDATE users SET reset_token = NULL, reset_expires_at = NULL, reset_attempts = 0 WHERE id = ?`,
+              user.id,
+            );
+            res.status(429).json({
+              code: 'RESET_ATTEMPTS_EXCEEDED',
+              message: 'Превышено число неверных попыток ввода кода. Запросите новый код по email.',
+            });
+            return;
+          }
+          await dbRun(
+            `UPDATE users SET reset_attempts = ? WHERE id = ?`,
+            nextAttempts,
+            user.id,
+          );
+          res.status(400).json({
+            code: 'INVALID_RESET_CODE',
+            message: 'Неверный код восстановления из письма',
+          });
+          return;
+        }
       }
 
       await dbRun(
@@ -2935,7 +3133,8 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const nextOverride = action === 'auto' ? null : action;
+      const nextOverride =
+        action === 'auto' ? null : action === 'close' ? 'closed' : 'open';
       await dbRun(
         `UPDATE events SET registration_override = ? WHERE id = ?`,
         nextOverride,
@@ -2992,7 +3191,7 @@ export function registerApiRoutes(app: Express): void {
             type: 'event_deleted',
             subject: `Мероприятие удалено: ${existing.title}`,
             body: `Организатор удалил запланированное мероприятие «${existing.title}» до его начала.`,
-            eventId: null,
+            eventId: existing.id,
           }),
         ),
       );
@@ -3965,7 +4164,8 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const nextOverride = action === 'auto' ? null : action;
+      const nextOverride =
+        action === 'auto' ? null : action === 'close' ? 'closed' : 'open';
       await dbRun(
         `UPDATE stages SET registration_override = ? WHERE id = ? AND event_id = ?`,
         nextOverride,
@@ -4996,23 +5196,6 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const vals = await dbAll<{form_field_id: number; value: string}>(
-        `SELECT form_field_id, value FROM application_values WHERE application_id = ?`,
-        appId,
-      );
-      const valMap: Record<string, string> = {};
-      for (const v of vals) valMap[String(v.form_field_id)] = v.value;
-
-      const errs = await validateApplicationValues(eventId, valMap, false);
-      if (errs.length > 0) {
-        res.status(400).json({
-          code: 'FORM_VALIDATION_FAILED',
-          message: errs[0].message,
-          details: errs,
-        });
-        return;
-      }
-
       const event = (await dbGet<Record<string, unknown>>(
         `SELECT * FROM events WHERE id = ?`,
         eventId,
@@ -5049,6 +5232,23 @@ export function registerApiRoutes(app: Express): void {
           appStage ? 'этап' : 'мероприятие',
         );
         res.status(409).json(blocked);
+        return;
+      }
+
+      const vals = await dbAll<{form_field_id: number; value: string}>(
+        `SELECT form_field_id, value FROM application_values WHERE application_id = ?`,
+        appId,
+      );
+      const valMap: Record<string, string> = {};
+      for (const v of vals) valMap[String(v.form_field_id)] = v.value;
+
+      const errs = await validateApplicationValues(eventId, valMap, false);
+      if (errs.length > 0) {
+        res.status(400).json({
+          code: 'FORM_VALIDATION_FAILED',
+          message: errs[0].message,
+          details: errs,
+        });
         return;
       }
 
@@ -7287,6 +7487,488 @@ export function registerApiRoutes(app: Express): void {
       } catch {
         res.json({address: null, lat: rLat, lng: rLng});
       }
+    }),
+  );
+
+  // ---------------- MESSENGER PUSH BOTS (TELEGRAM / MAX / VK) ----------------
+  const isMessengerProvider = (raw: string): raw is MessengerProvider =>
+    raw === 'telegram' || raw === 'max' || raw === 'vk';
+
+  app.get(
+    `${apiPrefix}/users/me/messengers`,
+    requireAuth,
+    ah(async (req, res) => {
+      const links = await dbAll<{
+        id: number;
+        provider: MessengerProvider;
+        external_chat_id: string;
+        external_username: string | null;
+        enabled: number;
+        created_at: string;
+        updated_at: string;
+      }>(
+        `SELECT id, provider, external_chat_id, external_username, enabled, created_at, updated_at
+         FROM user_messenger_links
+         WHERE user_id = ?
+         ORDER BY provider ASC`,
+        req.authUser!.id,
+      );
+      res.json({
+        providers: getMessengerConfigStatus(),
+        links,
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/users/me/messengers/link-token`,
+    requireAuth,
+    ah(async (req, res) => {
+      const {provider} = req.body as {provider?: string};
+      if (!provider || !isMessengerProvider(provider)) {
+        res.status(400).json({
+          code: 'INVALID_PROVIDER',
+          message: 'Укажите мессенджер: telegram, max или vk',
+        });
+        return;
+      }
+      const created = await createMessengerLinkToken(req.authUser!.id, provider);
+      res.json({
+        provider,
+        ...created,
+      });
+    }),
+  );
+
+  app.patch(
+    `${apiPrefix}/users/me/messengers/:provider`,
+    requireAuth,
+    ah(async (req, res) => {
+      const provider = String(req.params.provider || '').toLowerCase();
+      if (!isMessengerProvider(provider)) {
+        res.status(400).json({code: 'INVALID_PROVIDER', message: 'Неподдерживаемый мессенджер'});
+        return;
+      }
+      const {enabled} = req.body as {enabled?: boolean};
+      await dbRun(
+        `UPDATE user_messenger_links
+         SET enabled = ?, updated_at = datetime('now')
+         WHERE user_id = ? AND provider = ?`,
+        enabled ? 1 : 0,
+        req.authUser!.id,
+        provider,
+      );
+      res.json({ok: true, provider, enabled: Boolean(enabled)});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/users/me/messengers/:provider`,
+    requireAuth,
+    ah(async (req, res) => {
+      const provider = String(req.params.provider || '').toLowerCase();
+      if (!isMessengerProvider(provider)) {
+        res.status(400).json({code: 'INVALID_PROVIDER', message: 'Неподдерживаемый мессенджер'});
+        return;
+      }
+      await dbRun(
+        `DELETE FROM user_messenger_links WHERE user_id = ? AND provider = ?`,
+        req.authUser!.id,
+        provider,
+      );
+      res.json({ok: true, provider});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/users/me/messengers/:provider/test`,
+    requireAuth,
+    ah(async (req, res) => {
+      const provider = String(req.params.provider || '').toLowerCase();
+      if (!isMessengerProvider(provider)) {
+        res.status(400).json({code: 'INVALID_PROVIDER', message: 'Неподдерживаемый мессенджер'});
+        return;
+      }
+      const link = await dbGet<{external_chat_id: string}>(
+        `SELECT external_chat_id FROM user_messenger_links WHERE user_id = ? AND provider = ?`,
+        req.authUser!.id,
+        provider,
+      );
+      if (!link) {
+        res.status(404).json({
+          code: 'LINK_NOT_FOUND',
+          message: 'Этот мессенджер ещё не привязан к вашему профилю',
+        });
+        return;
+      }
+      const result = await sendMessengerMessage(
+        provider,
+        link.external_chat_id,
+        `Тестовое уведомление PlaceFest для ${req.authUser!.full_name}. Push-уведомления по вашим мероприятиям работают!`,
+      );
+      if (!result.sent) {
+        res.status(502).json({
+          code: 'BOT_DELIVERY_FAILED',
+          message: result.error || 'Не удалось отправить сообщение через бота',
+        });
+        return;
+      }
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/bots/telegram/webhook`,
+    ah(async (req, res) => {
+      const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+      if (expectedSecret) {
+        const providedSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+        if (!providedSecret || !safeTimingEquals(expectedSecret, providedSecret)) {
+          res.status(403).json({code: 'INVALID_WEBHOOK_SECRET', message: 'Forbidden'});
+          return;
+        }
+      }
+
+      const update = req.body as {
+        message?: {
+          chat?: {id?: number | string};
+          from?: {username?: string; first_name?: string};
+          text?: string;
+        };
+      };
+      const msg = update?.message;
+      const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id) : '';
+      const text = (msg?.text || '').trim();
+      const username = msg?.from?.username || msg?.from?.first_name || null;
+
+      if (chatId) {
+        const lower = text.toLowerCase();
+        if (lower === '/myevents' || lower === 'заявки' || lower === '/events') {
+          const summary = await formatUserAppliedEventsSummary('telegram', chatId);
+          await sendMessengerMessage('telegram', chatId, summary);
+        } else if (lower === '/stop' || lower === '/unsubscribe') {
+          await dbRun(
+            `UPDATE user_messenger_links SET enabled = 0, updated_at = datetime('now')
+             WHERE provider = 'telegram' AND external_chat_id = ?`,
+            chatId,
+          );
+          await sendMessengerMessage(
+            'telegram',
+            chatId,
+            'Push-уведомления PlaceFest в Telegram отключены. Включить обратно можно в личном кабинете.',
+          );
+        } else {
+          const token = extractLinkTokenFromText(text);
+          if (token) {
+            const linked = await consumeMessengerLinkToken({
+              provider: 'telegram',
+              token,
+              externalChatId: chatId,
+              externalUsername: username,
+            });
+            if (linked.ok) {
+              const summary = await formatUserAppliedEventsSummary('telegram', chatId);
+              await sendMessengerMessage(
+                'telegram',
+                chatId,
+                `Аккаунт PlaceFest (${linked.fullName}) успешно привязан к Telegram! Вы будете получать push-уведомления по вашим заявкам и мероприятиям.\n\n${summary}\n\nКоманды: /myevents — список заявок, /stop — отключить пуши.`,
+              );
+            } else {
+              await sendMessengerMessage(
+                'telegram',
+                chatId,
+                'Код привязки недействителен или истёк. Создайте новый код в личном кабинете PlaceFest.',
+              );
+            }
+          } else if (lower.startsWith('/start')) {
+            await sendMessengerMessage(
+              'telegram',
+              chatId,
+              'Привет! Чтобы получать уведомления по мероприятиям PlaceFest, откройте личный кабинет, нажмите «Привязать Telegram» и отправьте сюда полученный код вида PF-XXXXXXXXXX.',
+            );
+          }
+        }
+      }
+
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/bots/max/webhook`,
+    ah(async (req, res) => {
+      const expectedSecret = (process.env.MAX_WEBHOOK_SECRET || '').trim();
+      if (expectedSecret) {
+        const providedSecret = String(
+          req.headers['x-max-bot-api-secret'] || req.headers['x-webhook-secret'] || '',
+        );
+        if (!providedSecret || !safeTimingEquals(expectedSecret, providedSecret)) {
+          res.status(403).json({code: 'INVALID_WEBHOOK_SECRET', message: 'Forbidden'});
+          return;
+        }
+      }
+
+      const update = req.body as {
+        update_type?: string;
+        chat_id?: number | string;
+        payload?: string;
+        user?: {user_id?: number | string; username?: string; name?: string};
+        message?: {
+          recipient?: {chat_id?: number | string};
+          sender?: {user_id?: number | string; username?: string; name?: string};
+          body?: {text?: string};
+        };
+      };
+
+      const chatIdRaw =
+        update?.message?.recipient?.chat_id ??
+        update?.chat_id ??
+        update?.message?.sender?.user_id ??
+        update?.user?.user_id;
+      const chatId = chatIdRaw !== undefined && chatIdRaw !== null ? String(chatIdRaw) : '';
+      const rawText = (update?.message?.body?.text || update?.payload || '').trim();
+      const username =
+        update?.message?.sender?.username ||
+        update?.message?.sender?.name ||
+        update?.user?.username ||
+        update?.user?.name ||
+        null;
+
+      if (chatId) {
+        const lower = rawText.toLowerCase();
+        if (lower === '/myevents' || lower === 'заявки') {
+          const summary = await formatUserAppliedEventsSummary('max', chatId);
+          await sendMessengerMessage('max', chatId, summary);
+        } else if (lower === '/stop') {
+          await dbRun(
+            `UPDATE user_messenger_links SET enabled = 0, updated_at = datetime('now')
+             WHERE provider = 'max' AND external_chat_id = ?`,
+            chatId,
+          );
+          await sendMessengerMessage(
+            'max',
+            chatId,
+            'Push-уведомления PlaceFest в MAX отключены.',
+          );
+        } else {
+          const token = extractLinkTokenFromText(rawText);
+          if (token) {
+            const linked = await consumeMessengerLinkToken({
+              provider: 'max',
+              token,
+              externalChatId: chatId,
+              externalUsername: username,
+            });
+            if (linked.ok) {
+              const summary = await formatUserAppliedEventsSummary('max', chatId);
+              await sendMessengerMessage(
+                'max',
+                chatId,
+                `Аккаунт PlaceFest (${linked.fullName}) успешно привязан к MAX!\n\n${summary}`,
+              );
+            } else {
+              await sendMessengerMessage(
+                'max',
+                chatId,
+                'Код привязки недействителен или истёк. Создайте новый код в личном кабинете PlaceFest.',
+              );
+            }
+          } else if (update?.update_type === 'bot_started') {
+            await sendMessengerMessage(
+              'max',
+              chatId,
+              'Привет! Отправьте код привязки вида PF-XXXXXXXXXX из личного кабинета PlaceFest, чтобы получать уведомления по мероприятиям.',
+            );
+          }
+        }
+      }
+
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/bots/vk/webhook`,
+    ah(async (req, res) => {
+      const payload = req.body as {
+        type?: string;
+        secret?: string;
+        group_id?: number;
+        object?: {
+          message?: {
+            peer_id?: number;
+            from_id?: number;
+            text?: string;
+            ref?: string;
+          };
+        };
+      };
+
+      const expectedSecret = (process.env.VK_CALLBACK_SECRET || '').trim();
+      if (expectedSecret) {
+        const providedSecret = typeof payload?.secret === 'string' ? payload.secret : '';
+        if (!providedSecret || !safeTimingEquals(expectedSecret, providedSecret)) {
+          res.status(403).type('text/plain').send('forbidden');
+          return;
+        }
+      }
+
+      if (payload?.type === 'confirmation') {
+        const confirmationCode = (process.env.VK_CONFIRMATION_CODE || '').trim();
+        if (!confirmationCode) {
+          res.status(503).type('text/plain').send('VK_CONFIRMATION_CODE is not set');
+          return;
+        }
+        res.type('text/plain').send(confirmationCode);
+        return;
+      }
+
+      if (payload?.type === 'message_new') {
+        const msg = payload.object?.message;
+        const peerId = msg?.peer_id ?? msg?.from_id;
+        const chatId = peerId !== undefined ? String(peerId) : '';
+        const text = (msg?.text || '').trim();
+        const refToken = (msg?.ref || '').trim();
+
+        if (chatId) {
+          const lower = text.toLowerCase();
+          if (lower === '/myevents' || lower === 'заявки') {
+            const summary = await formatUserAppliedEventsSummary('vk', chatId);
+            await sendMessengerMessage('vk', chatId, summary);
+          } else if (lower === '/stop' || lower === 'стоп') {
+            await dbRun(
+              `UPDATE user_messenger_links SET enabled = 0, updated_at = datetime('now')
+               WHERE provider = 'vk' AND external_chat_id = ?`,
+              chatId,
+            );
+            await sendMessengerMessage(
+              'vk',
+              chatId,
+              'Push-уведомления PlaceFest в VK отключены.',
+            );
+          } else {
+            const token =
+              extractLinkTokenFromText(refToken) || extractLinkTokenFromText(text);
+            if (token) {
+              const linked = await consumeMessengerLinkToken({
+                provider: 'vk',
+                token,
+                externalChatId: chatId,
+                externalUsername: `id${chatId}`,
+              });
+              if (linked.ok) {
+                const summary = await formatUserAppliedEventsSummary('vk', chatId);
+                await sendMessengerMessage(
+                  'vk',
+                  chatId,
+                  `Аккаунт PlaceFest (${linked.fullName}) успешно привязан к VK!\n\n${summary}`,
+                );
+              } else {
+                await sendMessengerMessage(
+                  'vk',
+                  chatId,
+                  'Код привязки недействителен или истёк. Создайте новый код в личном кабинете PlaceFest.',
+                );
+              }
+            } else if (lower === 'начать' || lower === 'start') {
+              await sendMessengerMessage(
+                'vk',
+                chatId,
+                'Привет! Пришлите код привязки вида PF-XXXXXXXXXX из личного кабинета PlaceFest для подключения push-уведомлений.',
+              );
+            }
+          }
+        }
+      }
+
+      res.type('text/plain').send('ok');
+    }),
+  );
+
+  // ---------------- OWNER INTEGRATIONS STATUS & ACTIONS ----------------
+  app.get(
+    `${apiPrefix}/admin/integrations/status`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      res.json({
+        email: {
+          provider: getActiveEmailProvider(),
+          configured: isSmtpConfigured(),
+        },
+        messengers: getMessengerConfigStatus(),
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/integrations/test-email`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const {to} = req.body as {to?: string};
+      const targetEmail = (to || req.authUser!.email || '').trim().toLowerCase();
+      if (!targetEmail || !targetEmail.includes('@')) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректный email'});
+        return;
+      }
+      if (!isSmtpConfigured()) {
+        res.status(400).json({
+          code: 'EMAIL_NOT_CONFIGURED',
+          message: 'Не настроен BREVO_API_KEY, RESEND_API_KEY или SMTP_HOST в .env',
+        });
+        return;
+      }
+      try {
+        const sent = await sendMailIfConfigured({
+          to: targetEmail,
+          subject: 'Тест доставки писем — PlaceFest',
+          text: 'Это тестовое сервисное письмо от портала PlaceFest. Доставка работает корректно.',
+        });
+        res.json({ok: sent, provider: getActiveEmailProvider(), to: targetEmail});
+      } catch (err) {
+        res.status(502).json({
+          code: 'EMAIL_DELIVERY_FAILED',
+          message: err instanceof Error ? err.message : 'Ошибка отправки письма',
+        });
+      }
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/integrations/sync-webhooks`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const {baseUrl} = req.body as {baseUrl?: string};
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL((baseUrl || '').trim());
+      } catch {
+        res.status(400).json({
+          code: 'INVALID_URL',
+          message: 'Укажите корректный публичный HTTPS-адрес портала',
+        });
+        return;
+      }
+      if (parsedUrl.protocol !== 'https:') {
+        res.status(400).json({
+          code: 'HTTPS_REQUIRED',
+          message: 'Для вебхуков Telegram и MAX требуется протокол HTTPS',
+        });
+        return;
+      }
+      const result = await syncMessengerWebhooks(parsedUrl.origin);
+      res.json({ok: true, result});
     }),
   );
 }
