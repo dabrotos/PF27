@@ -96,7 +96,7 @@
   }
 
   :root {
-    --app-top-inset: max(1.25rem, calc(env(safe-area-inset-top) + 0.75rem));
+    --app-top-inset: max(1.75rem, calc(env(safe-area-inset-top) + 1.5rem));
     --app-bottom-inset: max(0.75rem, env(safe-area-inset-bottom));
   }
 
@@ -109,7 +109,7 @@
   @media (display-mode: standalone) and (max-width: 1024px),
     (display-mode: standalone) and (pointer: coarse) {
     :root {
-      --app-top-inset: max(3.75rem, calc(env(safe-area-inset-top) + 1rem));
+      --app-top-inset: max(4.5rem, calc(env(safe-area-inset-top) + 1.5rem));
       --app-bottom-inset: max(0.75rem, env(safe-area-inset-bottom));
     }
   }
