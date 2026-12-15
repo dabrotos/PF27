@@ -117,7 +117,7 @@ export const StandingsView: React.FC<StandingsViewProps> = ({
 
   if (!user) {
     return (
-      <Card variant="matte" className="mx-auto max-w-lg p-10 text-center">
+      <Card className="mx-auto max-w-lg p-10 text-center">
         <Lock className="mx-auto h-10 w-10 text-brand" />
         <h2 className="mt-4 text-lg font-bold text-foreground">{t.standings.guestTitle}</h2>
         <p className="mt-2 text-sm text-muted-foreground">{t.standings.guestDesc}</p>

@@ -61,20 +61,20 @@ export const TopBar: React.FC<TopBarProps> = ({
   ].slice(0, 6) as Array<{id: AppView; label: string}>;
 
   return (
-    <header className="pointer-events-none fixed top-0 inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] sm:pt-4">
-      <div className="pointer-events-auto liquid-glass flex h-14 items-center justify-between gap-1.5 sm:gap-3 lg:gap-4 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-2 sm:px-4 backdrop-blur-2xl">
+    <header className="pointer-events-none absolute top-0 inset-x-0 z-40 mx-auto w-full max-w-6xl box-border pt-[max(0.875rem,env(safe-area-inset-top))] sm:pt-[max(1rem,env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))]">
+      <div className="pointer-events-auto liquid-glass flex h-14 w-full max-w-full min-w-0 items-center justify-between gap-1.5 sm:gap-3 lg:gap-4 overflow-hidden rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-2.5 sm:px-4 backdrop-blur-2xl">
         {/* Logo */}
         <button
           type="button"
           onClick={() => onNavigate('catalog')}
-          className="inline-flex items-center gap-1.5 sm:gap-2.5 text-sm sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 cursor-pointer hover:text-brand transition-colors pl-0.5 sm:pl-1 ios-press"
+          className="inline-flex min-w-0 items-center gap-1.5 sm:gap-2.5 text-sm sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap shrink cursor-pointer hover:text-brand transition-colors pl-0.5 sm:pl-1 ios-press"
         >
           <img
             src="/logo.png"
             alt="PlaceFest"
             className="h-6 w-6 sm:h-7 sm:w-7 rounded-full object-cover shrink-0 bg-white ring-1 ring-black/10"
           />
-          <span>PlaceFest</span>
+          <span className="truncate">PlaceFest</span>
         </button>
 
         {/* Section Links */}
@@ -205,10 +205,10 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   ];
 
   return (
-    <div className="pointer-events-none fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] inset-x-0 z-40 mx-auto w-full max-w-6xl px-4 sm:px-6 md:hidden">
+    <div className="pointer-events-none absolute bottom-0 inset-x-0 z-40 mx-auto w-full max-w-6xl box-border pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] md:hidden">
       <nav
         aria-label={t.nav.mobileNavAria}
-        className={`pointer-events-auto liquid-glass grid h-14 w-full ${
+        className={`pointer-events-auto liquid-glass grid h-14 w-full max-w-full min-w-0 overflow-hidden ${
           tabs.length === 4 ? 'grid-cols-4' : 'grid-cols-3'
         } gap-1 rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 p-1 backdrop-blur-2xl`}
       >

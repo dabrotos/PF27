@@ -68,6 +68,11 @@ export default function App() {
   navStateRef.current = navState;
   const navHistoryRef = useRef(navHistory);
   navHistoryRef.current = navHistory;
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const scrollToTop = useCallback(() => {
+    scrollContainerRef.current?.scrollTo({top: 0, behavior: 'auto'});
+  }, []);
 
   const setView = useCallback(
     (nextView: AppView, nextEventId?: number | null, direction: 'push' | 'pop' = 'push') => {
@@ -214,7 +219,7 @@ export default function App() {
         } catch {
           // ignore
         }
-        window.scrollTo({top: 0, behavior: 'auto'});
+        scrollToTop();
       }
 
       if (uPrivileged && !nextUser.two_fa_enabled) {
@@ -271,9 +276,9 @@ export default function App() {
       } catch {
         // ignore history sandbox restrictions
       }
-      window.scrollTo({top: 0, behavior: 'auto'});
+      scrollToTop();
     },
-    [],
+    [scrollToTop],
   );
 
   const goBack = useCallback(() => {
@@ -281,7 +286,7 @@ export default function App() {
     if (stack.length === 0) {
       if (navStateRef.current.view !== 'catalog') {
         setNavState({view: 'catalog', eventId: null, direction: 'pop'});
-        window.scrollTo({top: 0, behavior: 'auto'});
+        scrollToTop();
       }
       return;
     }
@@ -289,8 +294,8 @@ export default function App() {
     const target = nextStack.pop()!;
     setNavHistory(nextStack);
     setNavState({view: target.view, eventId: target.eventId, direction: 'pop'});
-    window.scrollTo({top: 0, behavior: 'auto'});
-  }, []);
+    scrollToTop();
+  }, [scrollToTop]);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -300,15 +305,15 @@ export default function App() {
         const target = nextStack.pop()!;
         setNavHistory(nextStack);
         setNavState({view: target.view, eventId: target.eventId, direction: 'pop'});
-        window.scrollTo({top: 0, behavior: 'auto'});
+        scrollToTop();
       } else if (navStateRef.current.view !== 'catalog' && navStateRef.current.view !== 'setup') {
         setNavState({view: 'catalog', eventId: null, direction: 'pop'});
-        window.scrollTo({top: 0, behavior: 'auto'});
+        scrollToTop();
       }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [scrollToTop]);
 
   const swipeEnabled =
     (navHistory.length > 0 || view !== 'catalog') &&
@@ -345,7 +350,7 @@ export default function App() {
   };
 
   return (
-    <div className="relative min-h-screen flex flex-col text-foreground">
+    <div className="relative h-[100dvh] w-full overflow-hidden flex flex-col text-foreground">
       {/* Storm Grey / Matte Black / Safety Orange Mesh Backdrop with 4 blurred orbs */}
       <div
         aria-hidden="true"
@@ -425,12 +430,21 @@ export default function App() {
         </div>
       )}
 
+      <div
+        className={`relative flex-1 min-h-0 w-full ${
+          !setupStatus?.setupRequired ? 'app-scroll-mask' : ''
+        }`}
+      >
+        <div
+          ref={scrollContainerRef}
+          className="h-full w-full overflow-y-auto overflow-x-clip overscroll-y-contain flex flex-col app-scroll-container"
+        >
       <main
-        className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip px-4 sm:px-6 ${
+        className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] ${
           !setupStatus?.setupRequired
-            ? 'pt-[calc(5.25rem+env(safe-area-inset-top))] sm:pt-24'
+            ? 'pt-[calc(5.25rem+env(safe-area-inset-top))] sm:pt-[calc(5.75rem+env(safe-area-inset-top))]'
             : 'pt-8 sm:pt-10'
-        } pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-12 ${
+        } pb-[calc(6.25rem+env(safe-area-inset-bottom))] md:pb-12 ${
           swipeEnabled ? 'touch-pan-y' : ''
         }`}
         style={
@@ -610,7 +624,7 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="relative hidden md:block mx-auto w-full max-w-6xl px-4 sm:px-6 pb-8">
+      <footer className="relative hidden md:block mx-auto w-full max-w-6xl pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] pb-8">
         <div className="liquid-glass w-full min-h-14 flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-3 gap-y-2 rounded-[28px] lg:rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-4 sm:px-5 py-2 lg:py-0 text-xs text-muted-foreground backdrop-blur-2xl">
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="inline-flex items-center gap-2 font-bold tracking-tight text-foreground shrink-0">
@@ -684,6 +698,8 @@ export default function App() {
           </div>
         </div>
       </footer>
+        </div>
+      </div>
 
       {!setupStatus?.setupRequired && (
         <MobileBottomNav
