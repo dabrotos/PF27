@@ -194,7 +194,7 @@ export const ApplicationModal: React.FC<ApplicationModalProps> = ({
 
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-w-2xl max-md:h-full">
         <DialogHeader>
           <div className="text-xs text-muted-foreground">{t.applicationModal.subtitle}</div>
           <DialogTitle>{event.title}</DialogTitle>
