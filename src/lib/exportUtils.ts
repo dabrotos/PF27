@@ -206,7 +206,7 @@ export function exportToCsv(
   const dateStamp = new Date().toISOString().slice(0, 10);
   const escapeCell = (val: string | number) => {
     let s = String(val ?? '');
-    if (typeof val === 'string' && /^[=+\-@\t\r]/.test(s)) {
+    if (typeof val === 'string' && /^\s*[=+\-@\t\r]/.test(s)) {
       s = `'${s}`;
     }
     if (/[";\n\r,]/.test(s)) return `"${s.replace(/"/g, '""')}"`;

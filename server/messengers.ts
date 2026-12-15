@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import {dbAll, dbGet, dbRun} from './db.ts';
+import {dbAll, dbGet, dbRun, updateEnvVariables} from './db.ts';
 
 export type MessengerProvider = 'telegram' | 'max' | 'vk';
 
@@ -416,14 +416,22 @@ export async function syncMessengerWebhooks(appBaseUrl: string): Promise<{
 
   const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   if (tgToken) {
-    const tgSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+    let tgSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+    if (!tgSecret) {
+      tgSecret = crypto.randomBytes(24).toString('hex');
+      try {
+        updateEnvVariables({TELEGRAM_WEBHOOK_SECRET: tgSecret});
+      } catch {
+        process.env.TELEGRAM_WEBHOOK_SECRET = tgSecret;
+      }
+    }
     try {
       const res = await fetch(`https://api.telegram.org/bot${tgToken}/setWebhook`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           url: `${cleanBase}/api/v1/bots/telegram/webhook`,
-          ...(tgSecret ? {secret_token: tgSecret} : {}),
+          secret_token: tgSecret,
         }),
       });
       const json = (await res.json().catch(() => ({}))) as {ok?: boolean; description?: string};
@@ -438,7 +446,15 @@ export async function syncMessengerWebhooks(appBaseUrl: string): Promise<{
 
   const maxToken = (process.env.MAX_BOT_TOKEN || '').trim();
   if (maxToken) {
-    const maxSecret = (process.env.MAX_WEBHOOK_SECRET || '').trim();
+    let maxSecret = (process.env.MAX_WEBHOOK_SECRET || '').trim();
+    if (!maxSecret) {
+      maxSecret = crypto.randomBytes(24).toString('hex');
+      try {
+        updateEnvVariables({MAX_WEBHOOK_SECRET: maxSecret});
+      } catch {
+        process.env.MAX_WEBHOOK_SECRET = maxSecret;
+      }
+    }
     try {
       const res = await fetch('https://platform-api.max.ru/subscriptions', {
         method: 'POST',
@@ -449,7 +465,7 @@ export async function syncMessengerWebhooks(appBaseUrl: string): Promise<{
         body: JSON.stringify({
           url: `${cleanBase}/api/v1/bots/max/webhook`,
           update_types: ['bot_started', 'message_created'],
-          ...(maxSecret ? {secret: maxSecret} : {}),
+          secret: maxSecret,
         }),
       });
       const body = await res.text().catch(() => '');

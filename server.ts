@@ -213,17 +213,23 @@ async function startServer() {
   app.use(express.json({limit: '4mb'}));
 
   app.get('/.well-known/security.txt', (req, res) => {
-    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'placefest.ru')
+    const rawHostCandidate = String(req.headers['x-forwarded-host'] || req.headers.host || 'placefest.ru')
       .split(',')[0]
       .trim()
-      .replace(/[^a-zA-Z0-9.:-]/g, '');
+      .toLowerCase();
+    const rawHost =
+      rawHostCandidate.length <= 253 &&
+      !rawHostCandidate.includes('..') &&
+      /^[a-z0-9.-]+(?::\d{1,5})?$/.test(rawHostCandidate)
+        ? rawHostCandidate
+        : 'placefest.ru';
     const hostnameOnly = rawHost.split(':')[0] || 'placefest.ru';
     const isIpOrLocal =
       hostnameOnly === 'localhost' ||
       /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostnameOnly) ||
       hostnameOnly.includes(':');
     const proto = isHttpsRequest(req) ? 'https' : 'http';
-    const canonicalOrigin = `${proto}://${rawHost || 'placefest.ru'}`;
+    const canonicalOrigin = `${proto}://${rawHost}`;
 
     const envFromMatch = String(process.env.SMTP_FROM || '').match(
       /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i,

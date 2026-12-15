@@ -273,8 +273,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               : spotlightLifecycle.registration.isOpen;
             return (
               <div
+                role="link"
+                tabIndex={0}
                 onMouseEnter={() => setSelectedWeatherEvent(spotlight)}
-                className="relative overflow-hidden rounded-[20px] border border-white/40 dark:border-white/22 bg-[#141517] min-h-[260px] sm:min-h-[300px] flex flex-col justify-end"
+                onClick={(e) => {
+                  if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+                  onSelectEvent(spotlight.id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter' && e.key !== ' ') return;
+                  if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+                  e.preventDefault();
+                  onSelectEvent(spotlight.id);
+                }}
+                className="relative overflow-hidden rounded-[20px] border border-white/40 dark:border-white/22 bg-[#141517] min-h-[260px] sm:min-h-[300px] flex flex-col justify-end cursor-pointer"
               >
                 {(spotlight.image_url || spotlight.image_mobile_url) && (
                   <>
@@ -708,7 +720,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               >
                 <Card
                   interactive
-                  className="group relative flex h-full flex-col overflow-hidden"
+                  role="link"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+                    onSelectEvent(ev.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+                    e.preventDefault();
+                    onSelectEvent(ev.id);
+                  }}
+                  className="group relative flex h-full flex-col overflow-hidden cursor-pointer"
                 >
                   <div
                     className={`relative w-full bg-[#141517] overflow-hidden ${

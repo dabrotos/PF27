@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {isIP} from 'node:net';
 import type {Express, NextFunction, Request, Response} from 'express';
 import QRCode from 'qrcode';
 import {
@@ -55,7 +56,7 @@ import {
 } from './scoring.ts';
 import {registerSetupRoutes} from './setup.ts';
 import {buildOtpAuthUri, generateTotpSecret, verifyTotpCode} from './totp.ts';
-import {validateApplicationValues} from './validation.ts';
+import {isSafeRegexPattern, validateApplicationValues} from './validation.ts';
 import {
   getDefaultMetricForFormat,
   hasEventEnded,
@@ -134,6 +135,10 @@ function getCached<T>(key: string): T | null {
 }
 
 function setCached(key: string, data: unknown, ttlMs = 30_000): void {
+  if (responseCache.size >= 500 && !responseCache.has(key)) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey) responseCache.delete(oldestKey);
+  }
   responseCache.set(key, {expiresAt: Date.now() + ttlMs, data});
 }
 
@@ -749,6 +754,10 @@ export function registerApiRoutes(app: Express): void {
           // Return DB matches gracefully when offline or geocoder unavailable
         }
 
+        if (citySearchCache.size >= 500 && !citySearchCache.has(cacheKey)) {
+          const oldestKey = citySearchCache.keys().next().value;
+          if (oldestKey) citySearchCache.delete(oldestKey);
+        }
         citySearchCache.set(cacheKey, {ts: Date.now(), items: results.slice(0, 25)});
       }
 
@@ -770,8 +779,23 @@ export function registerApiRoutes(app: Express): void {
 
       const cleanRu = String(nameRu || '').trim();
       const cleanEn = String(nameEn || cleanRu).trim();
-      if (!countryId || !cleanRu || lat === undefined || lng === undefined) {
-        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите страну, город и координаты'});
+      const parsedLat = Number(lat);
+      const parsedLng = Number(lng);
+      if (
+        !countryId ||
+        !cleanRu ||
+        cleanRu.length > 100 ||
+        cleanEn.length > 100 ||
+        lat === undefined ||
+        lng === undefined ||
+        !Number.isFinite(parsedLat) ||
+        !Number.isFinite(parsedLng) ||
+        parsedLat < -90 ||
+        parsedLat > 90 ||
+        parsedLng < -180 ||
+        parsedLng > 180
+      ) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите страну, город и корректные координаты'});
         return;
       }
 
@@ -803,8 +827,8 @@ export function registerApiRoutes(app: Express): void {
         country.id,
         cleanRu,
         cleanEn,
-        Number(lat),
-        Number(lng),
+        Number(parsedLat.toFixed(6)),
+        Number(parsedLng.toFixed(6)),
       );
       const created = await dbGet<Record<string, unknown>>(
         `SELECT c.*, co.iso AS country_iso, co.name_ru AS country_name, co.name_en AS country_name_en
@@ -1590,7 +1614,8 @@ export function registerApiRoutes(app: Express): void {
         req.authUser!.id,
       );
 
-      if (!row || !row.verification_token || row.verification_token !== (code || '').trim()) {
+      const cleanCode = String(code || '').trim();
+      if (!row || !row.verification_token || !cleanCode || !safeTimingEquals(row.verification_token, cleanCode)) {
         res.status(400).json({
           code: 'INVALID_VERIFICATION_CODE',
           message: 'Неверный код подтверждения email',
@@ -2578,10 +2603,25 @@ export function registerApiRoutes(app: Express): void {
         imageMobileUrl,
       } = req.body as Record<string, unknown>;
 
+      const ALLOWED_EVENT_FORMATS = new Set(['car_audio', 'tuning_expo', 'city_quest', 'quiz', 'sport']);
       if (!title || !format || !countryId || !cityId || !startDate || !endDate || !applicationDeadline) {
         res.status(400).json({
           code: 'VALIDATION_ERROR',
           message: 'Заполните обязательные параметры мероприятия',
+        });
+        return;
+      }
+      if (!ALLOWED_EVENT_FORMATS.has(String(format))) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Некорректный формат мероприятия',
+        });
+        return;
+      }
+      if (String(title).trim().length > 200 || String(description || '').trim().length > 10000) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Превышена допустимая длина названия или описания мероприятия',
         });
         return;
       }
@@ -2755,7 +2795,15 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
+      const ALLOWED_EVENT_FORMATS = new Set(['car_audio', 'tuning_expo', 'city_quest', 'quiz', 'sport']);
       const nextFormat = body.format !== undefined ? String(body.format) : String(existing.format);
+      if (!ALLOWED_EVENT_FORMATS.has(nextFormat)) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Некорректный формат мероприятия',
+        });
+        return;
+      }
       let nextImageUrl = existing.image_url ? String(existing.image_url) : null;
       if (body.imageUrl !== undefined) {
         const imageCheck = sanitizeEventImageUrl(body.imageUrl);
@@ -3374,9 +3422,38 @@ export function registerApiRoutes(app: Express): void {
         dependsOnValue,
       } = req.body as Record<string, unknown>;
 
+      const ALLOWED_FIELD_TYPES = new Set([
+        'text',
+        'number',
+        'select',
+        'multiselect',
+        'date',
+        'phone',
+        'license_plate',
+        'checkbox',
+        'radio',
+      ]);
       if (!label || !type) {
         res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите название и тип поля'});
         return;
+      }
+      if (!ALLOWED_FIELD_TYPES.has(String(type))) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Неподдерживаемый тип поля формы'});
+        return;
+      }
+      if (
+        validationRule &&
+        typeof validationRule === 'object' &&
+        'regex' in validationRule &&
+        (validationRule as {regex?: unknown}).regex !== undefined &&
+        (validationRule as {regex?: unknown}).regex !== null &&
+        String((validationRule as {regex?: unknown}).regex).trim() !== ''
+      ) {
+        const regexCheck = isSafeRegexPattern((validationRule as {regex?: unknown}).regex);
+        if (!regexCheck.ok) {
+          res.status(400).json({code: 'INVALID_VALIDATION_REGEX', message: regexCheck.message});
+          return;
+        }
       }
 
       const existingFields = await dbAll<{id: number; field_order: number}>(
@@ -3491,6 +3568,36 @@ export function registerApiRoutes(app: Express): void {
         dependsOnValue,
         fieldOrder,
       } = req.body as Record<string, unknown>;
+
+      const ALLOWED_FIELD_TYPES = new Set([
+        'text',
+        'number',
+        'select',
+        'multiselect',
+        'date',
+        'phone',
+        'license_plate',
+        'checkbox',
+        'radio',
+      ]);
+      if (type !== undefined && !ALLOWED_FIELD_TYPES.has(String(type))) {
+        res.status(400).json({code: 'VALIDATION_ERROR', message: 'Неподдерживаемый тип поля формы'});
+        return;
+      }
+      if (
+        validationRule &&
+        typeof validationRule === 'object' &&
+        'regex' in validationRule &&
+        (validationRule as {regex?: unknown}).regex !== undefined &&
+        (validationRule as {regex?: unknown}).regex !== null &&
+        String((validationRule as {regex?: unknown}).regex).trim() !== ''
+      ) {
+        const regexCheck = isSafeRegexPattern((validationRule as {regex?: unknown}).regex);
+        if (!regexCheck.ok) {
+          res.status(400).json({code: 'INVALID_VALIDATION_REGEX', message: regexCheck.message});
+          return;
+        }
+      }
 
       await dbRun(
         `UPDATE form_fields SET
@@ -4489,7 +4596,7 @@ export function registerApiRoutes(app: Express): void {
 
       const escapeCsvCell = (raw: unknown): string => {
         let s = String(raw ?? '');
-        if (/^[=+\-@\t\r]/.test(s)) {
+        if (/^\s*[=+\-@\t\r]/.test(s)) {
           s = `'${s}`;
         }
         if (/[";\n\r,]/.test(s)) {
@@ -5405,8 +5512,24 @@ export function registerApiRoutes(app: Express): void {
 
   app.get(
     `${apiPrefix}/events/:id/teams/lookup`,
+    optionalAuth,
     ah(async (req, res) => {
       const eventId = Number(req.params.id);
+      const ev = await dbGet<{id: number; status: string}>(
+        `SELECT id, status FROM events WHERE id = ?`,
+        eventId,
+      );
+      if (!ev) {
+        res.status(404).json({code: 'EVENT_NOT_FOUND', message: 'Мероприятие не найдено'});
+        return;
+      }
+      if (ev.status !== 'published') {
+        const access = await getEffectiveEventAccess(req.authUser?.id, eventId);
+        if (!access.canObserve) {
+          res.status(404).json({code: 'EVENT_HIDDEN', message: 'Мероприятие скрыто или не опубликовано'});
+          return;
+        }
+      }
       const name = String(req.query.name || '').trim();
       if (!name) {
         res.json({found: false});
@@ -6978,8 +7101,19 @@ export function registerApiRoutes(app: Express): void {
   app.get(
     `${apiPrefix}/widgets/live`,
     ah(async (req, res) => {
-      const lat = Number(req.query.lat ?? 55.79);
-      const lng = Number(req.query.lng ?? 49.12);
+      const lat = req.query.lat !== undefined ? Number(req.query.lat) : 55.79;
+      const lng = req.query.lng !== undefined ? Number(req.query.lng) : 49.12;
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180
+      ) {
+        res.status(400).json({code: 'INVALID_COORDS', message: 'Некорректные координаты'});
+        return;
+      }
       const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
       const now = Date.now();
       const TTL = 10 * 60 * 1000;
@@ -7008,6 +7142,10 @@ export function registerApiRoutes(app: Express): void {
                 windSpeed: Math.round((json.current.wind_speed_10m ?? 0) * 10) / 10,
                 weatherCode: json.current.weather_code ?? 0,
               };
+              if (weatherCache.size >= 500 && !weatherCache.has(cacheKey)) {
+                const oldestKey = weatherCache.keys().next().value;
+                if (oldestKey) weatherCache.delete(oldestKey);
+              }
               weatherCache.set(cacheKey, {ts: now, data: weather});
             }
           }
@@ -7052,7 +7190,8 @@ export function registerApiRoutes(app: Express): void {
       // strip IPv4 port e.g. 1.2.3.4:12345
       ip = ip.split(':')[0];
     }
-    return ip || null;
+    if (!ip || isIP(ip) === 0) return null;
+    return ip;
   };
 
   const isPrivateOrLocalIp = (ip: string): boolean => {
@@ -7637,6 +7776,10 @@ export function registerApiRoutes(app: Express): void {
     `${apiPrefix}/bots/telegram/webhook`,
     ah(async (req, res) => {
       const expectedSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+      if (!expectedSecret && process.env.NODE_ENV === 'production') {
+        res.status(403).json({code: 'WEBHOOK_SECRET_NOT_CONFIGURED', message: 'Forbidden'});
+        return;
+      }
       if (expectedSecret) {
         const providedSecret = String(req.headers['x-telegram-bot-api-secret-token'] || '');
         if (!providedSecret || !safeTimingEquals(expectedSecret, providedSecret)) {
@@ -7654,6 +7797,10 @@ export function registerApiRoutes(app: Express): void {
     `${apiPrefix}/bots/max/webhook`,
     ah(async (req, res) => {
       const expectedSecret = (process.env.MAX_WEBHOOK_SECRET || '').trim();
+      if (!expectedSecret && process.env.NODE_ENV === 'production') {
+        res.status(403).json({code: 'WEBHOOK_SECRET_NOT_CONFIGURED', message: 'Forbidden'});
+        return;
+      }
       if (expectedSecret) {
         const providedSecret = String(
           req.headers['x-max-bot-api-secret'] || req.headers['x-webhook-secret'] || '',
@@ -7761,6 +7908,10 @@ export function registerApiRoutes(app: Express): void {
       };
 
       const expectedSecret = (process.env.VK_CALLBACK_SECRET || '').trim();
+      if (!expectedSecret && process.env.NODE_ENV === 'production') {
+        res.status(403).type('text/plain').send('forbidden');
+        return;
+      }
       if (expectedSecret) {
         const providedSecret = typeof payload?.secret === 'string' ? payload.secret : '';
         if (!providedSecret || !safeTimingEquals(expectedSecret, providedSecret)) {

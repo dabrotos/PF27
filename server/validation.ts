@@ -73,6 +73,38 @@ function isFormFieldVisible(
   return parentVal !== '';
 }
 
+export function isSafeRegexPattern(
+  pattern: unknown,
+): {ok: true; regex: RegExp} | {ok: false; message: string} {
+  if (typeof pattern !== 'string') {
+    return {ok: false, message: 'Регулярное выражение должно быть строкой'};
+  }
+  const trimmed = pattern.trim();
+  if (!trimmed) {
+    return {ok: false, message: 'Регулярное выражение не может быть пустым'};
+  }
+  if (trimmed.length > 200) {
+    return {ok: false, message: 'Регулярное выражение слишком длинное (максимум 200 символов)'};
+  }
+  // Reject nested quantifiers / catastrophic backtracking patterns and backreferences in loops
+  if (
+    /\((?:[^()\\]|\\.)*(?:[*+]|\{\d*,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[*+?{])/.test(trimmed) ||
+    /(?:\*\*|\+\+|\+\*|\*\+|\}\s*[*+{])/.test(trimmed) ||
+    /\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:[*+]|\{\d*,\d*\})/.test(trimmed) ||
+    /\\[1-9]/.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      message: 'Слишком сложное регулярное выражение (возможен ReDoS при проверке)',
+    };
+  }
+  try {
+    return {ok: true, regex: new RegExp(trimmed)};
+  } catch {
+    return {ok: false, message: 'Некорректный синтаксис регулярного выражения'};
+  }
+}
+
 export async function validateApplicationValues(
   eventId: number,
   valuesByFieldId: Record<string, string>,
@@ -121,6 +153,16 @@ export async function validateApplicationValues(
     }
 
     if (!raw) continue;
+
+    if (raw.length > 5000) {
+      errors.push({
+        fieldId: field.id,
+        fieldKey: field.field_key,
+        label: field.label,
+        message: `Поле «${field.label}» превышает максимальную длину (5000 символов)`,
+      });
+      continue;
+    }
 
     if (field.type === 'number') {
       const num = Number(raw);
@@ -243,9 +285,9 @@ export async function validateApplicationValues(
     }
 
     if (field.type === 'text' && rule.regex) {
-      try {
-        const re = new RegExp(rule.regex);
-        if (!re.test(raw)) {
+      const regexCheck = isSafeRegexPattern(rule.regex);
+      if (regexCheck.ok) {
+        if (!regexCheck.regex.test(raw)) {
           errors.push({
             fieldId: field.id,
             fieldKey: field.field_key,
@@ -253,8 +295,6 @@ export async function validateApplicationValues(
             message: `Поле «${field.label}» не соответствует формату`,
           });
         }
-      } catch {
-        // Ignore malformed custom regex
       }
     }
   }
