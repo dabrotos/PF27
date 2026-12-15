@@ -96,19 +96,20 @@
   }
 
   :root {
-    --app-top-inset: max(0.75rem, env(safe-area-inset-top));
+    --app-top-inset: max(1.25rem, calc(env(safe-area-inset-top) + 0.75rem));
     --app-bottom-inset: max(0.75rem, env(safe-area-inset-bottom));
   }
 
-  @media (min-width: 640px) {
+  @media (min-width: 768px) {
     :root {
       --app-top-inset: max(1rem, env(safe-area-inset-top));
     }
   }
 
-  @media (display-mode: standalone) {
+  @media (display-mode: standalone) and (max-width: 1024px),
+    (display-mode: standalone) and (pointer: coarse) {
     :root {
-      --app-top-inset: max(3rem, calc(env(safe-area-inset-top) + 0.5rem));
+      --app-top-inset: max(3.75rem, calc(env(safe-area-inset-top) + 1rem));
       --app-bottom-inset: max(0.75rem, env(safe-area-inset-bottom));
     }
   }

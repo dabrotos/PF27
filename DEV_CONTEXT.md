@@ -25,7 +25,7 @@
 - **PWA / iOS Safari (`index.html`, `src/index.css`, `src/App.tsx`)**:
   - `viewport`: `width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover` + `apple-mobile-web-app-status-bar-style="black-translucent"`.
   - Для полноэкранного режима PWA используется естественный `min-h-screen` + `window.scrollTo` (без `h-[100dvh]` и `overflow: hidden` на `html/body`, которые на iOS обрезали нижнюю область экрана).
-  - В `@media (display-mode: standalone)` заданы `--app-top-inset: max(3rem, calc(env(safe-area-inset-top) + 0.5rem))` и `--app-bottom-inset: max(0.75rem, env(safe-area-inset-bottom))`.
+  - На мобильных `< 768px` `--app-top-inset: max(1.25rem, calc(env(safe-area-inset-top) + 0.75rem))`, а в `@media (display-mode: standalone)` на тач/мобильных устройствах `--app-top-inset: max(3.75rem, calc(env(safe-area-inset-top) + 1rem))` и `--app-bottom-inset: max(0.75rem, env(safe-area-inset-bottom))`, чтобы хэддер не заходил в верхнюю область размытия iPhone.
   - Прокручиваемый контент скрывается за прозрачным хэддером и футером за счёт дублированного живого `MeshBackdrop` с `chrome-backdrop-veil` (`z-30` с `mask-image`).
 - **Деплой и вебхуки**:
   - URL предпросмотра (`ais-dev-*`, `ais-pre-*`) закрыты внешним cookie-check (`302`), поэтому вебхуки Telegram там недоступны — используется polling; на кастомном HTTPS-домене в проде (`INSTALL_SPRINTHOST.md`, `sprinthost-deploy/`) можно включать webhook через кабинет владельца.
