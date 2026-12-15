@@ -51,6 +51,42 @@ const StandingsView = lazy(() =>
   import('./components/StandingsView').then((m) => ({default: m.StandingsView})),
 );
 
+const MeshBackdrop: React.FC<{isDark: boolean; className: string}> = ({
+  isDark,
+  className,
+}) => (
+  <div aria-hidden="true" className={className}>
+    <div
+      className="absolute inset-0 transition-opacity duration-300"
+      style={{
+        background: isDark
+          ? 'radial-gradient(120% 100% at 15% 0%, #242830 0%, #121316 58%, #181B20 100%)'
+          : 'radial-gradient(120% 100% at 15% 0%, #E7EAEE 0%, #D5D9DF 58%, #E2E5E9 100%)',
+      }}
+    />
+    <div
+      className={`mesh-orb mesh-orb-1 absolute -top-28 -left-24 h-[30rem] w-[30rem] rounded-full ${
+        isDark ? 'bg-[#4B515A]/45' : 'bg-white/80'
+      }`}
+    />
+    <div
+      className={`mesh-orb mesh-orb-2 absolute top-12 -right-24 h-[28rem] w-[28rem] rounded-full ${
+        isDark ? 'bg-[#FF5F00]/26' : 'bg-[#FF5F00]/22'
+      }`}
+    />
+    <div
+      className={`mesh-orb mesh-orb-3 absolute bottom-[-8rem] left-[16%] h-[32rem] w-[32rem] rounded-full ${
+        isDark ? 'bg-[#3A4049]/50' : 'bg-[#9CA4B0]/45'
+      }`}
+    />
+    <div
+      className={`mesh-orb mesh-orb-1 absolute bottom-[10%] right-[12%] h-[22rem] w-[22rem] rounded-full ${
+        isDark ? 'bg-[#FF6E1A]/20' : 'bg-[#FF7A2E]/18'
+      }`}
+    />
+  </div>
+);
+
 export default function App() {
   const [navState, setNavState] = useState<{
     view: AppView;
@@ -68,10 +104,9 @@ export default function App() {
   navStateRef.current = navState;
   const navHistoryRef = useRef(navHistory);
   navHistoryRef.current = navHistory;
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const scrollToTop = useCallback(() => {
-    scrollContainerRef.current?.scrollTo({top: 0, behavior: 'auto'});
+    window.scrollTo({top: 0, behavior: 'auto'});
   }, []);
 
   const setView = useCallback(
@@ -350,41 +385,20 @@ export default function App() {
   };
 
   return (
-    <div className="fixed inset-0 w-full overflow-hidden flex flex-col text-foreground">
+    <div className="relative min-h-screen flex flex-col text-foreground">
       {/* Storm Grey / Matte Black / Safety Orange Mesh Backdrop with 4 blurred orbs */}
-      <div
-        aria-hidden="true"
+      <MeshBackdrop
+        isDark={isDark}
         className="fixed inset-0 -z-10 overflow-hidden pointer-events-none"
-      >
-        <div
-          className="absolute inset-0 transition-opacity duration-300"
-          style={{
-            background: isDark
-              ? 'radial-gradient(120% 100% at 15% 0%, #242830 0%, #121316 58%, #181B20 100%)'
-              : 'radial-gradient(120% 100% at 15% 0%, #E7EAEE 0%, #D5D9DF 58%, #E2E5E9 100%)',
-          }}
+      />
+
+      {/* Top/Bottom chrome veil using the exact live mesh backdrop so scrolled content disappears behind TopBar & MobileBottomNav while preserving full background transparency */}
+      {!setupStatus?.setupRequired && (
+        <MeshBackdrop
+          isDark={isDark}
+          className="fixed inset-0 z-30 overflow-hidden pointer-events-none chrome-backdrop-veil"
         />
-        <div
-          className={`mesh-orb mesh-orb-1 absolute -top-28 -left-24 h-[30rem] w-[30rem] rounded-full ${
-            isDark ? 'bg-[#4B515A]/45' : 'bg-white/80'
-          }`}
-        />
-        <div
-          className={`mesh-orb mesh-orb-2 absolute top-12 -right-24 h-[28rem] w-[28rem] rounded-full ${
-            isDark ? 'bg-[#FF5F00]/26' : 'bg-[#FF5F00]/22'
-          }`}
-        />
-        <div
-          className={`mesh-orb mesh-orb-3 absolute bottom-[-8rem] left-[16%] h-[32rem] w-[32rem] rounded-full ${
-            isDark ? 'bg-[#3A4049]/50' : 'bg-[#9CA4B0]/45'
-          }`}
-        />
-        <div
-          className={`mesh-orb mesh-orb-1 absolute bottom-[10%] right-[12%] h-[22rem] w-[22rem] rounded-full ${
-            isDark ? 'bg-[#FF6E1A]/20' : 'bg-[#FF7A2E]/18'
-          }`}
-        />
-      </div>
+      )}
 
       {!setupStatus?.setupRequired && (
         <TopBar
@@ -430,21 +444,12 @@ export default function App() {
         </div>
       )}
 
-      <div
-        className={`relative flex-1 min-h-0 w-full ${
-          !setupStatus?.setupRequired ? 'app-scroll-mask' : ''
-        }`}
-      >
-        <div
-          ref={scrollContainerRef}
-          className="h-full w-full overflow-y-auto overflow-x-clip overscroll-y-contain flex flex-col app-scroll-container"
-        >
       <main
         className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] ${
           !setupStatus?.setupRequired
-            ? 'pt-[calc(5.5rem+env(safe-area-inset-top))] sm:pt-[calc(6rem+env(safe-area-inset-top))]'
+            ? 'pt-[calc(4.5rem+var(--app-top-inset))]'
             : 'pt-8 sm:pt-10'
-        } pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-12 ${
+        } pb-[calc(5.25rem+var(--app-bottom-inset))] md:pb-12 ${
           swipeEnabled ? 'touch-pan-y' : ''
         }`}
         style={
@@ -698,8 +703,6 @@ export default function App() {
           </div>
         </div>
       </footer>
-        </div>
-      </div>
 
       {!setupStatus?.setupRequired && (
         <MobileBottomNav
