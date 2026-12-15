@@ -350,7 +350,7 @@ export default function App() {
   };
 
   return (
-    <div className="relative h-[100dvh] w-full overflow-hidden flex flex-col text-foreground">
+    <div className="fixed inset-0 w-full overflow-hidden flex flex-col text-foreground">
       {/* Storm Grey / Matte Black / Safety Orange Mesh Backdrop with 4 blurred orbs */}
       <div
         aria-hidden="true"
@@ -442,9 +442,9 @@ export default function App() {
       <main
         className={`mx-auto w-full max-w-6xl min-w-0 flex-1 overflow-x-clip pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] ${
           !setupStatus?.setupRequired
-            ? 'pt-[calc(5.25rem+env(safe-area-inset-top))] sm:pt-[calc(5.75rem+env(safe-area-inset-top))]'
+            ? 'pt-[calc(5.5rem+env(safe-area-inset-top))] sm:pt-[calc(6rem+env(safe-area-inset-top))]'
             : 'pt-8 sm:pt-10'
-        } pb-[calc(6.25rem+env(safe-area-inset-bottom))] md:pb-12 ${
+        } pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-12 ${
           swipeEnabled ? 'touch-pan-y' : ''
         }`}
         style={

@@ -61,7 +61,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   ].slice(0, 6) as Array<{id: AppView; label: string}>;
 
   return (
-    <header className="pointer-events-none absolute top-0 inset-x-0 z-40 mx-auto w-full max-w-6xl box-border pt-[max(0.875rem,env(safe-area-inset-top))] sm:pt-[max(1rem,env(safe-area-inset-top))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))]">
+    <header className="pointer-events-none absolute top-0 inset-x-0 z-40 mx-auto w-full max-w-6xl box-border pt-[max(0.75rem,calc(env(safe-area-inset-top)+0.375rem))] sm:pt-[max(1rem,calc(env(safe-area-inset-top)+0.375rem))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))]">
       <div className="pointer-events-auto liquid-glass flex h-14 w-full max-w-full min-w-0 items-center justify-between gap-1.5 sm:gap-3 lg:gap-4 overflow-hidden rounded-full border border-white/65 dark:border-white/30 bg-white/60 dark:bg-white/15 px-2.5 sm:px-4 backdrop-blur-2xl">
         {/* Logo */}
         <button
@@ -205,7 +205,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   ];
 
   return (
-    <div className="pointer-events-none absolute bottom-0 inset-x-0 z-40 mx-auto w-full max-w-6xl box-border pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] md:hidden">
+    <div className="pointer-events-none absolute bottom-0 inset-x-0 z-40 mx-auto w-full max-w-6xl box-border pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] md:hidden">
       <nav
         aria-label={t.nav.mobileNavAria}
         className={`pointer-events-auto liquid-glass grid h-14 w-full max-w-full min-w-0 overflow-hidden ${
