@@ -51,6 +51,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [mode, setMode] = useState<'login' | 'register' | 'reset' | 'owner'>(
     initialMode === 'owner' ? 'login' : initialMode,
   );
+  const [showResetTab, setShowResetTab] = useState(initialMode === 'reset');
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
@@ -104,6 +105,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setResetCode('');
     setResetProofToken('');
     setConfirmPassword('');
+    setShowResetTab(initialMode === 'reset');
     setMode(initialMode === 'owner' ? 'login' : initialMode);
 
     apiRequest<{items: DemoAccount[]}>('/auth/demo-accounts')
@@ -125,17 +127,56 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
   };
 
-  const switchToPasswordReset = () => {
+  const checkAccountExists = async (rawEmail: string): Promise<boolean | null> => {
+    const cleanEmail = rawEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) return null;
+    try {
+      const res = await apiRequest<{exists: boolean}>('/auth/check-email', {
+        method: 'POST',
+        body: JSON.stringify({email: cleanEmail}),
+      });
+      return Boolean(res.exists);
+    } catch {
+      return null;
+    }
+  };
+
+  const redirectToRegisterWithHint = () => {
     setTwoFaChallenge(null);
     setTwoFaCode('');
-    setMode('reset');
+    setShowResetTab(false);
+    setMode('register');
     setResetStep('request');
     setResetCode('');
     setResetProofToken('');
     setPassword('');
     setConfirmPassword('');
     setError(null);
+    setInfo(t.auth.accountNotFoundRegisterHint);
+  };
+
+  const switchToPasswordReset = async () => {
+    setError(null);
     setInfo(null);
+    const cleanEmail = email.trim();
+    if (cleanEmail) {
+      setLoading(true);
+      const exists = await checkAccountExists(cleanEmail);
+      setLoading(false);
+      if (exists === false) {
+        redirectToRegisterWithHint();
+        return;
+      }
+    }
+    setTwoFaChallenge(null);
+    setTwoFaCode('');
+    setShowResetTab(true);
+    setMode('reset');
+    setResetStep('request');
+    setResetCode('');
+    setResetProofToken('');
+    setPassword('');
+    setConfirmPassword('');
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -235,6 +276,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setLoading(true);
     setError(null);
     try {
+      if (resetStep === 'request') {
+        const exists = await checkAccountExists(email);
+        if (exists === false) {
+          redirectToRegisterWithHint();
+          return;
+        }
+      }
       const res = await apiRequest<{message: string; cooldownSeconds?: number}>(
         '/auth/password-reset',
         {
@@ -295,6 +343,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setCooldownSeconds(0);
       setResetResendCooldown(0);
       setInfo(t.auth.resetSuccess);
+      setShowResetTab(false);
       setMode('login');
       setResetStep('request');
       setResetCode('');
@@ -366,7 +415,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
       <DialogContent className="max-w-xl">
         <DialogHeader>
-          <DialogTitle>
+          <DialogTitle
+            className={!twoFaChallenge && mode === 'login' ? 'sr-only' : undefined}
+          >
             {twoFaChallenge ? (
               <span className="inline-flex items-center gap-2">
                 <ShieldCheck className="h-5 w-5 text-brand" />
@@ -384,18 +435,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         </DialogHeader>
 
         {!twoFaChallenge && (
-          <TabsList className="mt-4 w-full justify-start">
+          <TabsList
+            className={`w-full justify-center ${mode === 'login' ? 'mt-8' : 'mt-4'}`}
+          >
             {[
               {id: 'login', label: t.auth.tabLogin},
               {id: 'register', label: t.auth.tabRegister},
-              {id: 'reset', label: t.auth.tabReset},
+              ...(showResetTab || mode === 'reset'
+                ? [{id: 'reset', label: t.auth.tabReset}]
+                : []),
             ].map((tab) => (
               <TabsTrigger
                 key={tab.id}
                 active={mode === tab.id}
+                className="flex-1"
                 onClick={() => {
-                  setMode(tab.id as typeof mode);
+                  const nextMode = tab.id as typeof mode;
+                  setMode(nextMode);
+                  if (nextMode !== 'reset') {
+                    setShowResetTab(false);
+                  }
                   setError(null);
+                  setInfo(null);
                 }}
               >
                 {tab.label}
@@ -429,8 +490,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
             <button
               type="button"
-              onClick={switchToPasswordReset}
-              className="inline-flex items-center gap-1.5 font-semibold text-brand hover:underline cursor-pointer"
+              disabled={loading}
+              onClick={() => void switchToPasswordReset()}
+              className="inline-flex items-center gap-1.5 font-semibold text-brand hover:underline cursor-pointer disabled:opacity-50"
             >
               <MailCheck className="h-3.5 w-3.5" />
               {t.auth.recoverViaEmailBtn}
@@ -515,8 +577,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </label>
                 <button
                   type="button"
-                  onClick={switchToPasswordReset}
-                  className="text-xs font-medium text-brand hover:underline cursor-pointer"
+                  disabled={loading}
+                  onClick={() => void switchToPasswordReset()}
+                  className="text-xs font-medium text-brand hover:underline cursor-pointer disabled:opacity-50"
                 >
                   {t.auth.forgotPasswordLink}
                 </button>

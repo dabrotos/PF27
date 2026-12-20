@@ -385,6 +385,8 @@ export const UI_TRANSLATIONS = {
       recoverViaEmailBtn: 'Восстановить пароль по email',
       resetEmailNotice:
         'Если аккаунт с таким email существует, 6-значный код для сброса пароля отправлен на вашу почту (действует 30 минут).',
+      accountNotFoundRegisterHint:
+        'Аккаунт с таким email не найден — похоже, вы ещё не регистрировались. Завершите регистрацию ниже.',
     },
     cabinet: {
       title: 'Личный кабинет',
@@ -1463,6 +1465,8 @@ export const UI_TRANSLATIONS = {
       recoverViaEmailBtn: 'Recover password via email',
       resetEmailNotice:
         'If an account matches this email, a 6-digit recovery code has been sent to your inbox (valid for 30 minutes).',
+      accountNotFoundRegisterHint:
+        'No account was found with this email — it looks like you have not registered yet. Complete registration below.',
     },
     cabinet: {
       title: 'Personal Account',

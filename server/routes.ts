@@ -1960,6 +1960,51 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  const emailCheckRateMap = new Map<string, {count: number; resetAt: number}>();
+  const EMAIL_CHECK_WINDOW_MS = 60_000;
+  const EMAIL_CHECK_MAX_PER_WINDOW = 15;
+
+  app.post(
+    `${apiPrefix}/auth/check-email`,
+    ah(async (req, res) => {
+      const clientIp = String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+      const now = Date.now();
+      const entry = emailCheckRateMap.get(clientIp);
+      if (!entry || entry.resetAt <= now) {
+        if (emailCheckRateMap.size >= 500) {
+          const oldestKey = emailCheckRateMap.keys().next().value;
+          if (oldestKey) emailCheckRateMap.delete(oldestKey);
+        }
+        emailCheckRateMap.set(clientIp, {count: 1, resetAt: now + EMAIL_CHECK_WINDOW_MS});
+      } else {
+        if (entry.count >= EMAIL_CHECK_MAX_PER_WINDOW) {
+          res.status(429).json({
+            code: 'RATE_LIMIT',
+            message: 'Слишком много проверок. Попробуйте через минуту.',
+          });
+          return;
+        }
+        entry.count += 1;
+      }
+
+      const {email} = req.body as {email?: string};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!isValidSimpleEmail(cleanEmail)) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Укажите корректный email',
+        });
+        return;
+      }
+
+      const row = await dbGet<{id: number}>(
+        `SELECT id FROM users WHERE email = ?`,
+        cleanEmail,
+      );
+      res.json({exists: Boolean(row)});
+    }),
+  );
+
   const hashResetOtp = (code: string): string =>
     crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
 
