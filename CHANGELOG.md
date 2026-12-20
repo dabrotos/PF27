@@ -7,6 +7,9 @@
 
 ## 2026-12-20
 
+### 20. Исправлена ошибка сборки `react-is` в GitHub Actions
+- Добавлена явная зависимость `react-is` в `package.json` (required peer dependency пакета `recharts`). При чистой установке `npm install --legacy-peer-deps` в GitHub Actions (Android и iOS) Vite/Rolldown не мог найти `react-is` при сборке `recharts/es6/util/ReactUtils.js`.
+
 ### 19. Автоматическая сборка APK и IPA в отдельную ветку `mobile-releases`
 - В `.github/workflows/mobile-builds.yml` добавлен автоматический запуск на `push` в `main`/`master` (кроме изменений в `**/*.md` и `sprinthost-deploy/**`), включена отмена устаревших параллельных сборок (`concurrency`), а параметр `commit_to_branch` теперь по умолчанию `true`.
 - Добавлена поддержка опциональных переменных репозитория `MOBILE_SERVER_URL` и `MOBILE_API_BASE_URL` для автоматических сборок; публикация в `mobile-releases` сохраняет историю коммитов без `force-push` и никогда не затрагивает `main`/прод.
