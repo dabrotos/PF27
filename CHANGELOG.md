@@ -7,6 +7,13 @@
 
 ## 2026-12-20
 
+### 18. Нативные проекты Android и iOS (Capacitor) и отдельная сборка APK/IPA
+- Подключён **Capacitor 7** (`@capacitor/core`, `@capacitor/cli`, `@capacitor/android`, `@capacitor/ios`), создан `capacitor.config.json` (`ru.placefest.app`, `PlaceFest`) и обёртка `scripts/cap-sync.mjs` (поддерживает `CAPACITOR_SERVER_URL`).
+- Сгенерированы полноценные нативные проекты в папках `android/` и `ios/` и синхронизированы с чистой веб-сборкой `dist/`.
+- В `src/lib/api.ts` добавлена опциональная поддержка `VITE_API_BASE_URL` (на вебе остаётся относительный `/api/v1`).
+- Добавлен GitHub Actions workflow `.github/workflows/mobile-builds.yml` для сборки `PlaceFest-android.apk` (Ubuntu + JDK 21) и `PlaceFest-ios-unsigned.ipa` (macOS + Xcode) в артефакты/релизы или отдельную ветку `mobile-releases`.
+- Создана документация `mobile-builds/README.md`, в `tsconfig.json` исключены `android/`, `ios/`, `mobile-builds/`, `sprinthost-deploy/`, а в `.gitignore` добавлены `*.apk` и `*.ipa`. Папки мобильной сборки не попадают в `dist/` и `sprinthost-deploy/`.
+
 ### 17. Убрана иконка `logo.png` из шапки HTML-писем
 - В `server/mailer.ts` удалено встраивание `logo.png` (CID-вложение и `<img>` в шапке писем) — в тёмной шапке осталась только двухцветная надпись `PlaceFest`.
 

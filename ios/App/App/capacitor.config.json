@@ -1,0 +1,20 @@
+{
+	"appId": "ru.placefest.app",
+	"appName": "PlaceFest",
+	"webDir": "dist",
+	"backgroundColor": "#141517",
+	"server": {
+		"androidScheme": "https",
+		"iosScheme": "https"
+	},
+	"ios": {
+		"contentInset": "never",
+		"backgroundColor": "#141517",
+		"scrollEnabled": true
+	},
+	"android": {
+		"backgroundColor": "#141517",
+		"allowMixedContent": false
+	},
+	"packageClassList": []
+}

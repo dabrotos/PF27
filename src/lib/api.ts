@@ -98,7 +98,8 @@ export async function apiRequest<T = unknown>(
     headers['Idempotency-Key'] = idempotencyKey;
   }
 
-  const response = await fetch(`/api/v1${path}`, {
+  const apiBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const response = await fetch(`${apiBase}/api/v1${path}`, {
     ...fetchOptions,
     method,
     ...(requestBody !== undefined ? {body: requestBody} : {}),
