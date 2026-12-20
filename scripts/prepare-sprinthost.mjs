@@ -14,8 +14,11 @@ if (!fs.existsSync(distDir)) {
 fs.rmSync(outDir, {recursive: true, force: true});
 fs.mkdirSync(outDir, {recursive: true});
 
-// 1. Copy compiled frontend (dist/)
-fs.cpSync(distDir, path.join(outDir, 'dist'), {recursive: true});
+// 1. Copy compiled frontend (dist/), excluding chat attachments if present
+fs.cpSync(distDir, path.join(outDir, 'dist'), {
+  recursive: true,
+  filter: (src) => !src.replace(/\\/g, '/').includes('/assets/aistudio'),
+});
 
 // 2. Copy event photos referenced by /src/assets/images/...
 const srcImages = path.join(root, 'src', 'assets', 'images');

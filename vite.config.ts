@@ -45,6 +45,7 @@ export default defineConfig(() => {
           skipWaiting: true,
           clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/**'],
           runtimeCaching: [
             {
               urlPattern: ({request}) => request.mode === 'navigate',
@@ -110,6 +111,26 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
+      // Exclude chat-uploaded attachments under public/assets/aistudio from production dist/
+      {
+        name: 'exclude-chat-attachments',
+        apply: 'build',
+        writeBundle(): void {
+          const aistudioAssets = path.resolve(import.meta.dirname, 'dist', 'assets', 'aistudio');
+          if (fs.existsSync(aistudioAssets)) {
+            fs.rmSync(aistudioAssets, {recursive: true, force: true});
+          }
+        },
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const aistudioAssets = path.resolve(import.meta.dirname, 'dist', 'assets', 'aistudio');
+          if (fs.existsSync(aistudioAssets)) {
+            fs.rmSync(aistudioAssets, {recursive: true, force: true});
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

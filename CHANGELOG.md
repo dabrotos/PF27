@@ -7,6 +7,11 @@
 
 ## 2026-12-20
 
+### 12. Исключение вложений чата (`public/assets/aistudio`) из прод-сборки и Git
+- В `vite.config.ts` добавлены `workbox.globIgnores: ['**/assets/aistudio/**']` и плагин `exclude-chat-attachments`, который удаляет `dist/assets/aistudio` после сборки (вложения из чата больше не попадают ни в `dist/`, ни в кэш Service Worker).
+- В `scripts/prepare-sprinthost.mjs` добавлен фильтр, пропускающий `/assets/aistudio` при сборке архива для Sprinthost.
+- В `.gitignore` добавлена папка `public/assets/aistudio/`.
+
 ### 11. Иконка PWA в письмах и BIMI-логотип отправителя
 - В `server/mailer.ts` в шапку HTML-писем добавлена иконка PWA (`/logo.png`) рядом с названием PlaceFest: для SMTP (и копии в «Отправленные» по IMAP) она встраивается inline через CID-вложение, а для Brevo/Resend подставляется публичный URL `APP_URL/logo.png`.
 - Добавлен файл `public/bimi-logo.svg` в формате SVG Tiny PS, повторяющий иконку PWA, для настройки аватара отправителя через DNS-запись BIMI.
