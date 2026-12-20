@@ -1,6 +1,15 @@
 name: Build Android & iOS Apps
 
 on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'mobile-v*'
+    paths-ignore:
+      - '**/*.md'
+      - 'sprinthost-deploy/**'
   workflow_dispatch:
     inputs:
       server_url:
@@ -12,13 +21,14 @@ on:
         required: false
         default: ''
       commit_to_branch:
-        description: 'Also commit APK/IPA to separate mobile-releases branch (never main/prod)'
+        description: 'Commit APK/IPA to separate mobile-releases branch (never main/prod)'
         required: false
         type: boolean
-        default: false
-  push:
-    tags:
-      - 'mobile-v*'
+        default: true
+
+concurrency:
+  group: mobile-builds-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -46,12 +56,12 @@ jobs:
 
       - name: Build web assets (excluding chat attachments)
         env:
-          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || '' }}
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.MOBILE_API_BASE_URL || '' }}
         run: npm run build
 
       - name: Sync Capacitor Android
         env:
-          CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url || '' }}
+          CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url || vars.MOBILE_SERVER_URL || '' }}
         run: node scripts/cap-sync.mjs android
 
       - name: Set Android launcher icon from PWA logo
@@ -95,12 +105,12 @@ jobs:
 
       - name: Build web assets (excluding chat attachments)
         env:
-          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || '' }}
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.MOBILE_API_BASE_URL || '' }}
         run: npm run build
 
       - name: Sync Capacitor iOS
         env:
-          CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url || '' }}
+          CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url || vars.MOBILE_SERVER_URL || '' }}
         run: node scripts/cap-sync.mjs ios
 
       - name: Set iOS AppIcon (1024x1024) from PWA logo
@@ -142,7 +152,7 @@ jobs:
 
   publish-release:
     needs: [build-android, build-ios]
-    if: startsWith(github.ref, 'refs/tags/mobile-v') || github.event.inputs.commit_to_branch == 'true'
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.commit_to_branch == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -169,17 +179,25 @@ jobs:
             ${{ runner.temp }}/mobile-builds/PlaceFest-ios-unsigned.ipa
 
       - name: Commit APK & IPA to separate mobile-releases branch
-        if: github.event.inputs.commit_to_branch == 'true'
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.commit_to_branch == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git fetch origin mobile-releases || true
-          git checkout -B mobile-releases origin/mobile-releases 2>/dev/null || git checkout --orphan mobile-releases
+          if git show-ref --verify --quiet refs/remotes/origin/mobile-releases; then
+            git checkout -B mobile-releases origin/mobile-releases
+          else
+            git checkout --orphan mobile-releases
+          fi
           git rm -rf . >/dev/null 2>&1 || true
           mkdir -p mobile-builds
           git checkout "${{ github.sha }}" -- mobile-builds/README.md 2>/dev/null || true
           cp "${{ runner.temp }}/mobile-builds/PlaceFest-android.apk" mobile-builds/PlaceFest-android.apk
           cp "${{ runner.temp }}/mobile-builds/PlaceFest-ios-unsigned.ipa" mobile-builds/PlaceFest-ios-unsigned.ipa
           git add -f mobile-builds/
-          git commit -m "chore(mobile): update Android APK and iOS IPA (${GITHUB_SHA::7})" || echo "No changes to commit"
-          git push -f origin mobile-releases
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "chore(mobile): update Android APK and iOS IPA (${GITHUB_SHA::7})"
+            git push origin HEAD:refs/heads/mobile-releases
+          fi

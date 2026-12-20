@@ -7,6 +7,11 @@
 
 ## 2026-12-20
 
+### 19. Автоматическая сборка APK и IPA в отдельную ветку `mobile-releases`
+- В `.github/workflows/mobile-builds.yml` добавлен автоматический запуск на `push` в `main`/`master` (кроме изменений в `**/*.md` и `sprinthost-deploy/**`), включена отмена устаревших параллельных сборок (`concurrency`), а параметр `commit_to_branch` теперь по умолчанию `true`.
+- Добавлена поддержка опциональных переменных репозитория `MOBILE_SERVER_URL` и `MOBILE_API_BASE_URL` для автоматических сборок; публикация в `mobile-releases` сохраняет историю коммитов без `force-push` и никогда не затрагивает `main`/прод.
+- Обновлена инструкция `mobile-builds/README.md`.
+
 ### 18. Нативные проекты Android и iOS (Capacitor) и отдельная сборка APK/IPA
 - Подключён **Capacitor 7** (`@capacitor/core`, `@capacitor/cli`, `@capacitor/android`, `@capacitor/ios`), создан `capacitor.config.json` (`ru.placefest.app`, `PlaceFest`) и обёртка `scripts/cap-sync.mjs` (поддерживает `CAPACITOR_SERVER_URL`).
 - Сгенерированы полноценные нативные проекты в папках `android/` и `ios/` и синхронизированы с чистой веб-сборкой `dist/`.

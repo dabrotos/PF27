@@ -7,11 +7,11 @@
 - Файлы `.apk` и `.ipa` не коммитятся в основную ветку деплоя — используйте **GitHub Actions** (`.github/workflows/mobile-builds.yml`) для автоматической сборки и публикации в **GitHub Releases** или в отдельную ветку `mobile-releases`.
 
 ## Как собрать APK и IPA
-1. Запушьте проект в GitHub.
-2. Откройте вкладку **Actions → Build Android & iOS Apps → Run workflow**:
-   - `server_url` — укажите HTTPS-адрес продакшен-портала (например, `https://placefest.ru`), чтобы приложение всегда загружало актуальную версию сайта, **либо** оставьте пустым и задайте `api_base_url`, чтобы встроить `dist/` внутрь пакета.
-   - `commit_to_branch` — включите, если нужно автоматически сложить `PlaceFest-android.apk` и `PlaceFest-ios-unsigned.ipa` в отдельную ветку `mobile-releases`.
-3. Или поставьте Git-тег вида `mobile-v1.0.0` — workflow автоматически создаст **GitHub Release** с обоими файлами.
+1. Запушьте изменения в ветку `main` (или `master`) — GitHub Actions автоматически соберёт `PlaceFest-android.apk` и `PlaceFest-ios-unsigned.ipa` и закоммитит их **в отдельную ветку `mobile-releases`**, не затрагивая основную ветку и прод-выгрузку (`dist/`, `sprinthost-deploy/`).
+2. При необходимости можно задать переменные репозитория (**Settings → Secrets and variables → Actions → Variables**):
+   - `MOBILE_SERVER_URL` — HTTPS-адрес продакшен-портала (например, `https://placefest.ru`), чтобы приложение всегда загружало актуальную версию сайта;
+   - `MOBILE_API_BASE_URL` — адрес API для встроенного режима (если `MOBILE_SERVER_URL` пуст и внутрь пакета встраивается `dist/`).
+3. Также сборку можно запустить вручную через **Actions → Build Android & iOS Apps → Run workflow** (`commit_to_branch` включён по умолчанию) или поставить Git-тег вида `mobile-v1.0.0`, чтобы дополнительно опубликовать **GitHub Release** с обоими файлами.
 
 ## Важно для iOS (`.ipa`)
 - Файл `PlaceFest-ios-unsigned.ipa` собирается без Apple Developer-подписи (для установки через AltStore / Sideloadly или последующей переподписи).
