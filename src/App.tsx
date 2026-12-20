@@ -132,6 +132,12 @@ export default function App() {
   const [twoFaModalOpen, setTwoFaModalOpen] = useState(false);
   const [twoFaModalMode, setTwoFaModalMode] = useState<TwoFactorModalMode>('warn_prompt');
   const [showLegalModal, setShowLegalModal] = useState(false);
+  const [verifyLinkState, setVerifyLinkState] = useState<{
+    open: boolean;
+    loading: boolean;
+    ok: boolean;
+    message: string;
+  }>({open: false, loading: false, ok: false, message: ''});
 
   const [searchQuery, setSearchQuery] = useState('');
   const {theme, isDark, setTheme, toggleTheme} = useTheme();
@@ -171,6 +177,36 @@ export default function App() {
     if (pathMatch) {
       setInviteToken(pathMatch[1]);
       setView('invite');
+    }
+
+    const qVerifyToken =
+      params.get('verify_email') ||
+      (window.location.pathname === '/verify-email' ? params.get('token') : null);
+    if (qVerifyToken) {
+      setVerifyLinkState({open: true, loading: true, ok: false, message: ''});
+      try {
+        const cleanUrl = window.location.pathname === '/verify-email' ? '/' : window.location.pathname;
+        window.history.replaceState({}, '', cleanUrl);
+      } catch {
+        // ignore sandboxed history restrictions
+      }
+      apiRequest<{ok: boolean; email_verified: number; email?: string}>('/auth/verify-email/link', {
+        method: 'POST',
+        body: JSON.stringify({token: qVerifyToken}),
+      })
+        .then(() => {
+          setVerifyLinkState({open: true, loading: false, ok: true, message: ''});
+          setUser((prev) => (prev ? {...prev, email_verified: 1} : prev));
+          void refreshRoles();
+        })
+        .catch((err) => {
+          setVerifyLinkState({
+            open: true,
+            loading: false,
+            ok: false,
+            message: err instanceof ApiError ? err.message : '',
+          });
+        });
     }
   }, []);
 
@@ -751,6 +787,42 @@ export default function App() {
             variant="default"
             className="mt-4 w-full"
             onClick={() => setShowLegalModal(false)}
+          >
+            {t.footer.close}
+          </Button>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={verifyLinkState.open}
+        onOpenChange={(open) => setVerifyLinkState((prev) => ({...prev, open}))}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              {t.cabinet.verifyLinkModalTitle}
+            </DialogTitle>
+            <DialogDescription
+              className={`pt-2 text-sm leading-relaxed ${
+                verifyLinkState.loading
+                  ? 'text-muted-foreground'
+                  : verifyLinkState.ok
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-red-600 dark:text-red-400'
+              }`}
+            >
+              {verifyLinkState.loading
+                ? t.cabinet.verifyLinkChecking
+                : verifyLinkState.ok
+                  ? t.cabinet.verifyLinkOk
+                  : verifyLinkState.message || t.cabinet.verifyLinkFailed}
+            </DialogDescription>
+          </DialogHeader>
+          <Button
+            type="button"
+            variant="default"
+            className="mt-4 w-full"
+            onClick={() => setVerifyLinkState((prev) => ({...prev, open: false}))}
           >
             {t.footer.close}
           </Button>

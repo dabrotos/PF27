@@ -22,8 +22,9 @@ import {
   getActiveEmailProvider,
   getEmailConfigDetails,
   isSmtpConfigured,
+  isValidSimpleEmail,
   resetSmtpTransporterCache,
-  sendMailIfConfigured,
+  sendMailDetailed,
 } from './mailer.ts';
 import {
   createMessengerLinkToken,
@@ -268,6 +269,77 @@ const AUTH_ONLY_NOTIFICATION_TYPES = new Set([
   'staff_invite',
 ]);
 
+const EMAIL_VERIFY_TTL_MS = 24 * 60 * 60_000;
+const EMAIL_VERIFY_MAX_ATTEMPTS = 5;
+const EMAIL_VERIFY_RESEND_COOLDOWN_SEC = 45;
+
+function hashEmailVerifyLinkToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken.trim()).digest('hex');
+}
+
+function generateEmailVerificationPair(): {
+  code: string;
+  linkToken: string;
+  linkHash: string;
+  expiresAt: string;
+} {
+  const code = String(crypto.randomInt(100000, 1000000));
+  const linkToken = crypto.randomBytes(32).toString('hex');
+  const linkHash = hashEmailVerifyLinkToken(linkToken);
+  const expiresAt = new Date(Date.now() + EMAIL_VERIFY_TTL_MS).toISOString();
+  return {code, linkToken, linkHash, expiresAt};
+}
+
+function resolvePublicBaseUrl(req: Request): string {
+  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured && configured !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through to request headers
+    }
+  }
+  const rawHostCandidate = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const safeHost =
+    rawHostCandidate.length <= 253 &&
+    !rawHostCandidate.includes('..') &&
+    /^[a-z0-9.-]+(?::\d{1,5})?$/.test(rawHostCandidate)
+      ? rawHostCandidate
+      : 'placefest.ru';
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const safeProto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  return `${safeProto}://${safeHost}`;
+}
+
+function buildEmailVerificationMessage(params: {
+  code: string;
+  verifyUrl: string;
+  intro?: string;
+}): {body: string; actionUrl: string; actionLabel: string} {
+  const lines = [
+    ...(params.intro ? [params.intro, ''] : []),
+    `Код подтверждения email: ${params.code}`,
+    '',
+    `Вы также можете подтвердить почту, перейдя по ссылке: ${params.verifyUrl}`,
+    '',
+    'Код и ссылка действуют 24 часа.',
+  ];
+  return {
+    body: lines.join('\n'),
+    actionUrl: params.verifyUrl,
+    actionLabel: 'Подтвердить email',
+  };
+}
+
 async function queueEmailNotification(params: {
   userId?: number | null;
   recipientEmail: string;
@@ -275,10 +347,12 @@ async function queueEmailNotification(params: {
   subject: string;
   body: string;
   eventId?: number | null;
+  actionUrl?: string;
+  actionLabel?: string;
 }): Promise<boolean> {
-  await dbRun(
-    `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id)
-     VALUES (?, ?, ?, 'email', ?, ?, ?)`,
+  const insertRes = await dbRun(
+    `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id, delivery_status)
+     VALUES (?, ?, ?, 'email', ?, ?, ?, 'queued')`,
     params.userId ?? null,
     params.recipientEmail,
     params.type,
@@ -286,16 +360,53 @@ async function queueEmailNotification(params: {
     params.body,
     params.eventId ?? null,
   );
+  const notificationId = Number(insertRes.lastInsertRowid || 0);
 
   let emailSent = false;
   try {
-    emailSent = await sendMailIfConfigured({
+    const result = await sendMailDetailed({
       to: params.recipientEmail,
       subject: params.subject,
       text: params.body,
+      actionUrl: params.actionUrl,
+      actionLabel: params.actionLabel,
     });
+    emailSent = result.sent;
+    const status = result.sent
+      ? 'sent'
+      : result.provider === 'none'
+        ? 'not_configured'
+        : 'failed';
+    const errDetail = result.sent
+      ? result.imapError
+        ? `IMAP: ${result.imapError}`
+        : null
+      : result.error || null;
+    if (notificationId > 0) {
+      await dbRun(
+        `UPDATE notifications
+         SET delivery_status = ?, delivery_provider = ?, delivery_error = ?, imap_saved = ?
+         WHERE id = ?`,
+        status,
+        result.provider,
+        errDetail ? errDetail.slice(0, 300) : null,
+        result.imapSaved ? 1 : 0,
+        notificationId,
+      );
+    }
   } catch (err) {
-    console.error('Email delivery error:', err instanceof Error ? err.message : String(err));
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.error('Email delivery error:', errMsg);
+    if (notificationId > 0) {
+      await dbRun(
+        `UPDATE notifications
+         SET delivery_status = 'failed', delivery_provider = ?, delivery_error = ?, imap_saved = 0
+         WHERE id = ?`,
+        getActiveEmailProvider(),
+        errMsg.slice(0, 300),
+        notificationId,
+      );
+    }
   }
 
   if (
@@ -1147,26 +1258,37 @@ export function registerApiRoutes(app: Express): void {
         return;
       }
 
-      const verifyToken = crypto.randomBytes(16).toString('hex');
+      const verification = generateEmailVerificationPair();
       const pwHash = hashPassword(password);
       const result = await dbRun(
-        `INSERT INTO users (email, full_name, password_hash, email_verified, verification_token, pdn_consent)
-         VALUES (?, ?, ?, 0, ?, 1)`,
+        `INSERT INTO users (email, full_name, password_hash, email_verified, verification_token, verification_link_hash, verification_expires_at, verification_attempts, pdn_consent)
+         VALUES (?, ?, ?, 0, ?, ?, ?, 0, 1)`,
         cleanEmail,
         cleanName,
         pwHash,
-        verifyToken,
+        verification.code,
+        verification.linkHash,
+        verification.expiresAt,
       );
       const userId = Number(result.lastInsertRowid);
 
       await assignUserRole(userId, 'participant', 'global', null);
+
+      const verifyUrl = `${resolvePublicBaseUrl(req)}/?verify_email=${verification.linkToken}`;
+      const verifyMsg = buildEmailVerificationMessage({
+        code: verification.code,
+        verifyUrl,
+        intro: 'Добро пожаловать в PlaceFest! Подтвердите ваш адрес электронной почты.',
+      });
 
       await queueEmailNotification({
         userId,
         recipientEmail: cleanEmail,
         type: 'email_verification',
         subject: 'Подтверждение email в PlaceFest',
-        body: `Код подтверждения email: ${verifyToken}`,
+        body: verifyMsg.body,
+        actionUrl: verifyMsg.actionUrl,
+        actionLabel: verifyMsg.actionLabel,
       });
 
       const token = issueToken({id: userId, email: cleanEmail, token_version: 0});
@@ -1609,24 +1731,232 @@ export function registerApiRoutes(app: Express): void {
     requireAuth,
     ah(async (req, res) => {
       const {code} = req.body as {code?: string};
-      const row = await dbGet<{verification_token: string | null}>(
-        `SELECT verification_token FROM users WHERE id = ?`,
+      const row = await dbGet<{
+        email_verified: number;
+        verification_token: string | null;
+        verification_expires_at: string | null;
+        verification_attempts: number;
+      }>(
+        `SELECT email_verified, verification_token, verification_expires_at, verification_attempts
+         FROM users WHERE id = ?`,
         req.authUser!.id,
       );
 
+      if (!row) {
+        res.status(404).json({code: 'USER_NOT_FOUND', message: 'Пользователь не найден'});
+        return;
+      }
+      if (row.email_verified) {
+        res.json({ok: true, email_verified: 1});
+        return;
+      }
+
       const cleanCode = String(code || '').trim();
-      if (!row || !row.verification_token || !cleanCode || !safeTimingEquals(row.verification_token, cleanCode)) {
+      if (!/^\d{6}$/.test(cleanCode)) {
         res.status(400).json({
           code: 'INVALID_VERIFICATION_CODE',
-          message: 'Неверный код подтверждения email',
+          message: 'Введите 6-значный цифровой код подтверждения',
         });
         return;
       }
+
+      if (!row.verification_token) {
+        res.status(400).json({
+          code: 'VERIFICATION_CODE_MISSING',
+          message: 'Код подтверждения не найден. Запросите новое письмо.',
+        });
+        return;
+      }
+
+      if (
+        row.verification_expires_at &&
+        new Date(row.verification_expires_at).getTime() < Date.now()
+      ) {
+        res.status(400).json({
+          code: 'VERIFICATION_CODE_EXPIRED',
+          message: 'Срок действия кода истёк. Запросите новое письмо с кодом и ссылкой.',
+        });
+        return;
+      }
+
+      const attempts = Number(row.verification_attempts || 0);
+      if (attempts >= EMAIL_VERIFY_MAX_ATTEMPTS) {
+        res.status(429).json({
+          code: 'TOO_MANY_ATTEMPTS',
+          message: 'Превышено число попыток. Запросите новый код подтверждения.',
+        });
+        return;
+      }
+
+      if (!safeTimingEquals(row.verification_token, cleanCode)) {
+        const nextAttempts = attempts + 1;
+        await dbRun(
+          `UPDATE users SET verification_attempts = ? WHERE id = ?`,
+          nextAttempts,
+          req.authUser!.id,
+        );
+        const remaining = Math.max(0, EMAIL_VERIFY_MAX_ATTEMPTS - nextAttempts);
+        res.status(400).json({
+          code: 'INVALID_VERIFICATION_CODE',
+          message:
+            remaining > 0
+              ? `Неверный код подтверждения. Осталось попыток: ${remaining}`
+              : 'Превышено число попыток. Запросите новый код подтверждения.',
+        });
+        return;
+      }
+
       await dbRun(
-        `UPDATE users SET email_verified = 1, verification_token = NULL WHERE id = ?`,
+        `UPDATE users
+         SET email_verified = 1,
+             verification_token = NULL,
+             verification_link_hash = NULL,
+             verification_expires_at = NULL,
+             verification_attempts = 0
+         WHERE id = ?`,
         req.authUser!.id,
       );
       res.json({ok: true, email_verified: 1});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/verify-email/resend`,
+    requireAuth,
+    ah(async (req, res) => {
+      const user = await dbGet<{
+        id: number;
+        email: string;
+        email_verified: number;
+        verification_expires_at: string | null;
+      }>(
+        `SELECT id, email, email_verified, verification_expires_at FROM users WHERE id = ?`,
+        req.authUser!.id,
+      );
+      if (!user) {
+        res.status(404).json({code: 'USER_NOT_FOUND', message: 'Пользователь не найден'});
+        return;
+      }
+      if (user.email_verified) {
+        res.json({ok: true, alreadyVerified: true, email_verified: 1});
+        return;
+      }
+
+      if (user.verification_expires_at) {
+        const createdAtMs = new Date(user.verification_expires_at).getTime() - EMAIL_VERIFY_TTL_MS;
+        const elapsedSec = Math.floor((Date.now() - createdAtMs) / 1000);
+        if (elapsedSec >= 0 && elapsedSec < EMAIL_VERIFY_RESEND_COOLDOWN_SEC) {
+          const waitSec = EMAIL_VERIFY_RESEND_COOLDOWN_SEC - elapsedSec;
+          res.status(429).json({
+            code: 'COOLDOWN_ACTIVE',
+            cooldownSeconds: waitSec,
+            message: `Повторная отправка будет доступна через ${waitSec} сек.`,
+          });
+          return;
+        }
+      }
+
+      const verification = generateEmailVerificationPair();
+      await dbRun(
+        `UPDATE users
+         SET verification_token = ?,
+             verification_link_hash = ?,
+             verification_expires_at = ?,
+             verification_attempts = 0
+         WHERE id = ?`,
+        verification.code,
+        verification.linkHash,
+        verification.expiresAt,
+        user.id,
+      );
+
+      const verifyUrl = `${resolvePublicBaseUrl(req)}/?verify_email=${verification.linkToken}`;
+      const verifyMsg = buildEmailVerificationMessage({
+        code: verification.code,
+        verifyUrl,
+        intro: 'Новые данные для подтверждения вашего email в PlaceFest.',
+      });
+
+      const sent = await queueEmailNotification({
+        userId: user.id,
+        recipientEmail: user.email,
+        type: 'email_verification',
+        subject: 'Подтверждение email в PlaceFest',
+        body: verifyMsg.body,
+        actionUrl: verifyMsg.actionUrl,
+        actionLabel: verifyMsg.actionLabel,
+      });
+
+      res.json({
+        ok: true,
+        sent,
+        deliveryMethod: sent ? 'smtp' : 'inbox',
+        cooldownSeconds: EMAIL_VERIFY_RESEND_COOLDOWN_SEC,
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/auth/verify-email/link`,
+    ah(async (req, res) => {
+      const {token} = req.body as {token?: string};
+      const cleanToken = String(token || '').trim();
+      if (!/^[a-f0-9]{64}$/i.test(cleanToken)) {
+        res.status(400).json({
+          code: 'INVALID_VERIFICATION_LINK',
+          message: 'Некорректная ссылка подтверждения email',
+        });
+        return;
+      }
+
+      const tokenHash = hashEmailVerifyLinkToken(cleanToken.toLowerCase());
+      const row = await dbGet<{
+        id: number;
+        email: string;
+        email_verified: number;
+        verification_link_hash: string | null;
+        verification_expires_at: string | null;
+      }>(
+        `SELECT id, email, email_verified, verification_link_hash, verification_expires_at
+         FROM users WHERE verification_link_hash = ?`,
+        tokenHash,
+      );
+
+      if (
+        !row ||
+        !row.verification_link_hash ||
+        !safeTimingEquals(row.verification_link_hash, tokenHash)
+      ) {
+        res.status(400).json({
+          code: 'INVALID_VERIFICATION_LINK',
+          message: 'Ссылка подтверждения недействительна или уже использована',
+        });
+        return;
+      }
+
+      if (
+        row.verification_expires_at &&
+        new Date(row.verification_expires_at).getTime() < Date.now()
+      ) {
+        res.status(400).json({
+          code: 'VERIFICATION_LINK_EXPIRED',
+          message: 'Срок действия ссылки истёк. Запросите новое письмо в личном кабинете.',
+        });
+        return;
+      }
+
+      await dbRun(
+        `UPDATE users
+         SET email_verified = 1,
+             verification_token = NULL,
+             verification_link_hash = NULL,
+             verification_expires_at = NULL,
+             verification_attempts = 0
+         WHERE id = ?`,
+        row.id,
+      );
+
+      res.json({ok: true, email_verified: 1, email: row.email});
     }),
   );
 
@@ -4930,25 +5260,36 @@ export function registerApiRoutes(app: Express): void {
           guestPassword && guestPassword.length >= 6
             ? guestPassword
             : crypto.randomBytes(8).toString('hex');
-        const verifyCode = crypto.randomBytes(12).toString('hex');
+        const verification = generateEmailVerificationPair();
         const r = await dbRun(
-          `INSERT INTO users (email, full_name, password_hash, email_verified, verification_token, pdn_consent)
-           VALUES (?, ?, ?, 0, ?, 1)`,
+          `INSERT INTO users (email, full_name, password_hash, email_verified, verification_token, verification_link_hash, verification_expires_at, verification_attempts, pdn_consent)
+           VALUES (?, ?, ?, 0, ?, ?, ?, 0, 1)`,
           cleanEmail,
           cleanName,
           hashPassword(rawPass),
-          verifyCode,
+          verification.code,
+          verification.linkHash,
+          verification.expiresAt,
         );
         const newUid = Number(r.lastInsertRowid);
         await assignUserRole(newUid, 'participant', 'global', null);
+
+        const verifyUrl = `${resolvePublicBaseUrl(req)}/?verify_email=${verification.linkToken}`;
+        const verifyMsg = buildEmailVerificationMessage({
+          code: verification.code,
+          verifyUrl,
+          intro: `Учётная запись создана при подаче заявки на «${event.title}».`,
+        });
 
         await queueEmailNotification({
           userId: newUid,
           recipientEmail: cleanEmail,
           type: 'account_auto_created',
           subject: 'Добро пожаловать в PlaceFest — учётная запись создана',
-          body: `Учётная запись создана при подаче заявки на «${event.title}». Код подтверждения email: ${verifyCode}`,
+          body: verifyMsg.body,
           eventId,
+          actionUrl: verifyMsg.actionUrl,
+          actionLabel: verifyMsg.actionLabel,
         });
 
         activeUser = {
@@ -8171,6 +8512,15 @@ export function registerApiRoutes(app: Express): void {
         clearSmtpPass?: boolean;
         smtpFrom?: string;
         smtpReplyTo?: string;
+        smtpArchiveBcc?: string;
+        imapSaveSent?: boolean;
+        imapHost?: string;
+        imapPort?: number | string;
+        imapSecure?: boolean;
+        imapUser?: string;
+        imapPass?: string;
+        clearImapPass?: boolean;
+        imapSentFolder?: string;
       };
 
       const updates: Record<string, string | null | undefined> = {};
@@ -8229,11 +8579,71 @@ export function registerApiRoutes(app: Express): void {
       }
       if (body.smtpReplyTo !== undefined) {
         const cleanReply = body.smtpReplyTo.trim();
-        if (cleanReply && !cleanReply.includes('@')) {
+        if (cleanReply && !isValidSimpleEmail(cleanReply)) {
           res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректный Reply-To email'});
           return;
         }
         updates.SMTP_REPLY_TO = cleanReply || null;
+      }
+      if (body.smtpArchiveBcc !== undefined) {
+        const rawBcc = body.smtpArchiveBcc.trim();
+        if (!rawBcc) {
+          updates.SMTP_ARCHIVE_BCC = null;
+        } else {
+          const parsedBcc = rawBcc
+            .split(/[,;]/)
+            .map((part) => part.trim().toLowerCase())
+            .filter(Boolean);
+          if (parsedBcc.some((addr) => !isValidSimpleEmail(addr))) {
+            res.status(400).json({
+              code: 'VALIDATION_ERROR',
+              message: 'Укажите корректные email-адреса для скрытой копии (BCC), через запятую',
+            });
+            return;
+          }
+          updates.SMTP_ARCHIVE_BCC = Array.from(new Set(parsedBcc)).join(', ');
+        }
+      }
+      if (body.imapSaveSent !== undefined) {
+        updates.IMAP_SAVE_SENT = body.imapSaveSent ? 'true' : 'false';
+      }
+      if (body.imapHost !== undefined) {
+        const cleanImapHost = body.imapHost.trim();
+        if (cleanImapHost && (/[\s\r\n\0]/.test(cleanImapHost) || cleanImapHost.includes('://'))) {
+          res.status(400).json({
+            code: 'VALIDATION_ERROR',
+            message: 'Укажите только домен или IP IMAP-сервера без http://',
+          });
+          return;
+        }
+        updates.IMAP_HOST = cleanImapHost || null;
+      }
+      if (body.imapPort !== undefined) {
+        const p = Number(body.imapPort || 993);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Порт IMAP должен быть от 1 до 65535'});
+          return;
+        }
+        updates.IMAP_PORT = String(p);
+      }
+      if (body.imapSecure !== undefined) {
+        updates.IMAP_SECURE = body.imapSecure ? 'true' : 'false';
+      }
+      if (body.imapUser !== undefined) {
+        updates.IMAP_USER = body.imapUser.trim() || null;
+      }
+      if (body.clearImapPass) {
+        updates.IMAP_PASS = null;
+      } else if (body.imapPass && body.imapPass.trim()) {
+        updates.IMAP_PASS = body.imapPass.trim();
+      }
+      if (body.imapSentFolder !== undefined) {
+        const cleanFolder = body.imapSentFolder.trim();
+        if (cleanFolder && /[\r\n\0]/.test(cleanFolder)) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Некорректное имя папки IMAP'});
+          return;
+        }
+        updates.IMAP_SENT_FOLDER = cleanFolder || null;
       }
 
       try {
@@ -8255,6 +8665,25 @@ export function registerApiRoutes(app: Express): void {
     }),
   );
 
+  app.get(
+    `${apiPrefix}/admin/integrations/email/logs`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const rows = await dbAll(
+        `SELECT id, recipient_email, type, subject, event_id, delivery_status, delivery_provider, delivery_error, imap_saved, sent_at
+         FROM notifications
+         WHERE channel = 'email'
+         ORDER BY id DESC
+         LIMIT 50`,
+      );
+      res.json({items: rows});
+    }),
+  );
+
   app.post(
     `${apiPrefix}/admin/integrations/test-email`,
     requireAuth,
@@ -8265,7 +8694,7 @@ export function registerApiRoutes(app: Express): void {
       }
       const {to} = req.body as {to?: string};
       const targetEmail = (to || req.authUser!.email || '').trim().toLowerCase();
-      if (!targetEmail || !targetEmail.includes('@')) {
+      if (!targetEmail || !isValidSimpleEmail(targetEmail)) {
         res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректный email'});
         return;
       }
@@ -8276,17 +8705,58 @@ export function registerApiRoutes(app: Express): void {
         });
         return;
       }
+      const subject = 'Тест доставки писем — PlaceFest';
+      const bodyText =
+        'Это тестовое сервисное письмо от портала PlaceFest. Доставка работает корректно.';
+      const insertRes = await dbRun(
+        `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, delivery_status)
+         VALUES (?, ?, 'test_email', 'email', ?, ?, 'queued')`,
+        req.authUser!.id,
+        targetEmail,
+        subject,
+        bodyText,
+      );
+      const notificationId = Number(insertRes.lastInsertRowid || 0);
       try {
-        const sent = await sendMailIfConfigured({
+        const result = await sendMailDetailed({
           to: targetEmail,
-          subject: 'Тест доставки писем — PlaceFest',
-          text: 'Это тестовое сервисное письмо от портала PlaceFest. Доставка работает корректно.',
+          subject,
+          text: bodyText,
         });
-        res.json({ok: sent, provider: getActiveEmailProvider(), to: targetEmail});
+        if (notificationId > 0) {
+          await dbRun(
+            `UPDATE notifications
+             SET delivery_status = ?, delivery_provider = ?, delivery_error = ?, imap_saved = ?
+             WHERE id = ?`,
+            result.sent ? 'sent' : 'failed',
+            result.provider,
+            result.imapError ? `IMAP: ${result.imapError}`.slice(0, 300) : result.error || null,
+            result.imapSaved ? 1 : 0,
+            notificationId,
+          );
+        }
+        res.json({
+          ok: result.sent,
+          provider: result.provider,
+          to: targetEmail,
+          imapSaved: result.imapSaved,
+          imapError: result.imapError || null,
+        });
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : 'Ошибка отправки письма';
+        if (notificationId > 0) {
+          await dbRun(
+            `UPDATE notifications
+             SET delivery_status = 'failed', delivery_provider = ?, delivery_error = ?, imap_saved = 0
+             WHERE id = ?`,
+            getActiveEmailProvider(),
+            errMsg.slice(0, 300),
+            notificationId,
+          );
+        }
         res.status(502).json({
           code: 'EMAIL_DELIVERY_FAILED',
-          message: err instanceof Error ? err.message : 'Ошибка отправки письма',
+          message: errMsg,
         });
       }
     }),

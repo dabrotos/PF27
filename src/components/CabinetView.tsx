@@ -97,6 +97,29 @@ interface OwnerEmailConfig {
   smtpUser: string;
   smtpFrom: string;
   smtpReplyTo: string;
+  smtpArchiveBcc: string;
+  imapSaveSent: boolean;
+  imapHost: string;
+  imapEffectiveHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  imapUser: string;
+  hasImapPass: boolean;
+  imapSentFolder: string;
+  imapConfigured: boolean;
+}
+
+interface OwnerEmailLogItem {
+  id: number;
+  recipient_email: string;
+  type: string;
+  subject: string;
+  event_id: number | null;
+  delivery_status: string;
+  delivery_provider: string | null;
+  delivery_error: string | null;
+  imap_saved: number;
+  sent_at: string;
 }
 
 interface OwnerMessengersConfig {
@@ -160,6 +183,8 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [teamDetails, setTeamDetails] = useState<Record<number, TeamDetail>>({});
   const [verifyCode, setVerifyCode] = useState('');
+  const [verifyResending, setVerifyResending] = useState(false);
+  const [verifyCooldown, setVerifyCooldown] = useState(0);
   const [newTeamInput, setNewTeamInput] = useState<Record<number, string>>({});
   const [inviteLimit, setInviteLimit] = useState(5);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -210,6 +235,16 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [smtpPass, setSmtpPass] = useState('');
   const [smtpFrom, setSmtpFrom] = useState('');
   const [smtpReplyTo, setSmtpReplyTo] = useState('');
+  const [smtpArchiveBcc, setSmtpArchiveBcc] = useState('');
+  const [imapSaveSent, setImapSaveSent] = useState(true);
+  const [imapHost, setImapHost] = useState('');
+  const [imapPort, setImapPort] = useState('993');
+  const [imapSecure, setImapSecure] = useState(true);
+  const [imapUser, setImapUser] = useState('');
+  const [imapPass, setImapPass] = useState('');
+  const [imapSentFolder, setImapSentFolder] = useState('');
+  const [emailLogs, setEmailLogs] = useState<OwnerEmailLogItem[]>([]);
+  const [emailLogsLoading, setEmailLogsLoading] = useState(false);
   const [testEmailTo, setTestEmailTo] = useState(user?.email || '');
 
   const hydrateOwnerForm = (data: OwnerIntegrationsStatus) => {
@@ -226,6 +261,25 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     setSmtpUser(data.email.smtpUser || '');
     setSmtpFrom(data.email.smtpFrom || '');
     setSmtpReplyTo(data.email.smtpReplyTo || '');
+    setSmtpArchiveBcc(data.email.smtpArchiveBcc || '');
+    setImapSaveSent(data.email.imapSaveSent !== false);
+    setImapHost(data.email.imapHost || '');
+    setImapPort(String(data.email.imapPort || 993));
+    setImapSecure(data.email.imapSecure !== false);
+    setImapUser(data.email.imapUser || '');
+    setImapSentFolder(data.email.imapSentFolder || '');
+  };
+
+  const loadOwnerEmailLogs = async () => {
+    setEmailLogsLoading(true);
+    try {
+      const res = await apiRequest<{items: OwnerEmailLogItem[]}>('/admin/integrations/email/logs');
+      setEmailLogs(res.items || []);
+    } catch {
+      // ignore log fetch error in UI
+    } finally {
+      setEmailLogsLoading(false);
+    }
   };
 
   const loadCabinet = async () => {
@@ -259,8 +313,10 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         if (ownerRes) {
           hydrateOwnerForm(ownerRes);
         }
+        void loadOwnerEmailLogs();
       } else {
         setOwnerIntStatus(null);
+        setEmailLogs([]);
       }
 
       const teamsMap: Record<number, TeamDetail> = {};
@@ -277,6 +333,14 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     loadCabinet();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
+
+  useEffect(() => {
+    if (verifyCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setVerifyCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [verifyCooldown]);
 
   const hasPendingBotDrafts = Object.keys(linkDrafts).length > 0;
   useEffect(() => {
@@ -381,16 +445,43 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const handleVerifyEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFeedback(null);
     try {
       await apiRequest('/auth/verify-email', {
         method: 'POST',
-        body: JSON.stringify({code: verifyCode}),
+        body: JSON.stringify({code: verifyCode.replace(/\D/g, '').slice(0, 6)}),
       });
       setFeedback(t.cabinet.msgEmailOk);
       setVerifyCode('');
       onUserUpdated();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.cabinet.errVerify);
+    }
+  };
+
+  const handleResendVerifyEmail = async () => {
+    setError(null);
+    setFeedback(null);
+    setVerifyResending(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        sent?: boolean;
+        alreadyVerified?: boolean;
+        cooldownSeconds?: number;
+      }>('/auth/verify-email/resend', {method: 'POST'});
+      if (res.alreadyVerified) {
+        setFeedback(t.cabinet.msgEmailOk);
+        onUserUpdated();
+        return;
+      }
+      setFeedback(res.sent ? t.cabinet.verifyResentOk : t.cabinet.verifyResentInbox);
+      setVerifyCooldown(res.cooldownSeconds || 45);
+      await loadCabinet();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errVerify);
+    } finally {
+      setVerifyResending(false);
     }
   };
 
@@ -613,12 +704,21 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
             ...(smtpPass.trim() ? {smtpPass: smtpPass.trim()} : {}),
             smtpFrom,
             smtpReplyTo,
+            smtpArchiveBcc,
+            imapSaveSent,
+            imapHost,
+            imapPort: Number(imapPort || 993),
+            imapSecure,
+            imapUser,
+            ...(imapPass.trim() ? {imapPass: imapPass.trim()} : {}),
+            imapSentFolder,
           }),
         },
       );
       setBrevoKey('');
       setResendKey('');
       setSmtpPass('');
+      setImapPass('');
       if (ownerIntStatus) {
         setOwnerIntStatus({...ownerIntStatus, email: res.email});
       }
@@ -632,7 +732,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   };
 
   const handleClearOwnerEmailSecret = async (
-    flag: 'clearBrevoKey' | 'clearResendKey' | 'clearSmtpPass',
+    flag: 'clearBrevoKey' | 'clearResendKey' | 'clearSmtpPass' | 'clearImapPass',
   ) => {
     setError(null);
     setFeedback(null);
@@ -656,13 +756,25 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     setFeedback(null);
     setOwnerTestingEmail(true);
     try {
-      const res = await apiRequest<{ok: boolean; to: string}>('/admin/integrations/test-email', {
+      const res = await apiRequest<{
+        ok: boolean;
+        to: string;
+        imapSaved?: boolean;
+        imapError?: string | null;
+      }>('/admin/integrations/test-email', {
         method: 'POST',
         body: JSON.stringify({to: testEmailTo || user.email}),
       });
-      setFeedback(`${t.cabinet.ownerIntTestEmailSent} ${res.to}`);
+      const imapNote = res.imapSaved
+        ? ` ${t.cabinet.ownerIntTestEmailImapOk}`
+        : res.imapError
+          ? ` ${t.cabinet.ownerIntTestEmailImapWarn} ${res.imapError})`
+          : '';
+      setFeedback(`${t.cabinet.ownerIntTestEmailSent} ${res.to}${imapNote}`);
+      void loadOwnerEmailLogs();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+      void loadOwnerEmailLogs();
     } finally {
       setOwnerTestingEmail(false);
     }
@@ -776,13 +888,28 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <Input
               type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              pattern="[0-9]{6}"
               value={verifyCode}
-              onChange={(e) => setVerifyCode(e.target.value)}
+              onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
               placeholder={t.cabinet.verifyCodePlaceholder}
-              className="min-h-[36px] min-w-[140px] flex-1 sm:flex-none sm:w-44 py-1 text-xs font-mono"
+              className="min-h-[36px] w-32 py-1 text-center text-sm font-mono tracking-[0.2em]"
             />
-            <Button type="submit" size="sm">
+            <Button type="submit" size="sm" disabled={verifyCode.length !== 6}>
               {t.cabinet.verifyBtn}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={verifyResending || verifyCooldown > 0}
+              onClick={handleResendVerifyEmail}
+            >
+              {verifyCooldown > 0
+                ? `${t.cabinet.verifyResendCooldown} ${verifyCooldown}s`
+                : t.cabinet.verifyResendBtn}
             </Button>
           </div>
         </form>
@@ -1694,6 +1821,149 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                 </div>
               </div>
 
+              <div className="rounded-xl border border-border bg-muted/25 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-foreground">
+                    {t.cabinet.ownerIntImapSectionTitle}
+                  </div>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                      ownerIntStatus.email.imapConfigured
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                        : 'bg-muted text-muted-foreground'
+                    }`}
+                  >
+                    {ownerIntStatus.email.imapConfigured
+                      ? t.cabinet.ownerIntImapActive
+                      : t.cabinet.ownerIntImapInactive}
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {t.cabinet.ownerIntImapSectionHint}
+                </p>
+
+                <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={imapSaveSent}
+                    onChange={(e) => setImapSaveSent(e.target.checked)}
+                    className="h-4 w-4 accent-primary rounded"
+                  />
+                  <span>{t.cabinet.ownerIntImapSaveSent}</span>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntImapHost}
+                    </label>
+                    <Input
+                      type="text"
+                      value={imapHost}
+                      onChange={(e) => setImapHost(e.target.value)}
+                      placeholder={ownerIntStatus.email.imapEffectiveHost || 'imap.yandex.ru'}
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntImapPort}
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={imapPort}
+                      onChange={(e) => setImapPort(e.target.value)}
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="flex items-end pb-2">
+                    <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={imapSecure}
+                        onChange={(e) => setImapSecure(e.target.checked)}
+                        className="h-4 w-4 accent-primary rounded"
+                      />
+                      <span>{t.cabinet.ownerIntImapSecure}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntImapUser}
+                    </label>
+                    <Input
+                      type="text"
+                      value={imapUser}
+                      onChange={(e) => setImapUser(e.target.value)}
+                      placeholder={ownerIntStatus.email.smtpUser || 'noreply@yourdomain.ru'}
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntImapPass}
+                      </label>
+                      {ownerIntStatus.email.hasImapPass && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() => handleClearOwnerEmailSecret('clearImapPass')}
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={imapPass}
+                      onChange={(e) => setImapPass(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.email.hasImapPass
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntImapFolder}
+                    </label>
+                    <Input
+                      type="text"
+                      value={imapSentFolder}
+                      onChange={(e) => setImapSentFolder(e.target.value)}
+                      placeholder="Sent"
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1 pt-1 border-t border-border/60">
+                  <label className="block text-[11px] font-medium text-muted-foreground">
+                    {t.cabinet.ownerIntArchiveBcc}
+                  </label>
+                  <Input
+                    type="text"
+                    value={smtpArchiveBcc}
+                    onChange={(e) => setSmtpArchiveBcc(e.target.value)}
+                    placeholder="archive@yourdomain.ru"
+                    className="text-xs font-mono"
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    {t.cabinet.ownerIntArchiveBccHint}
+                  </p>
+                </div>
+              </div>
+
               <div className="flex justify-end">
                 <Button type="submit" disabled={ownerIntSaving} className="whitespace-nowrap">
                   <CheckCircle2 className="h-4 w-4" />
@@ -1725,6 +1995,103 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                     {t.cabinet.ownerIntTestEmailBtn}
                   </Button>
                 </div>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/15 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-foreground">
+                      {t.cabinet.ownerIntLogsTitle}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      {t.cabinet.ownerIntLogsDesc}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={emailLogsLoading}
+                    onClick={() => void loadOwnerEmailLogs()}
+                    className="shrink-0 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${emailLogsLoading ? 'animate-spin' : ''}`} />
+                    {t.cabinet.ownerIntLogsRefresh}
+                  </Button>
+                </div>
+
+                {emailLogs.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{t.cabinet.ownerIntLogsEmpty}</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColDate}</TableHead>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColTo}</TableHead>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColSubject}</TableHead>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColStatus}</TableHead>
+                          <TableHead className="px-0 text-[11px] text-right">{t.cabinet.ownerIntLogColImap}</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {emailLogs.map((log) => {
+                          const statusBadgeClass =
+                            log.delivery_status === 'sent'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                              : log.delivery_status === 'failed'
+                                ? 'bg-red-500/15 text-red-700 dark:text-red-400'
+                                : 'bg-muted text-muted-foreground';
+                          const statusLabel =
+                            log.delivery_status === 'sent'
+                              ? t.cabinet.ownerIntLogStatusSent
+                              : log.delivery_status === 'failed'
+                                ? t.cabinet.ownerIntLogStatusFailed
+                                : log.delivery_status === 'not_configured'
+                                  ? t.cabinet.ownerIntLogStatusSkipped
+                                  : t.cabinet.ownerIntLogStatusQueued;
+                          return (
+                            <TableRow key={log.id}>
+                              <TableCell className="px-0 pr-3 text-[11px] font-mono text-muted-foreground whitespace-nowrap">
+                                {(log.sent_at || '').slice(0, 16).replace('T', ' ')}
+                              </TableCell>
+                              <TableCell className="px-0 pr-3 text-xs font-mono text-foreground whitespace-nowrap">
+                                {log.recipient_email}
+                              </TableCell>
+                              <TableCell className="px-0 pr-3 text-xs text-foreground min-w-[160px]">
+                                <div>{log.subject}</div>
+                                {log.delivery_error && (
+                                  <div className="text-[11px] text-red-600 dark:text-red-400 break-words mt-0.5">
+                                    {log.delivery_error}
+                                  </div>
+                                )}
+                              </TableCell>
+                              <TableCell className="px-0 pr-3 text-[11px] whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full font-semibold ${statusBadgeClass}`}
+                                >
+                                  {statusLabel}
+                                  {log.delivery_provider && log.delivery_provider !== 'none'
+                                    ? ` · ${log.delivery_provider.toUpperCase()}`
+                                    : ''}
+                                </span>
+                              </TableCell>
+                              <TableCell className="px-0 text-[11px] text-right whitespace-nowrap text-muted-foreground">
+                                {log.imap_saved ? (
+                                  <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                                    {t.cabinet.ownerIntLogImapSaved}
+                                  </span>
+                                ) : (
+                                  '—'
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
               </div>
             </form>
           )}
@@ -2107,7 +2474,9 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                     {n.sent_at.slice(0, 16).replace('T', ' ')}
                   </span>
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">{n.body}</p>
+                <p className="mt-1 text-xs text-muted-foreground whitespace-pre-line break-words">
+                  {n.body}
+                </p>
               </div>
             ))}
           </div>

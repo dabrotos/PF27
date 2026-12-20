@@ -263,6 +263,9 @@ const POSTGRES_SCHEMA_SQL = `
     password_hash TEXT NOT NULL,
     email_verified INTEGER NOT NULL DEFAULT 0,
     verification_token TEXT,
+    verification_link_hash TEXT,
+    verification_expires_at TEXT,
+    verification_attempts INTEGER NOT NULL DEFAULT 0,
     reset_token TEXT,
     reset_expires_at TEXT,
     reset_attempts INTEGER NOT NULL DEFAULT 0,
@@ -514,6 +517,10 @@ const POSTGRES_SCHEMA_SQL = `
     subject TEXT NOT NULL,
     body TEXT NOT NULL,
     event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'queued',
+    delivery_provider TEXT,
+    delivery_error TEXT,
+    imap_saved INTEGER NOT NULL DEFAULT 0,
     sent_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
@@ -586,6 +593,9 @@ const SQLITE_SCHEMA_SQL = `
     password_hash TEXT NOT NULL,
     email_verified INTEGER NOT NULL DEFAULT 0,
     verification_token TEXT,
+    verification_link_hash TEXT,
+    verification_expires_at TEXT,
+    verification_attempts INTEGER NOT NULL DEFAULT 0,
     reset_token TEXT,
     reset_expires_at TEXT,
     reset_attempts INTEGER NOT NULL DEFAULT 0,
@@ -834,6 +844,10 @@ const SQLITE_SCHEMA_SQL = `
     subject TEXT NOT NULL,
     body TEXT NOT NULL,
     event_id INTEGER REFERENCES events(id) ON DELETE SET NULL,
+    delivery_status TEXT NOT NULL DEFAULT 'queued',
+    delivery_provider TEXT,
+    delivery_error TEXT,
+    imap_saved INTEGER NOT NULL DEFAULT 0,
     sent_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -903,6 +917,13 @@ export async function initSchema(): Promise<void> {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS two_fa_secret TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_attempts INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_link_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_expires_at TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS verification_attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'queued';
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS delivery_provider TEXT;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS delivery_error TEXT;
+      ALTER TABLE notifications ADD COLUMN IF NOT EXISTS imap_saved INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS image_mobile_url TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_address TEXT;
       ALTER TABLE events ADD COLUMN IF NOT EXISTS venue_lat DOUBLE PRECISION;
@@ -952,6 +973,28 @@ export async function initSchema(): Promise<void> {
     }
     if (!userCols.some((c) => c.name === 'token_version')) {
       sqliteDb.exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!userCols.some((c) => c.name === 'verification_link_hash')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN verification_link_hash TEXT;`);
+    }
+    if (!userCols.some((c) => c.name === 'verification_expires_at')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN verification_expires_at TEXT;`);
+    }
+    if (!userCols.some((c) => c.name === 'verification_attempts')) {
+      sqliteDb.exec(`ALTER TABLE users ADD COLUMN verification_attempts INTEGER NOT NULL DEFAULT 0;`);
+    }
+    const notifCols = sqliteDb.prepare(`PRAGMA table_info(notifications)`).all() as Array<{name: string}>;
+    if (!notifCols.some((c) => c.name === 'delivery_status')) {
+      sqliteDb.exec(`ALTER TABLE notifications ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'queued';`);
+    }
+    if (!notifCols.some((c) => c.name === 'delivery_provider')) {
+      sqliteDb.exec(`ALTER TABLE notifications ADD COLUMN delivery_provider TEXT;`);
+    }
+    if (!notifCols.some((c) => c.name === 'delivery_error')) {
+      sqliteDb.exec(`ALTER TABLE notifications ADD COLUMN delivery_error TEXT;`);
+    }
+    if (!notifCols.some((c) => c.name === 'imap_saved')) {
+      sqliteDb.exec(`ALTER TABLE notifications ADD COLUMN imap_saved INTEGER NOT NULL DEFAULT 0;`);
     }
     const eventCols = sqliteDb.prepare(`PRAGMA table_info(events)`).all() as Array<{name: string}>;
     if (!eventCols.some((c) => c.name === 'image_mobile_url')) {
