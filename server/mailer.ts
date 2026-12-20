@@ -1,5 +1,49 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {ImapFlow} from 'imapflow';
 import nodemailer, {type SendMailOptions, type Transporter} from 'nodemailer';
+
+const INLINE_LOGO_CID = 'placefest-logo';
+let cachedLogoBuffer: Buffer | null | undefined;
+
+function loadPwaLogoBuffer(): Buffer | null {
+  if (cachedLogoBuffer !== undefined) return cachedLogoBuffer;
+  const candidates = [
+    path.resolve(process.cwd(), 'public', 'logo.png'),
+    path.resolve(process.cwd(), 'dist', 'logo.png'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        cachedLogoBuffer = fs.readFileSync(filePath);
+        return cachedLogoBuffer;
+      }
+    } catch {
+      // ignore read failure and try next candidate
+    }
+  }
+  cachedLogoBuffer = null;
+  return null;
+}
+
+function resolvePublicLogoUrl(): string | null {
+  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (!configured || configured === 'MY_APP_URL') return null;
+  try {
+    const parsed = new URL(configured);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1'
+    ) {
+      return null;
+    }
+    return `${parsed.origin}/logo.png`;
+  } catch {
+    return null;
+  }
+}
 
 let cachedTransporter: Transporter | null = null;
 let cachedKey = '';
@@ -81,7 +125,7 @@ export function parseArchiveBccList(excludeEmail?: string): string[] {
 function buildTransactionalHtml(
   subject: string,
   text: string,
-  options?: {actionUrl?: string; actionLabel?: string},
+  options?: {actionUrl?: string; actionLabel?: string; logoSrc?: string | null},
 ): string {
   const paragraphs = text
     .split(/\n{2,}/)
@@ -110,14 +154,28 @@ function buildTransactionalHtml(
       </p>`;
   }
 
+  const safeLogoSrc = options?.logoSrc
+    ? options.logoSrc.startsWith('cid:') || isSafeHttpUrl(options.logoSrc)
+      ? escapeHtml(options.logoSrc)
+      : null
+    : null;
+  const logoImgHtml = safeLogoSrc
+    ? `<td style="width:36px;padding-right:10px;vertical-align:middle;"><img src="${safeLogoSrc}" width="28" height="28" alt="PlaceFest" style="display:block;border-radius:7px;background:#ffffff;border:0;" /></td>`
+    : '';
+
   return `<!doctype html>
 <html lang="ru">
 <head><meta charset="utf-8" /><title>${escapeHtml(subject)}</title></head>
 <body style="margin:0;padding:24px 12px;background-color:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:14px;border:1px solid #e5e7eb;overflow:hidden;">
     <tr>
-      <td style="padding:20px 24px;background:#141517;color:#ffffff;">
-        <span style="font-size:16px;font-weight:700;letter-spacing:-0.01em;">PlaceFest</span>
+      <td style="padding:18px 24px;background:#141517;color:#ffffff;">
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+          <tr>
+            ${logoImgHtml}
+            <td style="vertical-align:middle;font-size:16px;font-weight:700;letter-spacing:-0.01em;color:#ffffff;">PlaceFest</td>
+          </tr>
+        </table>
       </td>
     </tr>
     <tr>
@@ -461,9 +519,15 @@ export async function sendMailDetailed(params: {
   const from = resolveFromAddress();
   const replyTo = (process.env.SMTP_REPLY_TO || '').trim() || undefined;
   const bcc = parseArchiveBccList(params.to);
+  const logoBuffer = loadPwaLogoBuffer();
+  const useInlineCid = provider === 'smtp' && Boolean(logoBuffer);
+  const logoSrc = useInlineCid
+    ? `cid:${INLINE_LOGO_CID}`
+    : resolvePublicLogoUrl();
   const html = buildTransactionalHtml(params.subject, params.text, {
     actionUrl: params.actionUrl,
     actionLabel: params.actionLabel,
+    logoSrc,
   });
 
   const mimeOptions: SendMailOptions = {
@@ -474,6 +538,19 @@ export async function sendMailDetailed(params: {
     text: params.text,
     html,
     date: new Date(),
+    ...(useInlineCid && logoBuffer
+      ? {
+          attachments: [
+            {
+              filename: 'logo.png',
+              content: logoBuffer,
+              contentType: 'image/png',
+              cid: INLINE_LOGO_CID,
+              contentDisposition: 'inline',
+            },
+          ],
+        }
+      : {}),
     headers: {
       'Auto-Submitted': 'auto-generated',
       'X-Auto-Response-Suppress': 'All',
