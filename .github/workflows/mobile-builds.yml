@@ -3,7 +3,7 @@ name: Build Android & iOS Apps
 on:
   workflow_dispatch:
     inputs:
-      server_url: 'https://placefest.ru'
+      server_url:
         description: 'Live portal HTTPS URL (leave empty to bundle dist/ inside app)'
         required: false
         default: ''
@@ -11,7 +11,7 @@ on:
         description: 'API origin for bundled mode (e.g. https://placefest.ru)'
         required: false
         default: ''
-      commit_to_branch: 'mobile-releases'
+      commit_to_branch:
         description: 'Also commit APK/IPA to separate mobile-releases branch (never main/prod)'
         required: false
         type: boolean
