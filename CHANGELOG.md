@@ -5,6 +5,22 @@
 
 ---
 
+## 2026-12-26
+
+### 22. Полноценные Web Push-уведомления в PWA и тест пушей в кабинете владельца
+- Установлены `web-push` и `@types/web-push`; создан модуль `server/webPush.ts` (автогенерация VAPID-ключей в `portal_config` с приоритетом переменных `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`/`VAPID_SUBJECT` из `.env`, строгая проверка HTTPS-endpoint с защитой от внутренних/приватных адресов, автоочистка истёкших подписок `404`/`410`).
+- В `server/db.ts` (PostgreSQL и SQLite) добавлена таблица `web_push_subscriptions` и индекс `idx_web_push_user`.
+- В `server/messengers.ts` отправка Web Push подключена в `dispatchEventPushToUser` наравне с Telegram/MAX/VK (работает даже если мессенджеры не привязаны).
+- В `server/routes.ts` добавлены маршруты `/api/v1/push/vapid-public-key`, `/api/v1/users/me/push-subscriptions`, `POST/DELETE /api/v1/push/subscribe`, `POST /api/v1/push/test` (с лимитом частоты), а также защищённые маршруты владельца `/api/v1/admin/integrations/test-push`, `/api/v1/admin/integrations/push/logs`, `/api/v1/admin/integrations/push/regenerate-keys` и статистика `webPush` в `/api/v1/admin/integrations/status`.
+- `vite.config.ts` переведён на `strategies: 'injectManifest'` с кастомным `src/sw.ts` (без лишних runtime-зависимостей Workbox): сохранены прекэш, офлайн-страница и `NetworkFirst`/`CacheFirst`, добавлены обработчики `push` и `notificationclick`; иконки манифеста переведены на раздельные `pwa-192x192.png`, `pwa-512x512.png` и `pwa-maskable-512x512.png`.
+- В `src/components/CabinetView.tsx` добавлены: блок включения/отключения и самопроверки Web Push для каждого пользователя (с подсказкой для iOS вне standalone PWA) и третья вкладка **«Web Push»** в панели интеграций владельца портала (счётчики подписок, пересоздание VAPID-ключей, тестовая отправка на «Мои устройства» / по email / «Все подписчики» с кастомным заголовком/текстом и журнал отправок).
+
+### 21. Кнопка установки PWA в виджете «Быстрые ссылки» и задача по Web Push в бэклоге
+- В `src/components/PWAControls.tsx` добавлен вариант `variant="tile"` для `PWAInstallButton` в стиле строк виджета «Быстрые ссылки»: на Android/Chrome с `beforeinstallprompt` запускает системную установку, на iOS/iPadOS открывает инструкцию Safari, а в остальных браузерах и предпросмотре (пока приложение не запущено как standalone) показывает краткую пошаговую инструкцию для Android, iOS и десктопа.
+- В `src/hooks/usePWAInstall.ts` добавлено определение iPadOS в десктопном режиме (`MacIntel` + `maxTouchPoints > 1`), а в `src/i18n/translations.ts` — RU/EN-тексты инструкции.
+- В `src/components/CatalogView.tsx` кнопка установки размещена в карточке «Быстрые ссылки» сразу под «Личный кабинет» (резервная кнопка в футере сохранена).
+- В `todo.md` добавлена задача по внедрению Web Push-уведомлений в PWA.
+
 ## 2026-12-20
 
 ### 20. Исправлена ошибка сборки `react-is` в GitHub Actions

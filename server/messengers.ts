@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {dbAll, dbGet, dbRun, updateEnvVariables} from './db.ts';
+import {sendWebPushToUser} from './webPush.ts';
 
 export type MessengerProvider = 'telegram' | 'max' | 'vk';
 
@@ -318,12 +319,11 @@ export async function dispatchEventPushToUser(params: {
     `SELECT * FROM user_messenger_links WHERE user_id = ? AND enabled = 1`,
     params.userId,
   );
-  if (links.length === 0) return;
 
   const messageText = `${params.subject}\n\n${params.body}`;
 
-  await Promise.all(
-    links.map(async (link) => {
+  await Promise.all([
+    ...links.map(async (link) => {
       const result = await sendMessengerMessage(
         link.provider,
         link.external_chat_id,
@@ -331,8 +331,8 @@ export async function dispatchEventPushToUser(params: {
       );
       if (result.sent) {
         await dbRun(
-          `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id, delivery_status, delivery_provider)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'sent', ?)`,
           params.userId,
           params.recipientEmail,
           params.type,
@@ -340,10 +340,37 @@ export async function dispatchEventPushToUser(params: {
           params.subject,
           params.body,
           params.eventId,
+          link.provider,
         ).catch(() => {});
       }
     }),
-  );
+    (async () => {
+      try {
+        const pushRes = await sendWebPushToUser(params.userId, {
+          title: params.subject,
+          body: params.body,
+          url: params.eventId ? `/?event=${params.eventId}` : '/',
+          tag: `event-${params.eventId}-${params.type}`,
+        });
+        if (pushRes.total > 0) {
+          await dbRun(
+            `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, event_id, delivery_status, delivery_provider, delivery_error)
+             VALUES (?, ?, ?, 'web_push', ?, ?, ?, ?, 'web_push', ?)`,
+            params.userId,
+            params.recipientEmail,
+            params.type,
+            params.subject,
+            params.body,
+            params.eventId,
+            pushRes.sent > 0 ? 'sent' : 'failed',
+            pushRes.errors.length > 0 ? pushRes.errors.join('; ').slice(0, 300) : null,
+          ).catch(() => {});
+        }
+      } catch (err) {
+        console.error('Web push dispatch error:', err instanceof Error ? err.message : String(err));
+      }
+    })(),
+  ]);
 }
 
 export async function formatUserAppliedEventsSummary(

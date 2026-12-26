@@ -59,6 +59,17 @@ import {registerSetupRoutes} from './setup.ts';
 import {buildOtpAuthUri, generateTotpSecret, verifyTotpCode} from './totp.ts';
 import {isSafeRegexPattern, validateApplicationValues} from './validation.ts';
 import {
+  getWebPushAdminStatus,
+  getWebPushPublicKey,
+  isValidPushEndpoint,
+  isValidPushKey,
+  regenerateDbVapidKeys,
+  sanitizePushTargetUrl,
+  sendWebPushToAll,
+  sendWebPushToUser,
+  upsertWebPushSubscription,
+} from './webPush.ts';
+import {
   getDefaultMetricForFormat,
   hasEventEnded,
   hasEventStarted,
@@ -8391,6 +8402,7 @@ export function registerApiRoutes(app: Express): void {
       res.json({
         email: getEmailConfigDetails(),
         messengers: getMessengerAdminDetails(),
+        webPush: await getWebPushAdminStatus(),
       });
     }),
   );
@@ -8835,6 +8847,324 @@ export function registerApiRoutes(app: Express): void {
       }
       const result = await syncMessengerWebhooks(parsedUrl.origin);
       res.json({ok: true, result});
+    }),
+  );
+
+  // ---------------- WEB PUSH (PWA) ----------------
+  const pushTestRateMap = new Map<string, {count: number; resetAt: number}>();
+  const checkPushTestRate = (key: string, maxPerMin: number): boolean => {
+    const now = Date.now();
+    if (pushTestRateMap.size > 500) {
+      for (const [k, v] of pushTestRateMap) {
+        if (v.resetAt <= now) pushTestRateMap.delete(k);
+      }
+    }
+    const existing = pushTestRateMap.get(key);
+    if (!existing || existing.resetAt <= now) {
+      pushTestRateMap.set(key, {count: 1, resetAt: now + 60_000});
+      return true;
+    }
+    if (existing.count >= maxPerMin) return false;
+    existing.count += 1;
+    return true;
+  };
+
+  app.get(
+    `${apiPrefix}/push/vapid-public-key`,
+    requireAuth,
+    ah(async (_req, res) => {
+      const publicKey = await getWebPushPublicKey();
+      res.json({publicKey});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/users/me/push-subscriptions`,
+    requireAuth,
+    ah(async (req, res) => {
+      const rows = await dbAll<{
+        id: number;
+        endpoint: string;
+        user_agent: string | null;
+        enabled: number;
+        created_at: string;
+        updated_at: string;
+        last_error: string | null;
+      }>(
+        `SELECT id, endpoint, user_agent, enabled, created_at, updated_at, last_error
+         FROM web_push_subscriptions
+         WHERE user_id = ?
+         ORDER BY updated_at DESC`,
+        req.authUser!.id,
+      );
+      const publicKey = await getWebPushPublicKey();
+      res.json({
+        publicKey,
+        count: rows.filter((r) => Number(r.enabled) === 1).length,
+        items: rows.map((r) => {
+          let host = 'push';
+          try {
+            host = new URL(r.endpoint).hostname;
+          } catch {
+            // keep default
+          }
+          return {
+            id: r.id,
+            host,
+            userAgent: r.user_agent,
+            enabled: Number(r.enabled) === 1,
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+            lastError: r.last_error,
+          };
+        }),
+      });
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/push/subscribe`,
+    requireAuth,
+    ah(async (req, res) => {
+      const body = req.body as {
+        endpoint?: unknown;
+        keys?: {p256dh?: unknown; auth?: unknown};
+        userAgent?: unknown;
+      };
+      if (!isValidPushEndpoint(body?.endpoint)) {
+        res.status(400).json({
+          code: 'INVALID_ENDPOINT',
+          message: 'Некорректный адрес push-подписки (требуется публичный HTTPS endpoint)',
+        });
+        return;
+      }
+      if (!isValidPushKey(body?.keys?.p256dh) || !isValidPushKey(body?.keys?.auth)) {
+        res.status(400).json({
+          code: 'INVALID_KEYS',
+          message: 'Некорректные криптографические ключи подписки',
+        });
+        return;
+      }
+      const ua =
+        typeof body.userAgent === 'string'
+          ? body.userAgent
+          : String(req.headers['user-agent'] || '');
+      const saved = await upsertWebPushSubscription({
+        userId: req.authUser!.id,
+        endpoint: body.endpoint.trim(),
+        p256dh: body.keys.p256dh.trim(),
+        auth: body.keys.auth.trim(),
+        userAgent: ua,
+      });
+      res.json({ok: true, id: saved.id});
+    }),
+  );
+
+  app.delete(
+    `${apiPrefix}/push/subscribe`,
+    requireAuth,
+    ah(async (req, res) => {
+      const body = (req.body || {}) as {endpoint?: unknown};
+      if (typeof body.endpoint === 'string' && body.endpoint.trim()) {
+        await dbRun(
+          `DELETE FROM web_push_subscriptions WHERE user_id = ? AND endpoint = ?`,
+          req.authUser!.id,
+          body.endpoint.trim(),
+        );
+      } else {
+        await dbRun(
+          `DELETE FROM web_push_subscriptions WHERE user_id = ?`,
+          req.authUser!.id,
+        );
+      }
+      res.json({ok: true});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/push/test`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!checkPushTestRate(`user:${req.authUser!.id}`, 6)) {
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          message: 'Слишком много тестовых пушей. Подождите минуту.',
+        });
+        return;
+      }
+      const summary = await sendWebPushToUser(req.authUser!.id, {
+        title: 'PlaceFest — тест уведомлений',
+        body: 'Push-уведомления на этом устройстве работают корректно.',
+        url: '/',
+        tag: 'placefest-user-test',
+      });
+      if (summary.total === 0) {
+        res.status(400).json({
+          code: 'NO_SUBSCRIPTIONS',
+          message: 'Сначала включите push-уведомления на этом устройстве',
+        });
+        return;
+      }
+      await dbRun(
+        `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, delivery_status, delivery_provider, delivery_error)
+         VALUES (?, ?, 'test_push', 'web_push', ?, ?, ?, 'web_push', ?)`,
+        req.authUser!.id,
+        req.authUser!.email,
+        'PlaceFest — тест уведомлений',
+        `Доставлено: ${summary.sent}/${summary.total} (удалено неактивных: ${summary.removed})`,
+        summary.sent > 0 ? 'sent' : 'failed',
+        summary.errors.length > 0 ? summary.errors.join('; ').slice(0, 300) : null,
+      ).catch(() => {});
+      res.json({ok: summary.sent > 0, ...summary});
+    }),
+  );
+
+  app.get(
+    `${apiPrefix}/admin/integrations/push/logs`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const rows = await dbAll(
+        `SELECT id, recipient_email, type, subject, event_id, delivery_status, delivery_error, sent_at
+         FROM notifications
+         WHERE channel = 'web_push'
+         ORDER BY id DESC
+         LIMIT 30`,
+      );
+      res.json({items: rows});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/integrations/push/regenerate-keys`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      const result = await regenerateDbVapidKeys();
+      if (!result.ok) {
+        res.status(409).json({
+          code: 'ENV_LOCKED',
+          message: 'Ключи VAPID заданы через .env — обновляйте их в переменных окружения сервера',
+        });
+        return;
+      }
+      await dbRun(
+        `INSERT INTO audit_logs (event_id, entity, entity_id, user_id, action, old_value, new_value)
+         VALUES (NULL, 'portal_config', 0, ?, 'webpush_keys_regenerated', NULL, ?)`,
+        req.authUser!.id,
+        JSON.stringify({subject: result.subject}),
+      ).catch(() => {});
+      res.json({ok: true, webPush: await getWebPushAdminStatus()});
+    }),
+  );
+
+  app.post(
+    `${apiPrefix}/admin/integrations/test-push`,
+    requireAuth,
+    ah(async (req, res) => {
+      if (!(await isPortalOwner(req.authUser!.id))) {
+        res.status(403).json({code: 'OWNER_ONLY', message: 'Доступ только для владельца портала'});
+        return;
+      }
+      if (!checkPushTestRate(`owner:${req.authUser!.id}`, 10)) {
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          message: 'Слишком много тестовых отправок. Подождите минуту.',
+        });
+        return;
+      }
+      const body = (req.body || {}) as {
+        target?: 'me' | 'user' | 'all';
+        targetEmail?: string;
+        title?: string;
+        message?: string;
+        url?: string;
+      };
+      const target = body.target === 'user' || body.target === 'all' ? body.target : 'me';
+      const title =
+        typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim().slice(0, 100)
+          : 'Тест Web Push — PlaceFest';
+      const message =
+        typeof body.message === 'string' && body.message.trim()
+          ? body.message.trim().slice(0, 300)
+          : 'Тестовое push-уведомление из кабинета владельца портала. Доставка работает!';
+      const safeUrl = sanitizePushTargetUrl(body.url);
+
+      let recipientLabel = req.authUser!.email;
+      let summary;
+      if (target === 'all') {
+        recipientLabel = 'ALL_SUBSCRIBERS';
+        summary = await sendWebPushToAll({
+          title,
+          body: message,
+          url: safeUrl,
+          tag: 'placefest-owner-test-all',
+        });
+      } else if (target === 'user') {
+        const email = (body.targetEmail || '').trim().toLowerCase();
+        if (!email || !isValidSimpleEmail(email)) {
+          res.status(400).json({code: 'VALIDATION_ERROR', message: 'Укажите корректный email получателя'});
+          return;
+        }
+        const targetUser = await dbGet<{id: number; email: string}>(
+          `SELECT id, email FROM users WHERE LOWER(email) = ?`,
+          email,
+        );
+        if (!targetUser) {
+          res.status(404).json({code: 'USER_NOT_FOUND', message: 'Пользователь с таким email не найден'});
+          return;
+        }
+        recipientLabel = targetUser.email;
+        summary = await sendWebPushToUser(targetUser.id, {
+          title,
+          body: message,
+          url: safeUrl,
+          tag: 'placefest-owner-test',
+        });
+      } else {
+        summary = await sendWebPushToUser(req.authUser!.id, {
+          title,
+          body: message,
+          url: safeUrl,
+          tag: 'placefest-owner-test-me',
+        });
+      }
+
+      if (summary.total === 0) {
+        res.status(400).json({
+          code: 'NO_SUBSCRIPTIONS',
+          message:
+            target === 'all'
+              ? 'Пока нет ни одного устройства, подписанного на push-уведомления'
+              : 'У выбранного пользователя пока нет активных push-подписок',
+        });
+        return;
+      }
+
+      await dbRun(
+        `INSERT INTO notifications (user_id, recipient_email, type, channel, subject, body, delivery_status, delivery_provider, delivery_error)
+         VALUES (?, ?, 'test_push_owner', 'web_push', ?, ?, ?, 'web_push', ?)`,
+        req.authUser!.id,
+        recipientLabel,
+        title,
+        `Доставлено: ${summary.sent}/${summary.total} (удалено неактивных: ${summary.removed})`,
+        summary.sent > 0 ? 'sent' : 'failed',
+        summary.errors.length > 0 ? summary.errors.join('; ').slice(0, 300) : null,
+      ).catch(() => {});
+
+      res.json({
+        ok: summary.sent > 0,
+        target: recipientLabel,
+        ...summary,
+        webPush: await getWebPushAdminStatus(),
+      });
     }),
   );
 }

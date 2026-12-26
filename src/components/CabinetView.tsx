@@ -1,5 +1,6 @@
 import {
   Bell,
+  BellRing,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -17,12 +18,21 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Users,
 } from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '../i18n/LanguageContext';
 import {ApiError, apiRequest, setAuthToken} from '../lib/api';
+import {
+  getCurrentPushSubscription,
+  isIOSDevice,
+  isStandalonePWA,
+  isWebPushSupported,
+  subscribeCurrentBrowserToWebPush,
+  unsubscribeCurrentBrowserFromWebPush,
+} from '../lib/webPush';
 import type {ApplicationRow, AuthUser, UserRolesPayload} from '../types';
 import {Alert, AlertDescription} from './ui/alert';
 import {Button} from './ui/button';
@@ -134,9 +144,31 @@ interface OwnerMessengersConfig {
   };
 }
 
+interface OwnerWebPushStatus {
+  configured: boolean;
+  source: 'env' | 'db' | 'none';
+  subject: string;
+  publicKeyPreview: string;
+  totalSubscriptions: number;
+  activeSubscriptions: number;
+  usersWithPush: number;
+}
+
+interface OwnerPushLogItem {
+  id: number;
+  recipient_email: string;
+  type: string;
+  subject: string;
+  event_id: number | null;
+  delivery_status: string;
+  delivery_error: string | null;
+  sent_at: string;
+}
+
 interface OwnerIntegrationsStatus {
   email: OwnerEmailConfig;
   messengers: OwnerMessengersConfig;
+  webPush?: OwnerWebPushStatus;
 }
 
 interface TeamDetail {
@@ -201,10 +233,26 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [messengerBusy, setMessengerBusy] = useState<string | null>(null);
 
   const [ownerIntStatus, setOwnerIntStatus] = useState<OwnerIntegrationsStatus | null>(null);
-  const [ownerIntTab, setOwnerIntTab] = useState<'bots' | 'email'>('bots');
+  const [ownerIntTab, setOwnerIntTab] = useState<'bots' | 'email' | 'push'>('bots');
   const [ownerIntSaving, setOwnerIntSaving] = useState(false);
   const [ownerSyncingWebhooks, setOwnerSyncingWebhooks] = useState(false);
   const [ownerTestingEmail, setOwnerTestingEmail] = useState(false);
+  const [ownerTestingPush, setOwnerTestingPush] = useState(false);
+  const [ownerRegeningPushKeys, setOwnerRegeningPushKeys] = useState(false);
+  const [pushSupported] = useState(() => isWebPushSupported());
+  const [pushIsIOSNeedsInstall] = useState(() => isIOSDevice() && !isStandalonePWA());
+  const [pushPermission, setPushPermission] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'default',
+  );
+  const [pushSubscribedHere, setPushSubscribedHere] = useState(false);
+  const [pushAccountDevicesCount, setPushAccountDevicesCount] = useState(0);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushLogs, setPushLogs] = useState<OwnerPushLogItem[]>([]);
+  const [pushLogsLoading, setPushLogsLoading] = useState(false);
+  const [ownerPushTarget, setOwnerPushTarget] = useState<'me' | 'user' | 'all'>('me');
+  const [ownerPushTargetEmail, setOwnerPushTargetEmail] = useState('');
+  const [ownerPushTitle, setOwnerPushTitle] = useState('');
+  const [ownerPushBody, setOwnerPushBody] = useState('');
   const [webhookBaseUrl, setWebhookBaseUrl] = useState(() =>
     typeof window !== 'undefined' ? window.location.origin : '',
   );
@@ -282,6 +330,36 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     }
   };
 
+  const loadOwnerPushLogs = async () => {
+    setPushLogsLoading(true);
+    try {
+      const res = await apiRequest<{items: OwnerPushLogItem[]}>('/admin/integrations/push/logs');
+      setPushLogs(res.items || []);
+    } catch {
+      // ignore log fetch error in UI
+    } finally {
+      setPushLogsLoading(false);
+    }
+  };
+
+  const refreshPushState = async () => {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setPushPermission(Notification.permission);
+    }
+    try {
+      const [localSub, serverSubs] = await Promise.all([
+        getCurrentPushSubscription().catch(() => null),
+        apiRequest<{count: number}>('/users/me/push-subscriptions').catch(() => null),
+      ]);
+      setPushSubscribedHere(Boolean(localSub));
+      if (serverSubs) {
+        setPushAccountDevicesCount(serverSubs.count || 0);
+      }
+    } catch {
+      // ignore push probe errors
+    }
+  };
+
   const loadCabinet = async () => {
     if (!user) return;
     try {
@@ -305,6 +383,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
         setMessengerProviders(msgRes.providers);
         setMessengerLinks(msgRes.links || []);
       }
+      void refreshPushState();
 
       if (meRes.globalRoles.some((r) => r.role_code === 'owner')) {
         const ownerRes = await apiRequest<OwnerIntegrationsStatus>(
@@ -314,9 +393,11 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           hydrateOwnerForm(ownerRes);
         }
         void loadOwnerEmailLogs();
+        void loadOwnerPushLogs();
       } else {
         setOwnerIntStatus(null);
         setEmailLogs([]);
+        setPushLogs([]);
       }
 
       const teamsMap: Record<number, TeamDetail> = {};
@@ -780,6 +861,126 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
     }
   };
 
+  const handleEnableWebPush = async () => {
+    setError(null);
+    setFeedback(null);
+    setPushBusy(true);
+    try {
+      await subscribeCurrentBrowserToWebPush();
+      setFeedback(t.cabinet.webPushEnabledMsg);
+      await refreshPushState();
+      if (isOwner) {
+        const ownerRes = await apiRequest<OwnerIntegrationsStatus>('/admin/integrations/status').catch(() => null);
+        if (ownerRes) setOwnerIntStatus(ownerRes);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.cabinet.errProfile);
+      await refreshPushState();
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDisableWebPush = async () => {
+    setError(null);
+    setFeedback(null);
+    setPushBusy(true);
+    try {
+      await unsubscribeCurrentBrowserFromWebPush();
+      setFeedback(t.cabinet.webPushDisabledMsg);
+      await refreshPushState();
+      if (isOwner) {
+        const ownerRes = await apiRequest<OwnerIntegrationsStatus>('/admin/integrations/status').catch(() => null);
+        if (ownerRes) setOwnerIntStatus(ownerRes);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t.cabinet.errProfile);
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendMyTestPush = async () => {
+    setError(null);
+    setFeedback(null);
+    setPushBusy(true);
+    try {
+      const res = await apiRequest<{ok: boolean; sent: number; total: number; removed: number}>(
+        '/push/test',
+        {method: 'POST'},
+      );
+      setFeedback(`${t.cabinet.webPushTestSentMsg} ${res.sent}/${res.total}`);
+      if (isOwner) void loadOwnerPushLogs();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendOwnerTestPush = async () => {
+    setError(null);
+    setFeedback(null);
+    setOwnerTestingPush(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        sent: number;
+        total: number;
+        removed: number;
+        errors?: string[];
+        webPush?: OwnerWebPushStatus;
+      }>('/admin/integrations/test-push', {
+        method: 'POST',
+        body: JSON.stringify({
+          target: ownerPushTarget,
+          targetEmail: ownerPushTarget === 'user' ? ownerPushTargetEmail.trim() : undefined,
+          title: ownerPushTitle.trim() || t.cabinet.ownerIntPushTestTitleDefault,
+          message: ownerPushBody.trim() || t.cabinet.ownerIntPushTestBodyDefault,
+          url: '/',
+        }),
+      });
+      if (res.webPush && ownerIntStatus) {
+        setOwnerIntStatus({...ownerIntStatus, webPush: res.webPush});
+      }
+      setFeedback(
+        `${t.cabinet.ownerIntPushTestSent} ${res.sent}/${res.total}` +
+          (res.removed ? ` (удалено неактивных: ${res.removed})` : ''),
+      );
+      if (res.errors && res.errors.length > 0 && res.sent === 0) {
+        setError(res.errors[0]);
+      }
+      void loadOwnerPushLogs();
+      void refreshPushState();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+      void loadOwnerPushLogs();
+    } finally {
+      setOwnerTestingPush(false);
+    }
+  };
+
+  const handleRegenerateVapidKeys = async () => {
+    setError(null);
+    setFeedback(null);
+    setOwnerRegeningPushKeys(true);
+    try {
+      const res = await apiRequest<{ok: boolean; webPush: OwnerWebPushStatus}>(
+        '/admin/integrations/push/regenerate-keys',
+        {method: 'POST'},
+      );
+      if (ownerIntStatus) {
+        setOwnerIntStatus({...ownerIntStatus, webPush: res.webPush});
+      }
+      setFeedback(t.cabinet.ownerIntPushRegenDone);
+      await refreshPushState();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : t.cabinet.errProfile);
+    } finally {
+      setOwnerRegeningPushKeys(false);
+    }
+  };
+
   const isOwner = Boolean(roles?.globalRoles.some((r) => r.role_code === 'owner'));
 
   const canCreateEvent = Boolean(
@@ -1199,6 +1400,86 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           })}
         </div>
 
+        <div className="rounded-xl border border-border bg-muted/30 p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <BellRing className="h-4 w-4 text-brand shrink-0" />
+              <span className="text-sm font-bold text-foreground">
+                {t.cabinet.webPushTitle}
+              </span>
+              <span
+                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                  pushSubscribedHere
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                    : pushPermission === 'denied'
+                      ? 'bg-red-500/15 text-red-700 dark:text-red-400'
+                      : 'bg-muted text-muted-foreground'
+                }`}
+              >
+                {!pushSupported
+                  ? t.cabinet.webPushStatusUnsupported
+                  : pushSubscribedHere
+                    ? t.cabinet.webPushStatusOn
+                    : pushPermission === 'denied'
+                      ? t.cabinet.webPushStatusBlocked
+                      : t.cabinet.webPushStatusOff}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground leading-relaxed max-w-2xl">
+              {t.cabinet.webPushDesc}
+            </p>
+            {pushIsIOSNeedsInstall && (
+              <p className="text-[11px] text-brand font-medium flex items-center gap-1.5">
+                <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                {t.cabinet.webPushIosHint}
+              </p>
+            )}
+            <div className="text-[11px] font-mono text-muted-foreground">
+              {t.cabinet.webPushDevicesCount} {pushAccountDevicesCount}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {pushSubscribedHere ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={pushBusy}
+                  onClick={handleSendMyTestPush}
+                  className="whitespace-nowrap"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {t.cabinet.webPushTestBtn}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={pushBusy}
+                  onClick={handleDisableWebPush}
+                  className="whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t.cabinet.webPushDisableBtn}
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                disabled={pushBusy || !pushSupported || pushPermission === 'denied'}
+                onClick={handleEnableWebPush}
+                className="whitespace-nowrap"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                {t.cabinet.webPushEnableBtn}
+              </Button>
+            )}
+          </div>
+        </div>
+
         <div className="text-[11px] text-muted-foreground">
           {t.cabinet.messengerBotCommandsHint}
         </div>
@@ -1234,6 +1515,17 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
               >
                 <Server className="h-3.5 w-3.5" />
                 {t.cabinet.ownerIntTabEmail}
+              </TabsTrigger>
+              <TabsTrigger
+                active={ownerIntTab === 'push'}
+                onClick={() => {
+                  setOwnerIntTab('push');
+                  void loadOwnerPushLogs();
+                }}
+                className="flex-1 lg:flex-initial whitespace-nowrap"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                {t.cabinet.ownerIntTabPush}
               </TabsTrigger>
             </TabsList>
           </div>
@@ -1615,7 +1907,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                 )}
               </div>
             </form>
-          ) : (
+          ) : ownerIntTab === 'email' ? (
             <form onSubmit={handleSaveOwnerEmail} className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1">
@@ -2094,6 +2386,224 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                 )}
               </div>
             </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-border bg-muted/30 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-bold text-foreground">
+                      <BellRing className="h-4 w-4 text-brand shrink-0" />
+                      {t.cabinet.ownerIntPushTitle}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-1 max-w-3xl">
+                      {t.cabinet.ownerIntPushDesc}
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
+                    {ownerIntStatus.webPush?.source === 'env'
+                      ? t.cabinet.ownerIntPushSourceEnv
+                      : t.cabinet.ownerIntPushSourceDb}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="rounded-lg border border-border bg-background/60 p-3">
+                    <div className="text-[11px] text-muted-foreground">{t.cabinet.ownerIntPushStatActive}</div>
+                    <div className="font-mono text-lg font-bold text-foreground tabular-nums mt-0.5">
+                      {ownerIntStatus.webPush?.activeSubscriptions ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border bg-background/60 p-3">
+                    <div className="text-[11px] text-muted-foreground">{t.cabinet.ownerIntPushStatUsers}</div>
+                    <div className="font-mono text-lg font-bold text-brand tabular-nums mt-0.5">
+                      {ownerIntStatus.webPush?.usersWithPush ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-border bg-background/60 p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] text-muted-foreground">VAPID</div>
+                      <div className="font-mono text-[11px] text-foreground truncate mt-0.5">
+                        {ownerIntStatus.webPush?.publicKeyPreview || '—'}
+                      </div>
+                    </div>
+                    {ownerIntStatus.webPush?.source !== 'env' && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={ownerRegeningPushKeys}
+                        onClick={handleRegenerateVapidKeys}
+                        className="shrink-0 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${ownerRegeningPushKeys ? 'animate-spin' : ''}`} />
+                        {t.cabinet.ownerIntPushRegenBtn}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntPushTestTargetLabel}
+                    </label>
+                    <Select
+                      value={ownerPushTarget}
+                      onChange={(e) => setOwnerPushTarget(e.target.value as 'me' | 'user' | 'all')}
+                      className="text-xs"
+                    >
+                      <option value="me">{t.cabinet.ownerIntPushTargetMe}</option>
+                      <option value="user">{t.cabinet.ownerIntPushTargetUser}</option>
+                      <option value="all">{t.cabinet.ownerIntPushTargetAll}</option>
+                    </Select>
+                  </div>
+                  {ownerPushTarget === 'user' && (
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-muted-foreground">
+                        Email
+                      </label>
+                      <Input
+                        type="email"
+                        value={ownerPushTargetEmail}
+                        onChange={(e) => setOwnerPushTargetEmail(e.target.value)}
+                        placeholder={t.cabinet.ownerIntPushTestEmailPlaceholder}
+                        className="text-xs font-mono"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntPushTestTitleLabel}
+                    </label>
+                    <Input
+                      type="text"
+                      value={ownerPushTitle}
+                      onChange={(e) => setOwnerPushTitle(e.target.value)}
+                      placeholder={t.cabinet.ownerIntPushTestTitleDefault}
+                      maxLength={100}
+                      className="text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntPushTestBodyLabel}
+                    </label>
+                    <Input
+                      type="text"
+                      value={ownerPushBody}
+                      onChange={(e) => setOwnerPushBody(e.target.value)}
+                      placeholder={t.cabinet.ownerIntPushTestBodyDefault}
+                      maxLength={300}
+                      className="text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {pushSubscribedHere ? t.cabinet.webPushStatusOn : t.cabinet.webPushStatusOff}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!pushSubscribedHere && pushSupported && pushPermission !== 'denied' && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={pushBusy}
+                        onClick={handleEnableWebPush}
+                        className="whitespace-nowrap"
+                      >
+                        <BellRing className="h-3.5 w-3.5" />
+                        {t.cabinet.webPushEnableBtn}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      disabled={ownerTestingPush}
+                      onClick={handleSendOwnerTestPush}
+                      className="whitespace-nowrap"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {t.cabinet.ownerIntPushTestBtn}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-border bg-muted/15 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-foreground">
+                    {t.cabinet.ownerIntPushLogsTitle}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={pushLogsLoading}
+                    onClick={() => void loadOwnerPushLogs()}
+                    className="shrink-0 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${pushLogsLoading ? 'animate-spin' : ''}`} />
+                    {t.cabinet.ownerIntLogsRefresh}
+                  </Button>
+                </div>
+
+                {pushLogs.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">{t.cabinet.ownerIntPushLogsEmpty}</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColDate}</TableHead>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColTo}</TableHead>
+                          <TableHead className="px-0 pr-3 text-[11px]">{t.cabinet.ownerIntLogColSubject}</TableHead>
+                          <TableHead className="px-0 text-[11px] text-right">{t.cabinet.ownerIntLogColStatus}</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {pushLogs.map((log) => (
+                          <TableRow key={log.id}>
+                            <TableCell className="px-0 pr-3 text-[11px] font-mono text-muted-foreground whitespace-nowrap">
+                              {(log.sent_at || '').slice(0, 16).replace('T', ' ')}
+                            </TableCell>
+                            <TableCell className="px-0 pr-3 text-xs font-mono text-foreground whitespace-nowrap">
+                              {log.recipient_email}
+                            </TableCell>
+                            <TableCell className="px-0 pr-3 text-xs text-foreground min-w-[160px]">
+                              <div>{log.subject}</div>
+                              {log.delivery_error && (
+                                <div className="text-[11px] text-red-600 dark:text-red-400 break-words mt-0.5">
+                                  {log.delivery_error}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="px-0 text-[11px] text-right whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-full font-semibold ${
+                                  log.delivery_status === 'sent'
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                    : 'bg-red-500/15 text-red-700 dark:text-red-400'
+                                }`}
+                              >
+                                {log.delivery_status === 'sent'
+                                  ? t.cabinet.ownerIntLogStatusSent
+                                  : t.cabinet.ownerIntLogStatusFailed}
+                              </span>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+              </div>
+            </div>
           )}
         </Card>
       )}

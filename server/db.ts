@@ -566,6 +566,19 @@ const POSTGRES_SCHEMA_SQL = `
     created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
   );
 
+  CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT,
+    created_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    updated_at TEXT NOT NULL DEFAULT TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+  );
+
   CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
@@ -578,6 +591,7 @@ const POSTGRES_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
   CREATE INDEX IF NOT EXISTS idx_messenger_links_user ON user_messenger_links(user_id, provider);
   CREATE INDEX IF NOT EXISTS idx_messenger_tokens_user ON messenger_link_tokens(user_id, provider);
+  CREATE INDEX IF NOT EXISTS idx_web_push_user ON web_push_subscriptions(user_id, enabled);
 `;
 
 const SQLITE_SCHEMA_SQL = `
@@ -893,6 +907,19 @@ const SQLITE_SCHEMA_SQL = `
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE INDEX IF NOT EXISTS idx_user_roles_lookup ON user_roles(user_id, event_id);
   CREATE INDEX IF NOT EXISTS idx_applications_event_user ON applications(event_id, user_id);
   CREATE INDEX IF NOT EXISTS idx_results_stage_app ON results(stage_id, application_id);
@@ -905,6 +932,7 @@ const SQLITE_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_stages_event ON stages(event_id, stage_order);
   CREATE INDEX IF NOT EXISTS idx_messenger_links_user ON user_messenger_links(user_id, provider);
   CREATE INDEX IF NOT EXISTS idx_messenger_tokens_user ON messenger_link_tokens(user_id, provider);
+  CREATE INDEX IF NOT EXISTS idx_web_push_user ON web_push_subscriptions(user_id, enabled);
 `;
 
 export async function initSchema(): Promise<void> {
