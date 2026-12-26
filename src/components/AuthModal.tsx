@@ -95,6 +95,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    setLoading(false);
     setError(null);
     setInfo(null);
     setTwoFaChallenge(null);
@@ -133,6 +134,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const res = await apiRequest<{exists: boolean}>('/auth/check-email', {
         method: 'POST',
+        timeoutMs: 6_000,
         body: JSON.stringify({email: cleanEmail}),
       });
       return Boolean(res.exists);
@@ -181,6 +183,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError(null);
     try {
@@ -219,7 +222,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleVerifyTwoFa = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!twoFaChallenge) return;
+    if (!twoFaChallenge || loading) return;
     setLoading(true);
     setError(null);
     try {
@@ -251,6 +254,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError(null);
     try {
@@ -273,6 +277,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleResetRequest = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError(null);
     try {
@@ -302,6 +307,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleResetVerify = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError(null);
     try {
@@ -324,6 +330,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleResetConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     if (password !== confirmPassword) {
       setError(t.auth.resetPasswordMismatch);
       return;
@@ -359,6 +366,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleClaimOwner = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError(null);
     try {
@@ -385,6 +393,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   };
 
   const handleDemoLogin = async (userId: number) => {
+    if (loading) return;
     setLoading(true);
     setError(null);
     try {

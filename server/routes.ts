@@ -381,6 +381,18 @@ async function queueEmailNotification(params: {
       text: params.body,
       actionUrl: params.actionUrl,
       actionLabel: params.actionLabel,
+      onImapComplete: (imapRes) => {
+        if (notificationId <= 0) return;
+        const imapErrDetail = imapRes.error ? `IMAP: ${imapRes.error}`.slice(0, 300) : null;
+        void dbRun(
+          `UPDATE notifications
+           SET imap_saved = ?, delivery_error = COALESCE(?, delivery_error)
+           WHERE id = ?`,
+          imapRes.saved ? 1 : 0,
+          imapErrDetail,
+          notificationId,
+        ).catch(() => {});
+      },
     });
     emailSent = result.sent;
     const status = result.sent
@@ -1292,7 +1304,7 @@ export function registerApiRoutes(app: Express): void {
         intro: 'Добро пожаловать в PlaceFest! Подтвердите ваш адрес электронной почты.',
       });
 
-      await queueEmailNotification({
+      void queueEmailNotification({
         userId,
         recipientEmail: cleanEmail,
         type: 'email_verification',
@@ -1300,6 +1312,8 @@ export function registerApiRoutes(app: Express): void {
         body: verifyMsg.body,
         actionUrl: verifyMsg.actionUrl,
         actionLabel: verifyMsg.actionLabel,
+      }).catch((err) => {
+        console.error('Background registration email error:', err);
       });
 
       const token = issueToken({id: userId, email: cleanEmail, token_version: 0});
@@ -2083,17 +2097,19 @@ export function registerApiRoutes(app: Express): void {
         user.id,
       );
 
-      const deliveredViaMail = await queueEmailNotification({
+      void queueEmailNotification({
         userId: user.id,
         recipientEmail: user.email,
         type: 'password_reset',
         subject: 'Код для сброса пароля — PlaceFest',
         body: `Ваш 6-значный код для подтверждения сброса пароля в PlaceFest: ${resetCode}\n\nКод действует 30 минут. Введите его на экране восстановления, чтобы перейти к смене пароля.\nЕсли вы не запрашивали сброс пароля, просто проигнорируйте это письмо.`,
+      }).catch((err) => {
+        console.error('Background password-reset email error:', err);
       });
 
       res.json({
         ok: true,
-        deliveryMethod: deliveredViaMail ? 'smtp' : 'inbox',
+        deliveryMethod: emailConfigured ? 'smtp' : 'inbox',
         emailProvider: getActiveEmailProvider(),
         cooldownSeconds: 45,
         message: genericMessage,
@@ -8779,6 +8795,7 @@ export function registerApiRoutes(app: Express): void {
           to: targetEmail,
           subject,
           text: bodyText,
+          awaitImap: true,
         });
         if (notificationId > 0) {
           await dbRun(

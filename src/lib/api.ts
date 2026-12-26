@@ -38,6 +38,7 @@ export class ApiError extends Error {
 
 export interface ApiRequestOptions extends RequestInit {
   idempotencyKey?: string;
+  timeoutMs?: number;
 }
 
 function mapHttpErrorMessage(status: number): string {
@@ -67,11 +68,28 @@ function mapHttpErrorMessage(status: number): string {
   return `Ошибка выполнения запроса (HTTP ${status}).`;
 }
 
+function getTimeoutMessage(): string {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage.getItem('pf_lang') === 'en') {
+      return 'Server response timed out. Please check your connection and try again.';
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'Сервер не ответил вовремя. Проверьте соединение и попробуйте ещё раз.';
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<T> {
-  const {idempotencyKey, headers: customHeaders, ...fetchOptions} = options;
+  const {
+    idempotencyKey,
+    timeoutMs = 25_000,
+    headers: customHeaders,
+    signal: callerSignal,
+    ...fetchOptions
+  } = options;
   const method = String(fetchOptions.method || 'GET').toUpperCase();
   let requestBody = fetchOptions.body;
   if (
@@ -99,15 +117,46 @@ export async function apiRequest<T = unknown>(
   }
 
   const apiBase = String(import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  const response = await fetch(`${apiBase}/api/v1${path}`, {
-    ...fetchOptions,
-    method,
-    ...(requestBody !== undefined ? {body: requestBody} : {}),
-    credentials: 'include',
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, {once: true});
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
-  const text = await response.text();
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(`${apiBase}/api/v1${path}`, {
+      ...fetchOptions,
+      method,
+      ...(requestBody !== undefined ? {body: requestBody} : {}),
+      credentials: 'include',
+      headers,
+      signal: controller.signal,
+    });
+    text = await response.text();
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(408, 'REQUEST_TIMEOUT', getTimeoutMessage());
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
+
   const contentType = response.headers.get('content-type') || '';
   const looksLikeHtml =
     /text\/html|application\/xhtml\+xml/i.test(contentType) ||

@@ -158,6 +158,8 @@ function getSmtpTransporter(): Transporter | null {
     ...(user ? {auth: {user, pass}} : {}),
     connectionTimeout: 8_000,
     greetingTimeout: 8_000,
+    socketTimeout: 10_000,
+    dnsTimeout: 5_000,
   });
   cachedKey = cacheSignature;
   return cachedTransporter;
@@ -268,9 +270,18 @@ async function appendMessageToImapSent(rawMime: Buffer): Promise<{saved: boolean
     return {saved: false, error: msg.slice(0, 240)};
   } finally {
     try {
-      await client.logout();
+      await Promise.race([
+        client.logout(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2_500)),
+      ]);
     } catch {
-      client.close();
+      // fall through to close
+    } finally {
+      try {
+        client.close();
+      } catch {
+        // ignore close errors
+      }
     }
   }
 }
@@ -382,6 +393,7 @@ async function sendViaBrevo(params: {
   const parsedFrom = parseFromHeader(params.from);
   const res = await fetch('https://api.brevo.com/v3/smtp/email', {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers: {
       'api-key': apiKey,
       'Content-Type': 'application/json',
@@ -421,6 +433,7 @@ async function sendViaResend(params: {
   if (!apiKey) return false;
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
@@ -452,6 +465,8 @@ export async function sendMailDetailed(params: {
   text: string;
   actionUrl?: string;
   actionLabel?: string;
+  awaitImap?: boolean;
+  onImapComplete?: (result: {saved: boolean; error?: string}) => void;
 }): Promise<MailDeliveryResult> {
   const provider = getActiveEmailProvider();
   if (provider === 'none') {
@@ -508,17 +523,30 @@ export async function sendMailDetailed(params: {
   let imapError: string | undefined;
   const imapCfg = resolveImapConfig();
   if (imapCfg.enabled) {
-    try {
-      const rawMime = await buildRawMimeMessage(mimeOptions);
-      const appendRes = await appendMessageToImapSent(rawMime);
+    const runImapAppend = async (): Promise<{saved: boolean; error?: string}> => {
+      try {
+        const rawMime = await buildRawMimeMessage(mimeOptions);
+        const appendRes = await appendMessageToImapSent(rawMime);
+        if (!appendRes.saved && appendRes.error) {
+          console.warn('IMAP Sent append warning:', appendRes.error);
+        }
+        return appendRes;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
+        console.warn('IMAP Sent append error:', msg);
+        return {saved: false, error: msg};
+      }
+    };
+
+    if (params.awaitImap) {
+      const appendRes = await runImapAppend();
       imapSaved = appendRes.saved;
       imapError = appendRes.error;
-      if (!appendRes.saved && appendRes.error) {
-        console.warn('IMAP Sent append warning:', appendRes.error);
-      }
-    } catch (err) {
-      imapError = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
-      console.warn('IMAP Sent append error:', imapError);
+      params.onImapComplete?.(appendRes);
+    } else {
+      void runImapAppend().then((appendRes) => {
+        params.onImapComplete?.(appendRes);
+      });
     }
   }
 
