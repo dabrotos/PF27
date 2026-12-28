@@ -27,24 +27,82 @@ function cleanHandle(raw: string | undefined): string | null {
   return /^[a-zA-Z0-9_.-]{2,80}$/.test(v) ? v : null;
 }
 
-let cachedTelegramMe: {token: string; username: string | null; checkedAt: number} | null = null;
+const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org';
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+}
+
+export function normalizeTelegramHttpsUrl(raw: string | undefined): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 512 || /[\r\n\0\s]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash) return null;
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))) {
+      return null;
+    }
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+export function getTelegramApiBaseUrl(): string {
+  const raw = (process.env.TELEGRAM_API_BASE_URL || '').trim();
+  if (!raw) return DEFAULT_TELEGRAM_API_BASE_URL;
+  return normalizeTelegramHttpsUrl(raw) || DEFAULT_TELEGRAM_API_BASE_URL;
+}
+
+function telegramApiUrl(botToken: string, method: string): string {
+  return `${getTelegramApiBaseUrl()}/bot${botToken}/${method}`;
+}
+
+function getTelegramRequestHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {...(extra || {})};
+  const relaySecret = (process.env.TELEGRAM_RELAY_SECRET || '').trim();
+  if (relaySecret) {
+    try {
+      const baseHost = new URL(getTelegramApiBaseUrl()).hostname.toLowerCase();
+      if (baseHost !== 'api.telegram.org') {
+        headers['X-Relay-Secret'] = relaySecret;
+      }
+    } catch {
+      // Do not send relay secret if URL cannot be parsed
+    }
+  }
+  return headers;
+}
+
+let cachedTelegramMe: {
+  token: string;
+  baseUrl: string;
+  username: string | null;
+  checkedAt: number;
+} | null = null;
 
 export async function ensureTelegramBotHandle(): Promise<string | null> {
   const fromEnv = cleanHandle(process.env.TELEGRAM_BOT_USERNAME);
   if (fromEnv) return fromEnv;
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!botToken) return null;
+  const baseUrl = getTelegramApiBaseUrl();
 
   if (
     cachedTelegramMe &&
     cachedTelegramMe.token === botToken &&
+    cachedTelegramMe.baseUrl === baseUrl &&
     Date.now() - cachedTelegramMe.checkedAt < 10 * 60_000
   ) {
     return cachedTelegramMe.username;
   }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+    const res = await fetch(telegramApiUrl(botToken, 'getMe'), {
+      headers: getTelegramRequestHeaders(),
       signal: AbortSignal.timeout(4_000),
     });
     const json = (await res.json().catch(() => null)) as {
@@ -52,13 +110,15 @@ export async function ensureTelegramBotHandle(): Promise<string | null> {
       result?: {username?: string};
     } | null;
     const uname = json?.ok ? cleanHandle(json.result?.username) : null;
-    cachedTelegramMe = {token: botToken, username: uname, checkedAt: Date.now()};
+    cachedTelegramMe = {token: botToken, baseUrl, username: uname, checkedAt: Date.now()};
     if (uname && !process.env.TELEGRAM_BOT_USERNAME) {
       process.env.TELEGRAM_BOT_USERNAME = uname;
     }
     return uname;
   } catch {
-    return cachedTelegramMe?.token === botToken ? cachedTelegramMe.username : null;
+    return cachedTelegramMe?.token === botToken && cachedTelegramMe.baseUrl === baseUrl
+      ? cachedTelegramMe.username
+      : null;
   }
 }
 
@@ -227,9 +287,10 @@ export async function sendMessengerMessage(
     if (provider === 'telegram') {
       const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
       if (!botToken) return {sent: false, error: 'TELEGRAM_BOT_TOKEN не задан'};
-      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      const res = await fetch(telegramApiUrl(botToken, 'sendMessage'), {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: getTelegramRequestHeaders({'Content-Type': 'application/json'}),
+        signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({
           chat_id: externalChatId,
           text: text.slice(0, 4000),
@@ -453,11 +514,15 @@ export async function syncMessengerWebhooks(appBaseUrl: string): Promise<{
       }
     }
     try {
-      const res = await fetch(`https://api.telegram.org/bot${tgToken}/setWebhook`, {
+      const publicWebhookUrl =
+        normalizeTelegramHttpsUrl(process.env.TELEGRAM_WEBHOOK_PUBLIC_URL) ||
+        `${cleanBase}/api/v1/bots/telegram/webhook`;
+      const res = await fetch(telegramApiUrl(tgToken, 'setWebhook'), {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: getTelegramRequestHeaders({'Content-Type': 'application/json'}),
+        signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({
-          url: `${cleanBase}/api/v1/bots/telegram/webhook`,
+          url: publicWebhookUrl,
           secret_token: tgSecret,
         }),
       });
@@ -597,7 +662,14 @@ export async function handleTelegramUpdate(
 }
 
 export function getMessengerAdminDetails(): {
-  telegram: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
+  telegram: {
+    configured: boolean;
+    publicHandle: string;
+    hasWebhookSecret: boolean;
+    apiBaseUrl: string;
+    webhookPublicUrl: string;
+    hasRelaySecret: boolean;
+  };
   max: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
   vk: {
     configured: boolean;
@@ -613,6 +685,9 @@ export function getMessengerAdminDetails(): {
       configured: Boolean((process.env.TELEGRAM_BOT_TOKEN || '').trim()),
       publicHandle: tgHandle,
       hasWebhookSecret: Boolean((process.env.TELEGRAM_WEBHOOK_SECRET || '').trim()),
+      apiBaseUrl: (process.env.TELEGRAM_API_BASE_URL || '').trim(),
+      webhookPublicUrl: (process.env.TELEGRAM_WEBHOOK_PUBLIC_URL || '').trim(),
+      hasRelaySecret: Boolean((process.env.TELEGRAM_RELAY_SECRET || '').trim()),
     },
     max: {
       configured: Boolean((process.env.MAX_BOT_TOKEN || '').trim()),
@@ -667,8 +742,11 @@ export async function flushPendingTelegramUpdatesForUser(userId: number): Promis
       allowed_updates: JSON.stringify(['message']),
     });
     const res = await fetch(
-      `https://api.telegram.org/bot${botToken}/getUpdates?${params.toString()}`,
-      {signal: AbortSignal.timeout(4_000)},
+      `${telegramApiUrl(botToken, 'getUpdates')}?${params.toString()}`,
+      {
+        headers: getTelegramRequestHeaders(),
+        signal: AbortSignal.timeout(4_000),
+      },
     );
     if (!res.ok) return;
     const json = (await res.json().catch(() => null)) as {
@@ -715,7 +793,8 @@ export function startTelegramBotPolling(): void {
     await ensureTelegramBotHandle();
 
     try {
-      const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
+      const infoRes = await fetch(telegramApiUrl(botToken, 'getWebhookInfo'), {
+        headers: getTelegramRequestHeaders(),
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]),
       });
       const infoJson = (await infoRes.json().catch(() => null)) as {
@@ -746,8 +825,9 @@ export function startTelegramBotPolling(): void {
           allowed_updates: JSON.stringify(['message']),
         });
         const res = await fetch(
-          `https://api.telegram.org/bot${botToken}/getUpdates?${params.toString()}`,
+          `${telegramApiUrl(botToken, 'getUpdates')}?${params.toString()}`,
           {
+            headers: getTelegramRequestHeaders(),
             signal: AbortSignal.any([
               controller.signal,
               AbortSignal.timeout((pollTimeoutSec + 6) * 1000),

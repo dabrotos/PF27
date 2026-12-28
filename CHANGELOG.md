@@ -5,6 +5,16 @@
 
 ---
 
+## 2026-12-28
+
+### 25. Двусторонний Docker-ретранслятор для Telegram Bot API
+- Создан готовый пакет развёртывания `deploy/telegram-relay/` (`server.mjs`, `Dockerfile`, `docker-compose.yml`, `.env.example`, `nginx.conf.example`, `README.md`) на `node:22-alpine` без внешних зависимостей:
+  - исходящие запросы `/bot<TOKEN>/<method>` проксируются к `api.telegram.org` только с IP из `ALLOWED_CLIENT_IPS` (по умолчанию указан прод `195.208.92.160`) и с проверкой заголовка `X-Relay-Secret` через `crypto.timingSafeEqual` (fail-closed при пустых настройках); токен бота не логируется;
+  - входящие webhook-запросы `POST /webhook/telegram` пересылаются на `PROD_WEBHOOK_URL` с сохранением `X-Telegram-Bot-Api-Secret-Token` (и опциональной проверкой на самом ретрансляторе);
+  - в `nginx.conf.example` отключён `access_log` на `location ^~ /bot`, чтобы токен не попадал в логи Nginx; контейнер работает без root, с `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true` и лимитом `128m`.
+- В `server/messengers.ts` все вызовы Telegram Bot API (`getMe`, `sendMessage`, `setWebhook`, `getWebhookInfo`, `getUpdates`) переведены на настраиваемый `TELEGRAM_API_BASE_URL` (строгая валидация HTTPS/loopback), добавлена отправка `X-Relay-Secret` только на адрес ретранслятора (никогда на `api.telegram.org`), поддержка `TELEGRAM_WEBHOOK_PUBLIC_URL` в `syncMessengerWebhooks` и таймауты `10s` для `sendMessage`/`setWebhook`.
+- В `server/routes.ts`, `.env.example`, `src/i18n/translations.ts` и карточке Telegram в `src/components/CabinetView.tsx` добавлены опциональные поля `URL ретранслятора Bot API`, `Секрет ретранслятора X-Relay-Secret` и `Webhook URL через ретранслятор`.
+
 ## 2026-12-26
 
 ### 24. Защита форм входа, регистрации и сброса пароля от зависаний

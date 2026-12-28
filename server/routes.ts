@@ -37,6 +37,7 @@ import {
   getMessengerAdminDetails,
   getMessengerConfigStatus,
   handleTelegramUpdate,
+  normalizeTelegramHttpsUrl,
   restartTelegramBotPolling,
   safeTimingEquals,
   sendMessengerMessage,
@@ -8439,6 +8440,10 @@ export function registerApiRoutes(app: Express): void {
           clearToken?: boolean;
           webhookSecret?: string;
           clearWebhookSecret?: boolean;
+          apiBaseUrl?: string;
+          webhookPublicUrl?: string;
+          relaySecret?: string;
+          clearRelaySecret?: boolean;
         };
         max?: {
           username?: string;
@@ -8496,6 +8501,43 @@ export function registerApiRoutes(app: Express): void {
           updates.TELEGRAM_WEBHOOK_SECRET = null;
         } else if (body.telegram.webhookSecret && body.telegram.webhookSecret.trim()) {
           updates.TELEGRAM_WEBHOOK_SECRET = body.telegram.webhookSecret.trim();
+        }
+        if (body.telegram.apiBaseUrl !== undefined) {
+          const rawApiBase = body.telegram.apiBaseUrl.trim();
+          if (rawApiBase) {
+            const normalized = normalizeTelegramHttpsUrl(rawApiBase);
+            if (!normalized) {
+              res.status(400).json({
+                code: 'VALIDATION_ERROR',
+                message: 'URL ретранслятора Telegram Bot API должен начинаться с https:// (или http://localhost для тестов) и не содержать query/параметров',
+              });
+              return;
+            }
+            updates.TELEGRAM_API_BASE_URL = normalized;
+          } else {
+            updates.TELEGRAM_API_BASE_URL = null;
+          }
+        }
+        if (body.telegram.webhookPublicUrl !== undefined) {
+          const rawHookUrl = body.telegram.webhookPublicUrl.trim();
+          if (rawHookUrl) {
+            const normalized = normalizeTelegramHttpsUrl(rawHookUrl);
+            if (!normalized) {
+              res.status(400).json({
+                code: 'VALIDATION_ERROR',
+                message: 'Публичный URL Telegram webhook должен начинаться с https:// (или http://localhost для тестов) и не содержать query/параметров',
+              });
+              return;
+            }
+            updates.TELEGRAM_WEBHOOK_PUBLIC_URL = normalized;
+          } else {
+            updates.TELEGRAM_WEBHOOK_PUBLIC_URL = null;
+          }
+        }
+        if (body.telegram.clearRelaySecret) {
+          updates.TELEGRAM_RELAY_SECRET = null;
+        } else if (body.telegram.relaySecret && body.telegram.relaySecret.trim()) {
+          updates.TELEGRAM_RELAY_SECRET = body.telegram.relaySecret.trim();
         }
       }
 

@@ -133,7 +133,14 @@ interface OwnerEmailLogItem {
 }
 
 interface OwnerMessengersConfig {
-  telegram: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
+  telegram: {
+    configured: boolean;
+    publicHandle: string;
+    hasWebhookSecret: boolean;
+    apiBaseUrl?: string;
+    webhookPublicUrl?: string;
+    hasRelaySecret?: boolean;
+  };
   max: {configured: boolean; publicHandle: string; hasWebhookSecret: boolean};
   vk: {
     configured: boolean;
@@ -264,6 +271,9 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const [tgUsername, setTgUsername] = useState('');
   const [tgToken, setTgToken] = useState('');
   const [tgWebhookSecret, setTgWebhookSecret] = useState('');
+  const [tgApiBaseUrl, setTgApiBaseUrl] = useState('');
+  const [tgWebhookPublicUrl, setTgWebhookPublicUrl] = useState('');
+  const [tgRelaySecret, setTgRelaySecret] = useState('');
   const [maxUsername, setMaxUsername] = useState('');
   const [maxToken, setMaxToken] = useState('');
   const [maxWebhookSecret, setMaxWebhookSecret] = useState('');
@@ -298,6 +308,8 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
   const hydrateOwnerForm = (data: OwnerIntegrationsStatus) => {
     setOwnerIntStatus(data);
     setTgUsername(data.messengers.telegram.publicHandle || '');
+    setTgApiBaseUrl(data.messengers.telegram.apiBaseUrl || '');
+    setTgWebhookPublicUrl(data.messengers.telegram.webhookPublicUrl || '');
     setMaxUsername(data.messengers.max.publicHandle || '');
     setVkScreenName(data.messengers.vk.publicHandle || '');
     setVkGroupId(data.messengers.vk.groupId || '');
@@ -686,8 +698,11 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
           body: JSON.stringify({
             telegram: {
               username: tgUsername,
+              apiBaseUrl: tgApiBaseUrl,
+              webhookPublicUrl: tgWebhookPublicUrl,
               ...(tgToken.trim() ? {token: tgToken.trim()} : {}),
               ...(tgWebhookSecret.trim() ? {webhookSecret: tgWebhookSecret.trim()} : {}),
+              ...(tgRelaySecret.trim() ? {relaySecret: tgRelaySecret.trim()} : {}),
             },
             max: {
               username: maxUsername,
@@ -706,6 +721,7 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
       );
       setTgToken('');
       setTgWebhookSecret('');
+      setTgRelaySecret('');
       setMaxToken('');
       setMaxWebhookSecret('');
       setVkToken('');
@@ -1621,6 +1637,63 @@ export const CabinetView: React.FC<CabinetViewProps> = ({
                           ? t.cabinet.ownerIntSecretSavedHint
                           : t.cabinet.ownerIntEnterTokenPlaceholder
                       }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1 pt-2 border-t border-border/60">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntTgApiBaseUrl}
+                    </label>
+                    <Input
+                      type="url"
+                      autoComplete="off"
+                      value={tgApiBaseUrl}
+                      onChange={(e) => setTgApiBaseUrl(e.target.value)}
+                      placeholder="https://tg-relay.example.com"
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-medium text-muted-foreground">
+                        {t.cabinet.ownerIntTgRelaySecret}
+                      </label>
+                      {ownerIntStatus.messengers.telegram.hasRelaySecret && (
+                        <button
+                          type="button"
+                          disabled={ownerIntSaving}
+                          onClick={() =>
+                            handleClearOwnerBotSecret({telegram: {clearRelaySecret: true}})
+                          }
+                          className="text-[11px] font-semibold text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                        >
+                          {t.cabinet.ownerIntClearSecretBtn}
+                        </button>
+                      )}
+                    </div>
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={tgRelaySecret}
+                      onChange={(e) => setTgRelaySecret(e.target.value)}
+                      placeholder={
+                        ownerIntStatus.messengers.telegram.hasRelaySecret
+                          ? t.cabinet.ownerIntSecretSavedHint
+                          : t.cabinet.ownerIntEnterTokenPlaceholder
+                      }
+                      className="text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground">
+                      {t.cabinet.ownerIntTgWebhookPublicUrl}
+                    </label>
+                    <Input
+                      type="url"
+                      autoComplete="off"
+                      value={tgWebhookPublicUrl}
+                      onChange={(e) => setTgWebhookPublicUrl(e.target.value)}
+                      placeholder="https://tg-relay.example.com/webhook/telegram"
                       className="text-xs font-mono"
                     />
                   </div>
